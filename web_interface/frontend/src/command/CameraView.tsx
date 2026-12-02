@@ -13,7 +13,7 @@ const CameraView: React.FC<Props> = ({ drone, det }) => {
   useEffect(() => { setLive(false); setAttempt(0); }, [drone]);
   if (!drone) return <div className="cc-camera empty">No drone selected</div>;
   const shown = (det?.objects || []).filter(o => o.confirmed !== false);
-  const src = `/camera/stream?topic=${encodeURIComponent('/' + drone + '/camera')}&type=mjpeg&width=640&height=480&quality=50&r=${attempt}`;
+  const src = `/camera/stream?topic=/${drone}/camera&type=mjpeg&width=640&height=480&quality=50&r=${attempt}`;
   return (
     <div className="cc-camera">
       <img key={src} src={src} alt={`${drone} camera`}
