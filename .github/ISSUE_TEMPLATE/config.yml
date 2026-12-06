@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: DroneOS Documentation
+    url: https://docs.droneos.dev
+    about: Setup guides, architecture, CLI reference, and plugin docs.

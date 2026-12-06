@@ -26,15 +26,17 @@ See [Prerequisites](https://docs.droneos.dev/docs/getting-started/prerequisites)
 
 ```
 drone-os/
-├── src/drone_core/        # C++ SDK (ROS 2 node)
+├── src/                   # C++ ROS 2 packages (drone_core, drone_patrol, geofence_loader, ...)
 ├── fleet_api/             # Fleet API: the one gateway to the drones
 ├── sdk/python/            # droneos Python client + CLI
 ├── dispatch/              # AI dispatch service + bridge
 ├── web_interface/         # React/TypeScript ground station
 │   ├── frontend/          # React app
 │   └── backend/           # Python backend (OpenClaw proxy)
+├── plugins/               # Job plugins (patrol, inspect, search, follow, dispatch)
+├── docs/                  # Project site and documentation (droneos.dev)
 ├── docker/                # Docker Compose files (dev + prod)
-├── skills/                # OpenClaw agent skills
+├── skills/                # AI agent skills (SKILL.md)
 ├── config/                # Configuration files
 ├── gazebo/                # Gazebo world files
 ├── models/                # Drone models
@@ -55,7 +57,7 @@ drone-os/
 - Additional flight stack adapters (ArduPilot)
 - Plugin architecture design
 
-Check the [Roadmap](ROADMAP.md) for the full project direction.
+See the [documentation](https://docs.droneos.dev) and [open issues](https://github.com/ortegarod/drone-os/issues) for current direction.
 
 ## Code Style
 
@@ -81,15 +83,16 @@ npm run dev
 ## Pull Request Guidelines
 
 1. **One feature per PR** — keep changes focused
-2. **Test in simulation** before submitting
-3. **Update docs** if you change APIs or behavior
-4. **Write a clear description** of what changed and why
+2. **Open an issue first** for larger changes using the [GitHub issue templates](https://github.com/ortegarod/drone-os/issues/new/choose)
+3. **Test in simulation** before submitting
+4. **Update docs** if you change APIs or behavior
+5. **Fill out the PR template** with a clear description of what changed and how you verified it
 
 ## Communication
 
 - **Issues**: Use [GitHub Issues](https://github.com/ortegarod/drone-os/issues) for bugs, feature requests, and questions
-- **Roadmap**: See [ROADMAP.md](ROADMAP.md)
+- **Docs**: See [docs.droneos.dev](https://docs.droneos.dev)
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the same license as the project.
+By contributing, you agree that your contributions will be licensed under the Apache 2.0 license (see [LICENSE](LICENSE)).

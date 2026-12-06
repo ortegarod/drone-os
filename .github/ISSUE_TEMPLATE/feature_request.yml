@@ -1,0 +1,50 @@
+name: Feature Request
+description: Propose a new feature, plugin, or improvement for DroneOS
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of DroneOS does this relate to?
+      options:
+        - drone_core (C++ SDK / ROS 2)
+        - fleet_api
+        - sdk/python (droneos CLI & Python client)
+        - web_interface (Command Center)
+        - plugins
+        - sim / Gazebo / PX4
+        - docker / deployment
+        - docs
+        - other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What problem does this solve, or what workflow are you trying to enable?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, API, CLI, or UI you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you've thought about.
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Links, diagrams, PX4/ROS 2 references, or screenshots.
