@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  python-tests:
+    name: Python SDK & Plugin Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest httpx fastapi pydantic uvicorn
+          if [ -f sdk/python/requirements.txt ]; then pip install -r sdk/python/requirements.txt; fi
+      - name: Run Python SDK tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/sdk/python
+        run: pytest -q sdk/python
+      - name: Run patrol plugin tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/sdk/python
+        run: pytest -q plugins/patrol
+      - name: Run inspect plugin tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/sdk/python
+        run: pytest -q plugins/inspect
+
+  frontend-check:
+    name: Command Center TypeScript & Build
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: web_interface/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web_interface/frontend/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run build
