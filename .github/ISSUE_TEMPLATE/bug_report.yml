@@ -79,6 +79,11 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Logs, Screenshots, or Flight Data
-      description: Paste relevant terminal output, container logs, browser console errors, or attach screenshots.
-      render: shell
+      label: Flight Logs, Screenshots, or Console Output
+      description: |
+        For flight-related issues, upload your `.ulg` log to [PX4 Flight Review](https://logs.px4.io/) and paste the link.
+        Otherwise paste relevant terminal output, container logs, browser console errors, or attach screenshots.
+      placeholder: |
+        Flight log link (logs.px4.io):
+
+        Logs / error output:

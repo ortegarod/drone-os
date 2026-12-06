@@ -3,6 +3,11 @@ description: Propose a new feature, plugin, or improvement for DroneOS
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        **Note:** Feature requests work best when you stay subscribed to clarify requirements and help test once implemented.
+
   - type: dropdown
     id: component
     attributes:
@@ -42,6 +47,8 @@ body:
     attributes:
       label: Alternatives Considered
       description: Any workarounds or alternative designs you've thought about.
+    validations:
+      required: true
 
   - type: textarea
     id: context

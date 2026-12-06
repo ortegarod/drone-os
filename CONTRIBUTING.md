@@ -1,24 +1,24 @@
 # Contributing to DroneOS
 
-Thanks for your interest in contributing to DroneOS. This document covers how to get started.
+Thanks for your interest in contributing to DroneOS. We follow the [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-flow) model and model our PR, commit, and testing standards on [PX4-Autopilot](https://github.com/PX4/PX4-Autopilot/blob/main/CONTRIBUTING.md).
 
 ## Getting Started
 
 1. **Fork the repo** and clone your fork
 2. **Set up the development environment** — see the [Quick Start Guide](https://docs.droneos.dev/docs/getting-started/quick-start)
-3. **Create a branch** for your work: `git checkout -b feature/your-feature`
-4. **Make your changes**, test them, and commit
+3. **Create a branch** off `main`: `git checkout -b fix/short-description` or `git checkout -b feat/short-description`
+4. **Make your changes**, add tests, and verify them
 5. **Open a pull request** against `main`
 
 ## Development Setup
 
 DroneOS requires:
 - **Ubuntu 22.04+** (native or WSL2)
-- **ROS 2 Humble** (for the SDK)
+- **ROS 2 Humble** (for the C++ SDK and flight modes)
 - **PX4 Autopilot** (SITL for simulation)
 - **Docker** (for containerized deployment)
-- **Python 3.10+** (for the fleet API, the droneos client and dispatch)
-- **Node.js 18+** (for the web interface)
+- **Python 3.10+** (for the fleet API, Python SDK, plugins, and dispatch)
+- **Node.js 18+** (for the Command Center web interface and docs)
 
 See [Prerequisites](https://docs.droneos.dev/docs/getting-started/prerequisites) for detailed setup instructions.
 
@@ -43,21 +43,19 @@ drone-os/
 └── scripts/               # Utility scripts
 ```
 
-## What to Work On
+## Commit Messages & PR Titles
 
-### Good First Issues
-- Documentation improvements
-- Test coverage for `sdk/python` (the droneos client)
-- Docker Compose optimizations
-- Frontend UI improvements
+DroneOS uses [Conventional Commits](https://www.conventionalcommits.org/) for commit messages and PR titles:
 
-### Bigger Projects
-- Object detection integration with simulated camera feeds
-- Multi-drone collision avoidance
-- Additional flight stack adapters (ArduPilot)
-- Plugin architecture design
+```
+type(scope): short imperative description
+```
 
-See the [documentation](https://docs.droneos.dev) and [open issues](https://github.com/ortegarod/drone-os/issues) for current direction.
+- **Common types:** `feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `build`, `ci`, `chore`
+- **Common scopes:** `drone_core`, `patrol`, `fleet_api`, `sdk`, `cc` / `ui`, `plugins`, `sim`, `docker`, `docs`, `github`
+- **Breaking changes:** append `!` before the colon (e.g., `feat(fleet_api)!: ...`)
+
+PRs are typically **squash-merged**, so the PR title becomes the commit message on `main`. Once review starts, push new commits to address feedback rather than force-pushing over reviewed history (rebasing onto `main` to resolve conflicts is fine).
 
 ## Code Style
 
@@ -67,26 +65,29 @@ See the [documentation](https://docs.droneos.dev) and [open issues](https://gith
 
 ## Testing
 
-```bash
-# Run the simulation
-cd PX4-Autopilot
-HEADLESS=1 make px4_sitl gz_x500
+DroneOS controls real and simulated aircraft, so changes must be backed by matching test evidence before merge:
 
-# Test drone control
-droneos drones
+- **Bug fixes** should include a regression test that fails before the fix and passes after.
+- **New features** should include unit and/or integration tests.
+- **Flight-control, failsafe, geofence, or SDK changes** must be verified in PX4 SITL simulation.
+- **Hardware-dependent changes** should include bench or flight test evidence (upload `.ulg` logs to [PX4 Flight Review](https://logs.px4.io/) and link them in the PR).
+- Never mask, debounce, or hide a real fault to make a symptom disappear — fix the root cause.
 
-# Run the web interface
-cd web_interface/frontend
-npm run dev
-```
+| Test Level | When to Use | How to Run |
+|------------|-------------|------------|
+| **C++ unit tests** (`gtest`) | `drone_core`, `drone_patrol`, ROS 2 nodes | `colcon build && colcon test` |
+| **Python unit / API tests** (`pytest`) | `fleet_api/`, `sdk/python/`, `plugins/` | `pytest` in the affected package |
+| **Web UI build / tests** | `web_interface/frontend/` | `npm run build` / `npm test` |
+| **PX4 SITL simulation** | Flight behavior, failsafes, geofence, camera/sim | Start SITL (`HEADLESS=1 make px4_sitl gz_x500`) and run the affected workflow |
+| **Real hardware** | Hardware-specific changes | Bench/flight test + link `.ulg` log via [Flight Review](https://logs.px4.io/) |
 
 ## Pull Request Guidelines
 
-1. **One feature per PR** — keep changes focused
-2. **Open an issue first** for larger changes using the [GitHub issue templates](https://github.com/ortegarod/drone-os/issues/new/choose)
-3. **Test in simulation** before submitting
-4. **Update docs** if you change APIs or behavior
-5. **Fill out the PR template** with a clear description of what changed and how you verified it
+1. **One logical change per PR** — keep scope focused.
+2. **Open an issue first** for bugs or larger features using the [GitHub issue templates](https://github.com/ortegarod/drone-os/issues/new/choose).
+3. **Fill out the PR template completely** — explain the problem solved, why this solution addresses the root cause, what alternatives were considered, and what tests were run.
+4. **Update docs** if you change APIs, CLI commands, configuration, or behavior.
+5. **No secrets or local-only files** — keep tokens, credentials, and machine-specific paths out of commits.
 
 ## Communication
 
