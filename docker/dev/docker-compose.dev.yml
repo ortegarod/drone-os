@@ -193,8 +193,8 @@ services:
         ros2 run web_video_server web_video_server --ros-args \
           -p port:=8080 \
           -p default_stream_type:='mjpeg' \
-          -p quality:=80 \
-          -p framerate:=30
+          -p ros_threads:=4 \
+          -p server_threads:=4
 
   # --- Rosbridge Server (for Web UI) ---
   # Provides WebSocket/JSON interface to ROS2 for the web frontend

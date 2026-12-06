@@ -34,7 +34,8 @@ def _now_iso(t):
 def http_snapshot(base_url):
     """Return fetch(drone) -> JPEG bytes from web_video_server's /snapshot (via the camera proxy)."""
     def fetch(drone):
-        url = f"{base_url}/snapshot?topic=/{drone}/camera&width=640&height=480&quality=75"
+        # sensor_data (BEST_EFFORT) avoids multi-second RTPS retransmission stalls on raw HD frames.
+        url = f"{base_url}/snapshot?topic=/{drone}/camera&width=640&height=480&quality=75&qos_profile=sensor_data"
         with urllib.request.urlopen(url, timeout=6) as r:
             data = r.read()
         if not data.startswith(b"\xff\xd8"):

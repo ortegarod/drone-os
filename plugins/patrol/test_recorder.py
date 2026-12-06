@@ -1,4 +1,11 @@
 # Patrol reports: photo per reached point, events, final status.
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import recorder as recmod
 
 
 def test_report_photos_and_completion(env):
@@ -38,3 +45,80 @@ def test_failsafe_abort(env):
     rep = rec.get(rid)
     assert rep["status"] == "aborted" and "battery_warning" in rep["summary"] and "gcs" not in rep["summary"]
     assert [p["status"] for p in rep["points"]] == ["reached", "missed", "missed", "missed"]
+
+
+def test_http_snapshot_uses_sensor_data_qos_for_first_point(tmp_path):
+    from conftest import FakeFleet
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            parts = urlsplit(self.path)
+            qs = parse_qs(parts.query)
+            seen.append((parts.path, qs))
+            if qs.get("qos_profile") != ["sensor_data"]:
+                # Default RELIABLE QoS stalls >6 s reassembling 3.69 MB frames over UDPv4.
+                time.sleep(6.2)
+            body = b"\xff\xd8\xff\xe0test-jpeg\xff\xd9"
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except BrokenPipeError:
+                pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        f = FakeFleet()
+        rec = recmod.PatrolRecorder(
+            f, str(tmp_path / "patrols"),
+            recmod.http_snapshot(f"http://127.0.0.1:{srv.server_port}"),
+        )
+        rid = rec.start("drone2", "alice", [(10, 0), (10, 10)], 30, 1)
+        f.status = {"mission_valid": True, "current_item": 0}
+        rec.tick()
+        f.states["drone2"].update(local_x=10.0, local_y=0.0)
+        f.status["current_item"] = 1
+        rec.tick()
+        pt1 = rec.get(rid)["points"][0]
+        assert pt1["status"] == "reached"
+        assert pt1["photo"] is True, f"point 1 photo failed: {pt1.get('photo_error')}"
+        assert "photo_error" not in pt1
+        assert rec.photo_path(rid, 1) is not None
+        assert seen and seen[0][0] == "/snapshot"
+        assert seen[0][1].get("topic") == ["/drone2/camera"]
+        assert seen[0][1].get("qos_profile") == ["sensor_data"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_http_snapshot_reports_clear_photo_error_when_camera_down(tmp_path):
+    from conftest import FakeFleet
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        closed_port = s.getsockname()[1]
+
+    f = FakeFleet()
+    rec = recmod.PatrolRecorder(
+        f, str(tmp_path / "patrols"),
+        recmod.http_snapshot(f"http://127.0.0.1:{closed_port}"),
+    )
+    rid = rec.start("drone2", "alice", [(10, 0), (10, 10)], 30, 1)
+    f.status = {"mission_valid": True, "current_item": 0}
+    rec.tick()
+    f.states["drone2"].update(local_x=10.0, local_y=0.0)
+    f.status["current_item"] = 1
+    rec.tick()
+    pt1 = rec.get(rid)["points"][0]
+    assert pt1["status"] == "reached"
+    assert pt1["photo"] is False
+    assert pt1.get("photo_error") and "Connection refused" in pt1["photo_error"]
+    assert rec.photo_path(rid, 1) is None
