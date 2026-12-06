@@ -6,9 +6,14 @@ Thanks for your interest in contributing to DroneOS. We follow the [GitHub Flow]
 
 1. **Fork the repo** and clone your fork
 2. **Set up the development environment** — see the [Quick Start Guide](https://docs.droneos.dev/docs/getting-started/quick-start)
-3. **Create a branch** off `main`: `git checkout -b fix/short-description` or `git checkout -b feat/short-description`
-4. **Make your changes**, add tests, and verify them
-5. **Open a pull request** against `main`
+3. **Install pre-commit hooks** (runs YAML/JSON, secret, and Conventional Commit checks automatically on every commit):
+   ```bash
+   pip install pre-commit
+   pre-commit install --hook-type pre-commit --hook-type commit-msg
+   ```
+4. **Create a branch** off `main`: `git checkout -b fix/short-description` or `git checkout -b feat/short-description`
+5. **Make your changes**, add tests, and verify them
+6. **Open a pull request** against `main`
 
 ## Development Setup
 
