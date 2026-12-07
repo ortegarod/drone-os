@@ -17,12 +17,109 @@ drone took off from.
 import math
 import time
 
+from urllib.parse import quote
+
 from .client import Client, DroneError
 
 
 def fleet(client=None):
     """All drones: position, battery, GPS, health, and who controls each."""
     return (client or Client()).request("GET", "/api/v1/drones")
+
+
+def flights(drone=None, limit=20, client=None):
+    """Recorded arm-to-disarm post-flight reports (newest first)."""
+    q = f"?limit={int(limit)}" + (f"&drone={quote(str(drone), safe='')}" if drone else "")
+    return (client or Client()).request("GET", "/api/v1/flights" + q)
+
+
+def flight(flight_id, fmt="json", client=None):
+    """Fetch one flight log: structured report (`fmt='json'`), FAA CSV (`'csv'`), or JSONL (`'raw'`)."""
+    c = client or Client()
+    fid = quote(str(flight_id), safe="")
+    if fmt == "json":
+        return c.request("GET", f"/api/v1/flights/{fid}")
+    if fmt not in ("csv", "raw"):
+        raise ValueError("fmt must be 'json', 'csv', or 'raw'")
+    return c.request("GET", f"/api/v1/flights/{fid}/{fmt}", raw=True).decode("utf-8")
+
+
+def flight_bundle(flight_id, client=None):
+    """FAA waiver evidence bundle (.zip bytes): report, CSV, JSONL, waiver manifest, SUMMARY.md, SHA256SUMS.txt."""
+    c = client or Client()
+    return c.request("GET", f"/api/v1/flights/{quote(str(flight_id), safe='')}/bundle.zip", raw=True)
+
+
+FENCE_KEYS = ("inclusion", "exclusions", "max_altitude_m", "min_cruise_altitude_m", "rtl_return_alt_m", "rally_points")
+
+
+def geofence(client=None):
+    """The property geofence (`fence`, or None) and, per drone, whether it applies and is loaded onboard PX4."""
+    return (client or Client()).request("GET", "/api/v1/geofence")
+
+
+def set_geofence(fence, client=None):
+    """Save the whole fence (admins): inclusion, exclusions, max_altitude_m, min_cruise_altitude_m,
+    rtl_return_alt_m, rally_points. The fleet API pushes it to every drone whose home is inside it."""
+    return (client or Client()).request("PUT", "/api/v1/geofence", {k: fence[k] for k in FENCE_KEYS if k in fence})
+
+
+def sync_geofence(client=None):
+    """Push the saved fence to every drone again and ask the drones to reload it into PX4."""
+    return (client or Client()).request("POST", "/api/v1/geofence/sync")
+
+
+def _rally(p, i):
+    if isinstance(p, dict):
+        return {"name": str(p.get("name") or f"R{i + 1}"), "lat": float(p["lat"]), "lon": float(p["lon"]),
+                "alt_m": float(p.get("alt_m") or 0.0)}
+    p = list(p)
+    if p and isinstance(p[0], str):
+        name, rest = p[0], p[1:]
+    else:
+        name, rest = f"R{i + 1}", p
+    if len(rest) not in (2, 3):
+        raise ValueError("a backup landing spot is (lat, lon), (lat, lon, alt_m) or (name, lat, lon[, alt_m])")
+    return {"name": name, "lat": float(rest[0]), "lon": float(rest[1]), "alt_m": float(rest[2]) if len(rest) == 3 else 0.0}
+
+
+def _update_fence(client, **changes):
+    c = client or Client()
+    f = geofence(c).get("fence")
+    if not f:
+        raise DroneError("no geofence saved yet: draw one in the Command Center (Dev tab) first", 404)
+    return set_geofence({**{k: f[k] for k in FENCE_KEYS if k in f}, **changes}, c)
+
+
+def set_rally_points(points, client=None):
+    """Replace the backup safe landing spots (PX4 rally points). Each is a dict {name, lat, lon, alt_m}
+    or a tuple (lat, lon[, alt_m]) / (name, lat, lon[, alt_m]). [] removes them all."""
+    return _update_fence(client, rally_points=[_rally(p, i) for i, p in enumerate(points)])
+
+
+def set_cruise_floor(min_cruise_altitude_m, rtl_return_alt_m=None, client=None):
+    """Set the minimum safe cruise altitude (above the trees) and, optionally, the return-home altitude."""
+    ch = {"min_cruise_altitude_m": float(min_cruise_altitude_m)}
+    if rtl_return_alt_m is not None:
+        ch["rtl_return_alt_m"] = float(rtl_return_alt_m)
+    return _update_fence(client, **ch)
+
+
+def geofence_synced(info):
+    """True when every drone the fence applies to has it onboard (None if it applies to no drone)."""
+    on = [s for s in (info.get("drones") or {}).values() if s.get("applies")]
+    return all(s.get("onboard") for s in on) if on else None
+
+
+def wait_geofence_synced(timeout=10.0, client=None, interval=0.5):
+    """Poll until geofence_synced(); returns the last GET /api/v1/geofence answer either way."""
+    c = client or Client()
+    end = time.time() + timeout
+    while True:
+        info = geofence(c)
+        if geofence_synced(info) is not False or time.time() >= end:
+            return info
+        time.sleep(interval)
 
 
 class Drone:
@@ -193,3 +290,33 @@ class Drone:
             if time.monotonic() > deadline:
                 raise DroneError(f"{self.name}: timed out waiting to {what}")
             time.sleep(interval)
+
+
+def preflight(name, client=None):
+    """The 8 BVLOS pre-flight checks for one drone: {"ready", "failing", "checks": [{"id", "ok", "detail"}], ...}."""
+    return (client or Client()).request("GET", f"/api/v1/drones/{name}/preflight")
+
+
+def bvlos(client=None):
+    """BVLOS Mode state and the active waiver manifest."""
+    return (client or Client()).request("GET", "/api/v1/bvlos")
+
+
+def set_bvlos(enabled, client=None):
+    """Admins: BVLOS Mode on (takeoff / job start need every pre-flight check green) or off."""
+    return (client or Client()).request("POST", "/api/v1/bvlos", {"enabled": bool(enabled)})
+
+
+def freeze_bvlos(client=None):
+    """Admins: pin the running fleet API + drone_core versions into the waiver manifest."""
+    return (client or Client()).request("POST", "/api/v1/bvlos/freeze")
+
+
+def unfreeze_bvlos(client=None):
+    return (client or Client()).request("DELETE", "/api/v1/bvlos/freeze")
+
+
+def attest_remote_id(name, module, serial, faa_doc=None, client=None):
+    """Admins: record the standalone FAA DoC-listed Remote ID broadcast module fitted to this drone."""
+    return (client or Client()).request("POST", f"/api/v1/bvlos/remote_id/{name}",
+                                        {"module": module, "serial": serial, "faa_doc": faa_doc})

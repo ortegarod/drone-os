@@ -46,12 +46,14 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Use bash for RUN commands
 SHELL ["/bin/bash", "-c"]
 
-# Install runtime dependencies (same as builder for now)
+# Install runtime dependencies (same as builder for now, plus pymavlink for onboard flight_spooler)
 RUN apt-get update && apt-get install -y \
     python3-colcon-common-extensions \
+    python3-pip \
     ros-humble-rmw-fastrtps-cpp \
     build-essential \
     git \
+    && pip3 install --no-cache-dir pymavlink \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy pre-built px4_msgs from builder stage
@@ -64,8 +66,12 @@ WORKDIR /root/ws_droneOS
 # Copy application source code (excluding px4_msgs)
 # Note: In development, these will be overlaid by volume mounts
 # In production, these will be the final code
+ARG DRONE_CORE_GIT_SHA=unknown
 COPY src/drone_core /root/ws_droneOS/src/drone_core
 COPY src/drone_interfaces /root/ws_droneOS/src/drone_interfaces
+COPY src/flight_spooler /root/ws_droneOS/src/flight_spooler
+COPY src/geofence_loader /root/ws_droneOS/src/geofence_loader
+COPY src/traffic_bridge /root/ws_droneOS/src/traffic_bridge
 
 # Build application packages, sourcing the pre-built px4_msgs
 # This ensures we have a working build in the container
@@ -73,7 +79,7 @@ COPY src/drone_interfaces /root/ws_droneOS/src/drone_interfaces
 RUN . /opt/ros/humble/setup.bash && \
     . /opt/px4_install/setup.bash && \
     rm -rf build install log && \
-    colcon build --packages-select drone_core drone_interfaces
+    colcon build --packages-select drone_interfaces drone_core flight_spooler geofence_loader traffic_bridge --cmake-args -DDRONE_CORE_GIT_SHA=${DRONE_CORE_GIT_SHA}
 
 # Copy and set the entrypoint
 COPY docker/prod/ros_entrypoint.sh /ros_entrypoint.sh

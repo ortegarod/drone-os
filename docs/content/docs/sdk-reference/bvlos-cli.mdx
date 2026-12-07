@@ -1,0 +1,74 @@
+---
+title: "BVLOS CLI commands"
+order: 4
+description: "droneos flights, preflight, bvlos and geofence: flight logs and evidence bundles, the pre-flight gate, BVLOS Mode and the property fence."
+---
+These commands come with the Python SDK's `droneos` CLI (`pip install ./sdk/python`). They talk to the fleet API. Set `DRONEOS_API` and `DRONEOS_TOKEN`, or put `{"api": ..., "token": ...}` in `~/.config/droneos/client.json`.
+
+What each feature does is explained in [BVLOS Safety](/docs/operations/bvlos-safety). On failure a command prints `error: <reason>` and exits with status 1.
+
+## flights
+
+Post-flight reports and FAA exports.
+
+```bash
+droneos flights [--drone drone1] [-n 20] [--json]       # recent flights, newest first
+droneos flights ID [--json]                             # one flight's report
+droneos flights ID --csv [-o FILE]                      # FAA telemetry CSV
+droneos flights ID --raw [-o FILE]                      # raw .jsonl telemetry
+droneos flights bundle ID [ID ...] [-o DIR]             # evidence bundle(s): ID.bundle.zip
+```
+
+- The report shows the verdict, time window, version stamp (git SHAs, PX4 parameter hash, onboard fence hash), whether onboard samples were backfilled, the PX4 `.ulg` SHA-256, altitudes, failsafes and every finding.
+- `bundle` writes `<ID>.bundle.zip` into DIR (default: the current directory) and prints its SHA-256. The zip holds the report, CSV, JSONL, the release config, `SUMMARY.md`, `SHA256SUMS.txt` and, when known, `PX4_ULOG.sha256`.
+- If the ground link dropped during the flight and the drone hasn't uploaded its onboard log yet, the report has the finding "Report incomplete: waiting for the drone's onboard log", and `bundle` fails with HTTP 409 until the backfill is done.
+
+## preflight
+
+The 8 BVLOS pre-flight checks for one drone, live.
+
+```bash
+droneos preflight drone1 [--json]
+```
+
+```text
+drone1: BLOCKED  (BVLOS Mode ON, release frozen-abc1234, manifest 3f2a9c0d1e7b)
+  [ok] software   PX4 1.15.4, fleet API abc1234def56, drone_core 3e9825784c02 = frozen release
+  [ok] px4_params 19 pinned PX4 params match live PX4
+  [FAIL] geofence 0 usable backup landing spot(s) onboard, needs 1 (1 closer than 10 m to Home, PX4 ignores those)
+  ...
+```
+
+The exit status is 0 when the drone is READY and 3 when it is BLOCKED, so scripts can gate on it.
+
+## bvlos
+
+BVLOS Mode, the frozen release, and Remote ID attestation.
+
+```bash
+droneos bvlos [status] [--json]          # on/off, active release, pinned versions, attested drones
+droneos bvlos on | off                   # admin: refuse arm/takeoff/patrol/job start unless every check passes
+droneos bvlos freeze                     # admin: pin the running fleet API and drone_core versions
+droneos bvlos unfreeze                   # admin: back to the bundled config/bvlos_release.json
+droneos bvlos attest drone1 MODULE SERIAL   # admin: a standalone Remote ID broadcast module is fitted
+```
+
+- `freeze` needs every online drone on the same `drone_core` version.
+- An attestation counts for `remote_id_attestation_max_age_h` hours (12 by default) from when it's made. After that, the `remote_id` check fails until someone attests again.
+
+## geofence
+
+The site's property fence, cruise floor and backup landing spots, and whether each drone has it loaded in PX4.
+
+```bash
+droneos geofence [status] [--json]                        # fence + per-drone "Onboard PX4 synced"
+droneos geofence set-floor 25 [--rtl 30]                  # admin: above-tree cruise floor (+ return-home altitude), m
+droneos geofence set-rally "R1=LAT,LON[,ALT] LAT,LON ..."  # admin: backup landing spots (PX4 rally points)
+droneos geofence set-rally clear                          # admin: remove them
+droneos geofence sync                                     # push the fence to the drones again and reload PX4
+```
+
+- `set-floor`, `set-rally` and `sync` wait up to `--wait` seconds (default 10, `0` = don't wait) for every drone to confirm the fence onboard, then print the status.
+- Draw the fence polygons in the Command Center. The CLI only changes the floor and the rally points.
+- Backup spots must be inside the fence, outside every no-fly area, and at least 3 m from any edge. Spots closer than 10 m to a drone's Home don't count as backups for that drone, because PX4's Return ignores them.
+- Fences change only while every drone is on the ground.

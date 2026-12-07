@@ -1,0 +1,146 @@
+---
+title: "BVLOS Safety"
+order: 4
+description: "How DroneOS handles lost link, flight logs, the pre-flight gate, the geofence, detect-and-avoid, GPS loss, landing checks and Remote ID, and what each one can't do."
+---
+This page covers each safety feature DroneOS adds for flights beyond visual line of sight (BVLOS): where it runs, what triggers it, and what it does. Every behavior here was tested in PX4 v1.15.4 SITL. The [Known limitations](#known-limitations) section lists what is not covered yet.
+
+Where things run:
+
+- **PX4** (flight controller): failsafes, geofence enforcement, Return and Land.
+- **Companion computer** (on the drone): `drone_core`, `flight_spooler` (onboard flight log), `geofence_loader`, `traffic_bridge`.
+- **Fleet API** (ground or cloud): the pre-flight gate, jobs, flight reports, traffic prediction, the landing-zone check and pilot alerts.
+
+The parameters and limits below come from `config/bvlos_release.json`, the release config. The pre-flight gate checks them against the live drone.
+
+## Lost link
+
+PX4 handles a lost ground link onboard. It doesn't depend on the companion computer or the cloud:
+
+| PX4 parameter | Value | Meaning |
+|---|---|---|
+| `NAV_DLL_ACT` | 2 | Return when the ground station link is lost |
+| `COM_DL_LOSS_T` | 10 s | how long without a ground heartbeat before the link counts as lost |
+| `COM_FAIL_ACT_T` | 5 s | hold before the failsafe action, so a short drop doesn't trigger it |
+| `COM_OBL_RC_ACT` | 3 | Return if offboard control is lost |
+
+The fleet API sends each drone its own ground-station heartbeat once per second. When PX4 enters any failsafe (link loss, geofence, battery, GPS), the fleet API ends that drone's job within 5 s. The job's plugin then can't pull the drone out of PX4's Return or Land, and the pilot takes over from there.
+
+## Flight logs
+
+Every flight is recorded from arm to disarm, in two places:
+
+- **Fleet API:** `<flights dir>/<id>.jsonl` (telemetry at about 4 Hz, plus commands and events) and `<id>.report.json` (verdict, findings, detect-and-avoid summary, and a version stamp with the git SHAs, PX4 parameters and onboard fence hash).
+- **On the drone:** `flight_spooler` records the same telemetry at 4 Hz on the companion computer. It also keeps the traffic conflicts, traffic avoidance and PX4 mode completions that happen during the flight, and stamps the SHA-256 of PX4's `.ulg` log.
+
+If the ground link drops mid-flight, the fleet API report has a gap. The report is marked incomplete (`recording.backfill_pending: true`) and gets a WARNING finding saying so. When the drone reconnects, the fleet API downloads its onboard log, merges the missing samples and events, and rebuilds the report. Until then, the evidence bundle export is refused with HTTP 409.
+
+Exports (see [BVLOS CLI commands](/docs/sdk-reference/bvlos-cli)):
+
+- the FAA CSV, the raw JSONL, and the report
+- the **evidence bundle** (`.bundle.zip`): report, CSV, JSONL, the release config, `SUMMARY.md` and `SHA256SUMS.txt`. The bundle also has `PX4_ULOG.sha256`, so the `.ulg` can be checked with `sha256sum -c` once it has been copied off the drone. The `.ulg` itself is not in the bundle.
+
+## Pre-flight gate (BVLOS Mode)
+
+With BVLOS Mode on, the fleet API refuses arm, takeoff, patrol and job start (HTTP 409 with the failing checks) unless all 8 checks pass for that drone:
+
+| Check | Passes when |
+|---|---|
+| `software` | the drone's PX4 version, the fleet API git SHA and the `drone_core` git SHA match the frozen release |
+| `px4_params` | every pinned PX4 parameter matches live PX4 (exact value, or within `{"min", "max"}`) |
+| `geofence` | the fence is loaded onboard (hash matches), enough usable backup landing spots, a cruise floor is set, and the fence is inside the site's operating band if the config sets one |
+| `gps` | 3D fix or better, at least `min_satellites`, HDOP at most `max_hdop`, no jamming or spoofing reported |
+| `battery` | at least `min_battery_percent` |
+| `airspace` | the ADS-B feed is healthy, its data is no more than 15 s old, and no caution or warning traffic is near this drone |
+| `logger` | the onboard flight logger is running |
+| `remote_id` | PX4 Open Drone ID is healthy with `COM_ARM_ODID >= 1`, or a recent operator attestation exists (see [Remote ID](#remote-id)) |
+
+When every check passes, the fleet API writes a signed receipt (HMAC-SHA256) to the command log, and the flight report includes it. If the release config is missing or invalid, every check fails except `logger`, so the gate fails closed.
+
+### Release config
+
+`config/bvlos_release.json` holds the pinned PX4 parameters and these limits:
+
+| Key | Meaning |
+|---|---|
+| `px4_firmware_version`, `git_sha`, `drone_core_git_sha` | the release flown. `droneos bvlos freeze` pins the running versions into a runtime copy. |
+| `min_battery_percent`, `max_hdop`, `min_satellites` | pre-flight thresholds |
+| `min_rally_points` | how many usable backup landing spots the fence needs |
+| `require_cruise_floor`, `require_adsb_feed` | `true`/`false` |
+| `remote_id_min_com_arm_odid` | minimum `COM_ARM_ODID` when PX4 drives Remote ID |
+| `remote_id_attestation_max_age_h` | how long an operator's Remote ID attestation counts (`null` = no expiry) |
+| `min_cruise_floor_m`, `max_ceiling_m` | optional site operating band: the fence's cruise floor must be at least this, and its ceiling at most this. `null` = not checked. Set them for your site. |
+
+## Geofence
+
+A site has one fence. It's set from the Command Center or the API, and holds:
+
+- an inclusion polygon (stay inside) and optional exclusion polygons (no-fly areas)
+- a ceiling (`max_altitude_m`) and an optional above-tree **cruise floor** (`min_cruise_altitude_m`)
+- a return-home altitude (`rtl_return_alt_m`)
+- up to 32 **backup landing spots** (PX4 rally points). Each must be inside the fence, outside every exclusion, and at least 3 m from any edge.
+
+The fence applies to every drone whose Home is inside the inclusion polygon. `geofence_loader` writes it into PX4 as its fence and rally points, and confirms the hash back to the fleet API. PX4 enforces it onboard: it returns on a breach (`GF_ACTION = 3`) and keeps the vertical fence at `GF_MAX_VER_DIST <= 50` m. The fleet API also refuses any command or job that would cross the fence or fly below the cruise floor. Fences can only be changed while every drone is on the ground.
+
+PX4's Return ignores rally points closer than 10 m to Home, so the pre-flight gate doesn't count them as backup spots.
+
+## Detect and avoid
+
+Traffic comes from adsb.lol (anonymous, polled every 10 s while a drone is armed) or from your own receiver (`FLEET_API_ADSB_URL`). It can also come from an ADS-B receiver on the drone, published on `/<drone>/traffic_in`. While a drone flies, feed data older than 15 s counts as no feed.
+
+The fleet API puts each aircraft near each drone in a tier, using PX4's own conflict geometry (`AdsbConflict`) and the drone's live `NAV_TRAFF_A_HOR`, `NAV_TRAFF_A_VER` and `NAV_TRAFF_COLL_T`:
+
+- **warning**: the aircraft meets PX4's action limits.
+- **caution**: it meets the same limits doubled.
+- **advisory**: it is within 15 NM.
+
+A caution or warning writes a `traffic_alert` event. A **warning** also ends the drone's job and sends the drone home (Return) at once. This works in every mode a job flies: Hold/go-to, Orbit, Offboard and onboard modes such as Patrol. It doesn't happen if the drone is already returning or landing, or if a pilot is flying it by hand. Each avoidance writes one `traffic_avoidance_triggered` event.
+
+On the drone, `traffic_bridge` forwards the aircraft to PX4 as `ADSB_VEHICLE` and flags action-level conflicts. `drone_core` then switches to Return in the same modes, without needing the ground link.
+
+PX4 v1.15.4 turns `ADSB_VEHICLE` heading by 180° (`mavlink_receiver.cpp`; fixed in v1.18). That's why DroneOS doesn't rely on PX4's own `NAV_TRAFF_AVOID` alone.
+
+Measured in SITL, from a predicted conflict to PX4 in Return:
+
+| Mode | Fleet API path | Onboard path (`drone_core`) |
+|---|---|---|
+| Hold / go-to | 0.6 s | 1.9 s (including test tooling start-up) |
+| Orbit | 0.3 s | n/a |
+
+The fleet API checks traffic once a second, so add up to 1 s from the moment an aircraft crosses the limit.
+
+## GPS loss
+
+PX4 handles position loss onboard. The pinned parameters are `COM_POS_FS_EPH = 5`, `COM_POSCTL_NAVL = 1`, `COM_POS_FS_DELAY = 1` and `EKF2_NOAID_TOUT = 5 s`. Without a usable position, PX4's failsafe lands or descends (`AUTO_DESCEND`).
+
+The fleet API alerts the pilot within about 1 s when a flying drone has any of these:
+
+- no 3D fix
+- GPS jamming or spoofing
+- a PX4 position failsafe (`global_position_invalid`, `local_position_invalid` or `local_position_accuracy_low`)
+- PX4 in `AUTO_DESCEND`
+
+The alert is a `gps_alert` event. Every change to that list is announced, and `gps_recovered` is sent when it clears.
+
+## Landing-zone check
+
+When a site has a cruise floor, a drone coming down to land (Land, or Return's final descent onto Home or a rally point) stops at the floor for 5 s. During that time the object detector checks for people or vehicles within 8 m of the pad:
+
+- If the pad is clear, the drone lands.
+- If the pad is occupied, the drone holds above the trees and diverts to a clear backup spot. If none is clear, it keeps holding for the pilot. Either way the pilot gets a `landing_zone_occupied` alert.
+- If the camera or detector is down, the drone lands and the log records that the zone was **not checked**.
+
+## Remote ID
+
+The `remote_id` check passes in either of two cases:
+
+- PX4's Open Drone ID is healthy and `COM_ARM_ODID >= 1`, so PX4 itself refuses to arm without Remote ID.
+- An admin attests that a standalone FAA DoC-listed broadcast module is fitted: `droneos bvlos attest drone1 MODULE SERIAL`. PX4 doesn't monitor a standalone module, so the attestation counts only for `remote_id_attestation_max_age_h` hours (12 by default). After that, check that the module is fitted and broadcasting, then attest again.
+
+## Known limitations
+
+- The **landing-zone check** and the **fleet API traffic abort** run in the fleet API, so they need the ground link. During a lost link, PX4's Return lands without the people check. Only traffic the drone receives itself (an onboard ADS-B receiver) can trigger the onboard abort.
+- The **pre-flight gate** runs in the fleet API. A drone armed some other way (RC, another ground station) skips it.
+- The **cruise floor** is enforced by the fleet API's command checks, not by PX4.
+- **Landed drones and traffic:** with `NAV_TRAFF_AVOID = 2`, PX4 also switches drones parked on the ground to Return when an aircraft conflicts. They can't arm until you switch them to Hold.
+- The evidence bundle holds the `.ulg` hash, not the `.ulg` itself.

@@ -1,3 +1,5 @@
+import calendar
+import json
 import os
 os.environ["FLEET_API_NO_AUTOSTART"] = "1"
 
@@ -279,6 +281,36 @@ def test_operator_stepping_in_stops_the_job(env):
     c.post("/api/v1/drones/drone2/job", json={"plugin": "patrol"}, headers=R)
     assert c.post("/api/v1/drones/drone2/control", json={"force": True}, headers=A).status_code == 200
     assert c.get("/api/v1/jobs?drone=drone2", headers=R).json()[0]["reason"] == "bob took control"
+
+
+def test_px4_failsafe_ends_the_job_so_its_plugin_cannot_override_return(env):
+    f, c = env
+    c.post("/api/v1/drones/drone2/job", json={"plugin": "patrol"}, headers=R)
+    check = c.app.state.check_failsafe
+    check({}, time.time())
+    assert c.get("/api/v1/drones/drone2/job", headers=R).json() is not None       # no failsafe: job keeps going
+    f.states["drone2"].update(failsafe=True, failsafe_reasons=["gcs_connection_lost"], nav_state="AUTO_RTL")
+    check({}, time.time())
+    assert c.get("/api/v1/drones/drone2/job", headers=R).json() is None
+    h = c.get("/api/v1/jobs?drone=drone2", headers=R).json()[0]
+    assert h["result"] == "stopped" and "gcs_connection_lost" in h["reason"]
+    assert f.plugins.calls[-1][1:3] == ("POST", f"/jobs/{h['id']}/stopped")
+    assert c.get("/api/v1/drones/drone2", headers=R).json()["controller"] is None
+    assert not any(x[0] == "drone2" and x[1] == "hold" for x in f.calls)          # never cancels PX4's Return
+
+
+def test_taking_over_a_flying_job_holds_the_drone_but_not_a_return(env):
+    f, c = env
+    c.post("/api/v1/drones/drone2/job", json={"plugin": "patrol"}, headers=R)
+    n = len(f.calls)
+    assert c.post("/api/v1/drones/drone2/control", json={"force": True}, headers=A).status_code == 200
+    assert ("drone2", "hold") in [x[:2] for x in f.calls[n:]]
+    c.delete("/api/v1/drones/drone2/control?force=true", headers=A)
+    c.post("/api/v1/drones/drone2/job", json={"plugin": "patrol"}, headers=R)
+    f.states["drone2"]["nav_state"] = "AUTO_RTL"
+    n = len(f.calls)
+    assert c.post("/api/v1/drones/drone2/control", json={"force": True}, headers=A).status_code == 200
+    assert ("drone2", "hold") not in [x[:2] for x in f.calls[n:]]
 
 
 def test_plugin_proxy(env):
@@ -926,7 +958,9 @@ def test_api_geofence_refuses_commands_outside(env):
                            control_path=c.app.state.log.path.parent / "c2.json", jobs_path=c.app.state.log.path.parent / "j2.json",
                            plugins=FakePlugins.manifests, plugin_call=f.plugins, geofence_path=c.app.state.log.path.parent / "fence2.json")
     c = TestClient(a)
+    f.states["drone2"]["arming_state"] = "DISARMED"   # fences change on the ground only
     r = c.put("/api/v1/geofence", json=body, headers=R)
+    f.states["drone2"]["arming_state"] = "ARMED"
     assert r.status_code == 200, r.text
     assert r.json()["drones"]["drone2"]["applies"] and pushed and pushed[-1][1]["fence"]["max_altitude_m"] == 40
     assert c.put("/api/v1/geofence", json={"inclusion": [[1, 2]]}, headers=R).status_code == 422
@@ -944,3 +978,454 @@ def test_api_geofence_refuses_commands_outside(env):
     assert c.delete("/api/v1/geofence", headers=R).json()["fence"] is None
     assert c.post("/api/v1/drones/drone2/goto", json={"north": 80, "east": 0}, headers=R).status_code == 200
     assert pushed[-1][1]["fence"] is None
+
+
+def test_ros_fleet_reuses_single_client_while_offline_and_stops_old_factory_on_reconnect(monkeypatch):
+    created = []
+
+    class FakeObserver:
+        def __init__(self):
+            self.stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    class FakeConnector:
+        def __init__(self):
+            self.disconnected = False
+
+        def disconnect(self):
+            self.disconnected = True
+
+    class FakeFactory:
+        def __init__(self):
+            self.maxDelay = 3600
+            self.noisy = True
+            self.stopped_trying = False
+            self.listeners_cleared = False
+            self.connector = FakeConnector()
+            self._proto = None
+            self._manager = type("Mgr", (), {"_log_observer": FakeObserver()})()
+
+        def stopTrying(self):
+            self.stopped_trying = True
+
+        def remove_all_listeners(self):
+            self.listeners_cleared = True
+
+    class FakeRos:
+        def __init__(self, host, port):
+            self.host, self.port = host, port
+            self.is_connected = False
+            self.factory = FakeFactory()
+            created.append(self)
+
+        def on(self, *_args):
+            pass
+
+        def run(self, timeout=10):
+            raise fleetmod.roslibpy.core.RosTimeoutError("Failed to connect to ROS")
+
+    monkeypatch.setattr(fleetmod.roslibpy, "Ros", FakeRos)
+    rf = fleetmod.RosFleet("127.0.0.1", 9090)
+
+    # 20 offline discovery ticks: only ONE Ros client is created and kept retrying in the background
+    for _ in range(20):
+        assert rf._ensure_connected() is False
+    assert len(created) == 1
+    first = created[0]
+    assert first.factory.maxDelay == fleetmod.DISCOVERY_INTERVAL
+    assert first.factory.noisy is False
+    assert not first.factory.stopped_trying
+
+    # Once that background client connects, _ensure_connected sees it without creating a second client
+    first.is_connected = True
+    assert rf._ensure_connected() is True
+    assert len(created) == 1
+
+    # Forced _reconnect stops background retries, disconnects socket, and detaches Twisted log observer
+    rf._reconnect("rosapi calls keep failing")
+    assert rf._ros is None
+    assert first.factory.stopped_trying is True
+    assert first.factory.connector.disconnected is True
+    assert first.factory.listeners_cleared is True
+    assert first.factory._manager._log_observer.stopped is True
+
+    # Next tick builds cleanly on a fresh client, and stop() cleans it up too
+    assert rf._ensure_connected() is False
+    assert len(created) == 2
+    rf.stop()
+    assert created[1].factory.stopped_trying is True
+    assert created[1].factory._manager._log_observer.stopped is True
+
+
+def test_get_geofence_reports_onboard_hash_and_vertex_count(env):
+    f, c = env
+    for n in ("drone1", "drone2"):
+        lat, lon = geomod.to_latlon(SITE, f.states[n]["local_x"], f.states[n]["local_y"])
+        f.states[n].update(latitude=lat, longitude=lon)
+    pushed = {}
+    f.publish_geofence = lambda n, m: pushed.__setitem__(n, m)
+    f.geofence_status = lambda n: (
+        {"hash": pushed[n]["hash"], "points": 4, "rally_points": 0, "error": None}
+        if n in pushed
+        else None
+    )
+    import app as appmod2
+    a = appmod2.create_app(
+        fleet=f,
+        tokens={"tr": "alice"},
+        log_path=c.app.state.log.path,
+        admins="alice",
+        control_path=c.app.state.log.path.parent / "c3.json",
+        jobs_path=c.app.state.log.path.parent / "j3.json",
+        plugins=FakePlugins.manifests,
+        plugin_call=f.plugins,
+        geofence_path=c.app.state.log.path.parent / "fence3.json",
+    )
+    c2 = TestClient(a)
+    f.states["drone2"]["arming_state"] = "DISARMED"   # fences change on the ground only
+    r = c2.put("/api/v1/geofence", json={"inclusion": _square(50), "max_altitude_m": 60}, headers=R)
+    f.states["drone2"]["arming_state"] = "ARMED"
+    assert r.status_code == 200
+    d1 = r.json()["drones"]["drone1"]
+    assert d1["applies"] is True
+    assert d1["onboard"] is True
+    assert d1["hash"] == d1["configured_hash"]
+    assert d1["points"] == 4
+    assert d1["rally_points"] == 0
+    assert d1["onboard_error"] is None
+
+
+def test_get_drone_reports_full_sensor_gps_health(env):
+    f, c = env
+    f.states["drone1"].update(
+        global_position_valid=True,
+        gps_fix_type="3D",
+        gps_satellites_used=10,
+        gps_hdop=0.704,
+        gps_vdop=1.098,
+        gps_accuracy_horizontal=0.901,
+        gps_accuracy_vertical=1.781,
+        gps_jamming_detected=False,
+        gps_spoofing_detected=False,
+    )
+    r = c.get("/api/v1/drones/drone1", headers=R)
+    assert r.status_code == 200
+    g = r.json()["gps"]
+    assert g["valid"] is True
+    assert g["fix"] == "3D" and g["fix_type"] == "3D"
+    assert g["satellites"] == 10 and g["satellites_used"] == 10
+    assert g["hdop"] == 0.7
+    assert g["vdop"] == 1.1
+    assert g["eph"] == 0.9
+    assert g["epv"] == 1.78
+    assert g["jamming_detected"] is False
+    assert g["spoofing_detected"] is False
+
+
+def test_geofence_rally_points_and_cruise_floor_validation(tmp_path):
+    r_ok = _ll(-10.0, 25.0)
+    f = geomod.validate(
+        {
+            "inclusion": _square(50),
+            "exclusions": [_square(6, 20, 0)],
+            "max_altitude_m": 50,
+            "min_cruise_altitude_m": 25,
+            "rally_points": [{"name": "R1", "lat": r_ok[0], "lon": r_ok[1], "alt_m": 0.0}],
+        }
+    )
+    assert f["min_cruise_altitude_m"] == 25.0
+    assert f["rtl_return_alt_m"] == 30.0  # defaults to max(30, min_cruise_altitude_m) <= max_altitude_m
+    assert len(f["rally_points"]) == 1
+    assert f["rally_points"][0]["name"] == "R1"
+
+    # When min_cruise_altitude_m > 30, default rtl_return_alt_m rises to match it
+    f_high = geomod.validate({"inclusion": _square(50), "max_altitude_m": 50, "min_cruise_altitude_m": 35})
+    assert f_high["rtl_return_alt_m"] == 35.0
+
+    # Legacy saved fence JSON without min_cruise_altitude_m / rally_points loads normalized defaults
+    legacy_path = tmp_path / "legacy_fence.json"
+    import json as _json
+    legacy_path.write_text(_json.dumps({"inclusion": _square(50), "exclusions": [], "max_altitude_m": 60, "by": "alice"}))
+    gf = geomod.Geofence(legacy_path)
+    loaded = gf.get()
+    assert loaded["min_cruise_altitude_m"] == 0.0
+    assert loaded["rtl_return_alt_m"] == 30.0
+    assert loaded["rally_points"] == []
+    assert loaded["by"] == "alice"
+
+    r_out = _ll(65.0, 0.0)
+    r_edge = _ll(48.5, 0.0)      # 1.5 m from 50 m edge (< MARGIN_M = 3 m)
+    r_in_exc = _ll(20.0, 0.0)    # inside exclusion centered at (20, 0)
+    r_near_exc = _ll(12.5, 0.0)  # 1.5 m from exclusion South edge at N=14 (< MARGIN_M = 3 m)
+
+    for bad, why in [
+        ({"inclusion": _square(50), "max_altitude_m": 50, "min_cruise_altitude_m": -5}, ">= 0"),
+        ({"inclusion": _square(50), "max_altitude_m": 50, "min_cruise_altitude_m": 50}, "below max_altitude_m"),
+        ({"inclusion": _square(50), "max_altitude_m": 50, "min_cruise_altitude_m": 25, "rtl_return_alt_m": 20}, ">= min_cruise_altitude_m"),
+        ({"inclusion": _square(50), "max_altitude_m": 50, "rtl_return_alt_m": 55}, "max_altitude_m"),
+        (
+            {"inclusion": _square(50), "exclusions": [_square(6, 20, 0)], "rally_points": [{"name": "Out", "lat": r_out[0], "lon": r_out[1]}]},
+            "outside the geofence",
+        ),
+        (
+            {"inclusion": _square(50), "exclusions": [_square(6, 20, 0)], "rally_points": [{"name": "Edge", "lat": r_edge[0], "lon": r_edge[1]}]},
+            "3 m of the geofence edge",
+        ),
+        (
+            {"inclusion": _square(50), "exclusions": [_square(6, 20, 0)], "rally_points": [{"name": "House", "lat": r_in_exc[0], "lon": r_in_exc[1]}]},
+            "inside exclusion 1",
+        ),
+        (
+            {"inclusion": _square(50), "exclusions": [_square(6, 20, 0)], "rally_points": [{"name": "Porch", "lat": r_near_exc[0], "lon": r_near_exc[1]}]},
+            "3 m of exclusion 1",
+        ),
+        (
+            {
+                "inclusion": _square(50),
+                "rally_points": [
+                    {"name": "R1", "lat": r_ok[0], "lon": r_ok[1]},
+                    {"name": "R1", "lat": _ll(-10.0, -25.0)[0], "lon": _ll(-10.0, -25.0)[1]},
+                ],
+            },
+            "duplicate rally point name",
+        ),
+    ]:
+        with pytest.raises(geomod.FenceError) as exc_info:
+            geomod.validate(bad)
+        assert why in str(exc_info.value), (why, str(exc_info.value))
+
+
+def test_api_geofence_publishes_rally_points_enforces_cruise_floor_and_tracks_onboard_hash(env):
+    f, c = env
+    for n in ("drone1", "drone2"):
+        lat, lon = geomod.to_latlon(SITE, f.states[n]["local_x"], f.states[n]["local_y"])
+        f.states[n].update(latitude=lat, longitude=lon)
+
+    pushed = {}
+    status_by_drone = {}
+
+    def _pub(n, m):
+        pushed[n] = m
+        fence_body = m["fence"]
+        if fence_body is not None:
+            pts = len(fence_body["inclusion"]) + sum(len(x) for x in fence_body["exclusions"])
+            status_by_drone[n] = {
+                "hash": m["hash"],
+                "points": pts,
+                "rally_points": len(fence_body["rally_points"]),
+                "rtl_return_alt_m": fence_body["rtl_return_alt_m"],
+                "error": None,
+            }
+        else:
+            status_by_drone[n] = {"hash": m["hash"], "points": 0, "rally_points": 0, "rtl_return_alt_m": None, "error": None}
+
+    f.publish_geofence = _pub
+    f.geofence_status = lambda n: status_by_drone.get(n)
+
+    import app as appmod2
+    a = appmod2.create_app(
+        fleet=f,
+        tokens={"tr": "alice"},
+        log_path=c.app.state.log.path,
+        admins="alice",
+        control_path=c.app.state.log.path.parent / "c_dos25.json",
+        jobs_path=c.app.state.log.path.parent / "j_dos25.json",
+        plugins=FakePlugins.manifests,
+        plugin_call=f.plugins,
+        geofence_path=c.app.state.log.path.parent / "fence_dos25.json",
+    )
+    c2 = TestClient(a)
+
+    r1_ll = _ll(5.0, -28.0)
+    body = {
+        "inclusion": _square(50),
+        "exclusions": [_square(5, 25, 20)],
+        "max_altitude_m": 50,
+        "min_cruise_altitude_m": 25,
+        "rtl_return_alt_m": 30,
+        "rally_points": [{"name": "R1", "lat": r1_ll[0], "lon": r1_ll[1], "alt_m": 0.0}],
+    }
+    f.states["drone2"]["arming_state"] = "DISARMED"   # fences change on the ground only
+    r = c2.put("/api/v1/geofence", json=body, headers=R)
+    f.states["drone2"]["arming_state"] = "ARMED"
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["fence"]["min_cruise_altitude_m"] == 25.0
+    assert out["fence"]["rtl_return_alt_m"] == 30.0
+    assert len(out["fence"]["rally_points"]) == 1
+    for n in ("drone1", "drone2"):
+        assert pushed[n]["fence"]["rally_points"][0]["name"] == "R1"
+        assert pushed[n]["fence"]["rtl_return_alt_m"] == 30.0
+        assert pushed[n]["fence"]["min_cruise_altitude_m"] == 25.0
+        d_st = out["drones"][n]
+        assert d_st["applies"] is True
+        assert d_st["onboard"] is True
+        assert d_st["hash"] == d_st["configured_hash"]
+        assert d_st["points"] == 8
+        assert d_st["rally_points"] == 1
+        assert d_st["rtl_return_alt_m"] == 30.0
+
+    # Hash mismatch flips onboard to False until drone loader echoes matching hash
+    status_by_drone["drone1"] = {**status_by_drone["drone1"], "hash": "000000000000"}
+    assert c2.get("/api/v1/geofence", headers=R).json()["drones"]["drone1"]["onboard"] is False
+    sync_res = c2.post("/api/v1/geofence/sync", headers=R)
+    assert sync_res.status_code == 200
+    assert sync_res.json()["drones"]["drone1"]["onboard"] is True
+
+    # Vertical takeoff at Home pad below 25 m floor is allowed; horizontal goto outside pad below 25 m is refused
+    assert c2.post("/api/v1/drones/drone1/takeoff", json={"altitude": 10}, headers=R).status_code == 200
+    # drone2 is hovering at 20 m AGL at Home (0, 0): short adjustment inside 10 m Home pad is allowed
+    assert c2.post("/api/v1/drones/drone2/goto", json={"north": 4, "east": -3, "altitude": 18}, headers=R).status_code == 200
+    # Horizontal goto outside pad at 20 m (< 25 m floor) is refused (both explicit and implicit current_alt)
+    r_low = c2.post("/api/v1/drones/drone2/goto", json={"north": -20, "east": 0, "altitude": 20}, headers=R)
+    assert r_low.status_code == 422 and "minimum safe cruise floor" in r_low.json()["detail"]
+    f.states["drone2"]["local_z"] = -18.0
+    r_implicit = c2.post("/api/v1/drones/drone2/goto", json={"north": -20, "east": 0}, headers=R)
+    assert r_implicit.status_code == 422 and "minimum safe cruise floor" in r_implicit.json()["detail"]
+    # Climbing to >= 25 m cruise floor succeeds
+    assert c2.post("/api/v1/drones/drone2/goto", json={"north": -20, "east": 0, "altitude": 28}, headers=R).status_code == 200
+
+
+
+
+def test_geofence_change_refused_while_flying_or_home_in_no_fly(env):
+    f, c = env
+    for n in ("drone1", "drone2"):
+        lat, lon = geomod.to_latlon(SITE, f.states[n]["local_x"], f.states[n]["local_y"])
+        f.states[n].update(latitude=lat, longitude=lon)
+    f.publish_geofence = lambda n, m: None
+    f.geofence_status = lambda n: None
+    import app as appmod2
+    a = appmod2.create_app(fleet=f, tokens={"tr": "alice"}, log_path=c.app.state.log.path, admins="alice",
+                           control_path=c.app.state.log.path.parent / "c9.json", jobs_path=c.app.state.log.path.parent / "j9.json",
+                           plugins=FakePlugins.manifests, plugin_call=f.plugins, geofence_path=c.app.state.log.path.parent / "fence9.json")
+    c2 = TestClient(a)
+    body = {"inclusion": _square(50), "max_altitude_m": 40}
+    r = c2.put("/api/v1/geofence", json=body, headers=R)           # drone2 is ARMED in the fixture
+    assert r.status_code == 409 and "drone2 is flying" in r.json()["detail"]
+    f.states["drone2"]["arming_state"] = "DISARMED"
+    r = c2.put("/api/v1/geofence", json={**body, "exclusions": [_square(5, 0, 0)]}, headers=R)
+    assert r.status_code == 422 and "inside a no-fly area" in r.json()["detail"]
+    assert c2.put("/api/v1/geofence", json=body, headers=R).status_code == 200
+
+
+def test_geofence_outside_bvlos_release_refused_in_bvlos_mode(env):
+    f, c = env
+    f.publish_geofence = lambda n, m: None
+    f.geofence_status = lambda n: None
+    import app as appmod2
+    a = appmod2.create_app(fleet=f, tokens={"tr": "alice"}, log_path=c.app.state.log.path, admins="alice",
+                           control_path=c.app.state.log.path.parent / "c10.json", jobs_path=c.app.state.log.path.parent / "j10.json",
+                           plugins=FakePlugins.manifests, plugin_call=f.plugins, geofence_path=c.app.state.log.path.parent / "fence10.json")
+    c = TestClient(a)
+    for n in f.states:
+        f.states[n]["arming_state"] = "DISARMED"
+    body = {"inclusion": _square(50), "max_altitude_m": 60, "rtl_return_alt_m": 30}
+    c.app.state.gate.set_enabled(True, "alice")
+    try:
+        r = c.put("/api/v1/geofence", json=body, headers=R)
+        assert r.status_code == 422 and "GF_MAX_VER_DIST" in r.json()["detail"]
+        r = c.put("/api/v1/geofence", json={**body, "max_altitude_m": 50, "rtl_return_alt_m": 20}, headers=R)
+        assert r.status_code == 422 and "RTL_RETURN_ALT" in r.json()["detail"]
+        r = c.put("/api/v1/geofence", json={**body, "max_altitude_m": 50}, headers=R)
+        assert r.status_code == 200, r.text
+    finally:
+        c.app.state.gate.set_enabled(False, "alice")
+    assert c.put("/api/v1/geofence", json=body, headers=R).status_code == 200      # BVLOS Mode off: dev fences allowed
+
+
+def test_fence_not_pushed_to_a_drone_without_valid_home(env):
+    f, c = env
+    for n in f.states:
+        lat, lon = geomod.to_latlon(SITE, f.states[n]["local_x"], f.states[n]["local_y"])
+        f.states[n].update(latitude=lat, longitude=lon, arming_state="DISARMED", home_position_valid=True)
+    f.states["drone1"]["home_position_valid"] = False        # GPS lost: lat/lon is a stale last fix
+    sent = []
+    f.publish_geofence = lambda n, m: sent.append(n)
+    f.geofence_status = lambda n: None
+    import app as appmod2
+    a = appmod2.create_app(fleet=f, tokens={"tr": "alice"}, log_path=c.app.state.log.path, admins="alice",
+                           control_path=c.app.state.log.path.parent / "c11.json", jobs_path=c.app.state.log.path.parent / "j11.json",
+                           plugins=FakePlugins.manifests, plugin_call=f.plugins, geofence_path=c.app.state.log.path.parent / "fence11.json")
+    c = TestClient(a)
+    assert c.put("/api/v1/geofence", json={"inclusion": _square(50), "max_altitude_m": 40}, headers=R).status_code == 200
+    assert "drone1" not in sent and "drone2" in sent
+    sent.clear()
+    assert c.delete("/api/v1/geofence", headers=R).status_code == 200     # a clear doesn't reach it either
+    assert "drone1" not in sent and "drone2" in sent
+    f.states["drone1"]["home_position_valid"] = True
+    sent.clear()
+    assert c.post("/api/v1/geofence/sync", headers=R).status_code == 200
+    assert "drone1" in sent
+
+
+def test_fence_resend_backs_off_and_skips_fences_the_loader_holds(env):
+    """The loader answers a deferred (armed) or refused fence with pending_hash / rejected_hash and re-checks it
+    itself; fleet_api used to re-send it every 5 s, and each re-send restarted the loader's upload."""
+    f, c = env
+    for n in f.states:
+        lat, lon = geomod.to_latlon(SITE, f.states[n]["local_x"], f.states[n]["local_y"])
+        f.states[n].update(latitude=lat, longitude=lon, arming_state="DISARMED", home_position_valid=True)
+    sent, status = [], {}
+    f.publish_geofence = lambda n, m: sent.append((n, m["hash"]))
+    f.geofence_status = lambda n: status.get(n)
+    import app as appmod2
+    a = appmod2.create_app(fleet=f, tokens={"tr": "alice"}, log_path=c.app.state.log.path, admins="alice",
+                           control_path=c.app.state.log.path.parent / "c12.json", jobs_path=c.app.state.log.path.parent / "j12.json",
+                           plugins=FakePlugins.manifests, plugin_call=f.plugins, geofence_path=c.app.state.log.path.parent / "fence12.json")
+    c = TestClient(a)
+    push = a.state.push_fences
+    assert c.put("/api/v1/geofence", json={"inclusion": _square(50), "max_altitude_m": 40}, headers=R).status_code == 200
+    h = dict(sent)["drone1"]
+    others = [n for n in f.states if n != "drone1"]
+    for n in others:
+        status[n] = {"hash": h, "error": None}                     # loaded on the other drones
+    import time as _time
+    t0 = _time.time()
+
+    def sends(t):
+        sent.clear()
+        push(now=t)
+        return [n for n, _ in sent]
+
+    status["drone1"] = {"hash": "oldfence", "error": "vehicle armed: fence upload deferred until disarmed",
+                        "pending_hash": h, "rejected_hash": None}
+    for k in range(1, 30):                                         # the PUT sent it; no re-send while the loader holds it as pending
+        assert sends(t0 + 5 * k) == []
+    status["drone1"] = {"hash": "oldfence", "error": "PX4 would reject the fence (inclusion polygon does not contain Home)",
+                        "pending_hash": None, "rejected_hash": h}
+    assert sends(t0 + 200) == []                                   # nor while it's refused
+    status["drone1"] = {"hash": None, "error": None, "pending_hash": None, "rejected_hash": None}   # loader restarted
+    got, t = [], t0 + 200
+    for k in range(1, 61):                                         # 5 min of 5 s ticks: backoff 5, 10, 20, 40, 60, 60...
+        t += 5
+        got += [t - t0 - 200 for n in sends(t) if n == "drone1"]
+    assert got == [5, 15, 35, 75, 135, 195, 255]
+    status["drone1"] = {"hash": h, "error": None}                  # confirmed: quiet
+    assert sends(t + 500) == []
+    assert c.post("/api/v1/geofence/sync", headers=R).status_code == 200   # an explicit sync still sends to every drone
+    assert {n for n, _ in sent} == set(f.states)
+    sent.clear()
+    assert c.put("/api/v1/geofence", json={"inclusion": _square(60), "max_altitude_m": 40}, headers=R).status_code == 200
+    put_at = _time.time()
+    h2 = dict(sent)["drone1"]
+    assert h2 != h
+    status["drone1"] = {"hash": h, "error": None, "pending_hash": None, "rejected_hash": h}   # stale status names the old fence
+    assert sends(put_at + 1) == []                                 # the PUT just sent h2; backoff applies, not a 5 s loop
+    assert "drone1" in sends(put_at + 6)                           # (the others haven't confirmed h2 either)
+
+
+def test_flight_events_cover_the_whole_flight_not_just_the_last_200_entries(tmp_path):
+    f = FakeFleet()
+    f.plugins = FakePlugins()
+    f._events_fn = None
+    appmod.create_app(fleet=f, tokens={"tr": "alice"}, log_path=tmp_path / "log.jsonl",
+                      control_path=tmp_path / "c.json", jobs_path=tmp_path / "j.json",
+                      plugins=FakePlugins.manifests, plugin_call=f.plugins, geofence_path=tmp_path / "g.json")
+    lines = [json.dumps({"time": "2026-12-01T00:00:%02dZ" % (i % 60), "drone": "drone1", "command": "c%d" % i})
+             for i in range(300)]
+    (tmp_path / "log.jsonl").write_text("\n".join(lines) + "\n")
+    t0 = calendar.timegm(time.strptime("2026-12-01T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ"))
+    assert len(f._events_fn("drone1", t0, t0 + 59)) == 300

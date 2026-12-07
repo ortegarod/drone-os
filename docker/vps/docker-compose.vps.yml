@@ -85,6 +85,9 @@ services:
       - FLEET_API_INSTALLED_PLUGINS=/var/lib/droneos/fleet_api_plugins.json
       - FLEET_API_OPERATORS=/var/lib/droneos/fleet_api_operators.json
       - FLEET_API_GEOFENCE=/var/lib/droneos/fleet_api_geofence.json
+      - FLEET_API_FLIGHTS=/var/lib/droneos/flights
+      - DRONEOS_GIT_SHA=${DRONEOS_GIT_SHA:-unknown}
+      - DRONEOS_FLEET_API_IMAGE_DIGEST=${DRONEOS_FLEET_API_IMAGE_DIGEST:-}
       - FLEET_API_ADMINS=${FLEET_API_ADMINS:-admin}
 
   # Plugin #1: Patrol (cloud part). The onboard part is the PATROL mode on each drone.

@@ -13,7 +13,10 @@ enum class NavState {
     AUTO_MISSION,
     AUTO_LOITER,
     AUTO_RTL,
+    POSITION_SLOW,
     ACRO,
+    AUTO_DESCEND,
+    TERMINATION,
     OFFBOARD,
     STAB,
     AUTO_TAKEOFF,
@@ -26,6 +29,7 @@ enum class NavState {
     EXTERNAL   // PX4 external (ROS 2) mode, nav_state EXTERNAL1..8 = 23..30 (VehicleStatus.msg); name via DroneState::nav_state_name
 };
 std::string nav_state_enum_to_string(NavState state);
+std::string sensor_gps_fix_type_to_string(uint8_t fix_type);
 
 // Landing State Enum based on VehicleLandDetected flags
 enum class LandingState {
@@ -115,4 +119,4 @@ struct Waypoint {
  * @param px4_state The PX4 navigation state value
  * @return The corresponding NavState enum
  */
-NavState px4_state_to_nav_state(uint8_t px4_state); 
+NavState px4_state_to_nav_state(uint8_t px4_state);

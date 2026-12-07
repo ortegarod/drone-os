@@ -8,10 +8,20 @@
 #include <functional> // Required for std::bind
 #include <thread> // Required for std::this_thread::sleep_for
 #include <cmath> // For std::sqrt, std::isnan
+#include <cstdlib>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <yaml-cpp/yaml.h>
 
 // Reported in /<drone>/capabilities. Package version + compile time of this file (UTC in the container).
 #ifndef DRONE_CORE_BUILD
 #define DRONE_CORE_BUILD "drone_core 0.0.1, compiled " __DATE__ " " __TIME__
+#endif
+#ifndef DRONE_CORE_GIT_SHA
+#define DRONE_CORE_GIT_SHA "unknown"
 #endif
 
 using namespace px4_msgs::msg;
@@ -22,10 +32,10 @@ using std::placeholders::_3;
 
 /**
  * @brief Constructs a new DroneController instance
- * 
+ *
  * Initializes the drone controller with ROS2 publishers and sets up initial state.
  * The drone starts in a connected state, ready for commands.
- * 
+ *
  * @param node Pointer to the ROS2 node
  * @param name Name of the drone
  * @param px4_namespace PX4 namespace for communication
@@ -41,7 +51,7 @@ DroneController::DroneController(rclcpp::Node* node, const std::string& name, co
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] OffboardControl created.", name_.c_str());
     drone_state_ = std::make_unique<DroneState>(node_, ns_, name_); // Re-enabled DroneState
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] DroneState created.", name_.c_str());
-    
+
     mission_manager_ = std::make_unique<drone_core::MissionManager>(node_, name_);
     mission_manager_->subscribe_px4_topics(ns_);
     mission_manager_->set_command_sender([this](uint16_t command, float p1, float p2, float p3) {
@@ -51,10 +61,10 @@ DroneController::DroneController(rclcpp::Node* node, const std::string& name, co
             }, NAN, p3);
     });
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] MissionManager created.", name_.c_str());
-    
+
     failsafe_monitor_ = std::make_unique<drone_core::FailsafeMonitor>(node_, ns_);
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] FailsafeMonitor created.", name_.c_str());
-    
+
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Drone components initialized. Creating services...", name_.c_str());
 
     takeoff_service_ = node_->create_service<std_srvs::srv::Trigger>(
@@ -98,7 +108,7 @@ DroneController::DroneController(rclcpp::Node* node, const std::string& name, co
     // Set offboard control reference in mission manager for waypoint execution
     mission_manager_->set_offboard_control(offboard_control_.get());
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission manager configured with offboard control.", name_.c_str());
-    
+
     // Set drone state reference in mission manager for position-based waypoint completion
     mission_manager_->set_drone_state(drone_state_.get());
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission manager configured with drone state feedback.", name_.c_str());
@@ -134,6 +144,7 @@ DroneController::DroneController(rclcpp::Node* node, const std::string& name, co
 
     setup_patrol_link();
     setup_capabilities();
+    setup_traffic_override();
     drone_agent_->set_effect_checker([this](const px4_msgs::msg::VehicleCommand& cmd) { return command_effect_seen(cmd); });
     post_flight_timer_ = node_->create_wall_timer(std::chrono::seconds(1), [this]() { post_flight_check(); });
     offboard_guard_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50), [this]() { offboard_guard_check(); });
@@ -213,7 +224,7 @@ DroneController::~DroneController()
 
 /**
  * @brief Sends an arm command to the drone
- * 
+ *
  * Uses the command relay to send a vehicle command to arm the drone.
  * The result is handled asynchronously through a callback.
  */
@@ -235,7 +246,7 @@ void DroneController::arm() {
 
 /**
  * @brief Sends a disarm command to the drone
- * 
+ *
  * Uses the command relay to send a vehicle command to disarm the drone.
  * The result is handled asynchronously through a callback.
  */
@@ -257,10 +268,10 @@ void DroneController::disarm() {
 
 /**
  * @brief Sets the target position and yaw for the drone
- * 
+ *
  * Updates the internal target position and yaw values.
  * These values will be used in the next trajectory setpoint message.
- * 
+ *
  * @param x Target x position in meters
  * @param y Target y position in meters
  * @param z Target z position in meters (negative is up in NED frame)
@@ -272,7 +283,7 @@ void DroneController::set_position(float x, float y, float z, float yaw) {
     target_z_ = z;
     target_yaw_ = yaw;
     // Delegate to OffboardControl to set target and manage publishing mode
-    offboard_control_->set_target_position(x, y, z, yaw); 
+    offboard_control_->set_target_position(x, y, z, yaw);
 }
 
 // Added implementation for set_velocity
@@ -283,7 +294,7 @@ void DroneController::set_velocity(float vx, float vy, float vz, float yaw_rate)
 
 /**
  * @brief Commands the drone to land
- * 
+ *
  * Sends a command to initiate the landing sequence.
  * The result is handled asynchronously through a callback.
  */
@@ -358,7 +369,7 @@ void DroneController::flight_termination() {
 
 /**
  * @brief Sets the drone to altitude control mode
- * 
+ *
  * Sends a command to switch the drone to altitude control mode.
  * The result is handled asynchronously through a callback.
  */
@@ -369,7 +380,7 @@ void DroneController::set_altitude_mode() {
 
 /**
  * @brief Sets the drone to position control mode
- * 
+ *
  * Sends a command to switch the drone to position control mode.
  * The result is handled asynchronously through a callback.
  */
@@ -392,10 +403,10 @@ bool DroneController::is_ready() const {
 // Added getter implementation
 NavState DroneController::get_nav_state() const {
     // Delegate to DroneState
-    if (!drone_state_) { 
+    if (!drone_state_) {
         // Should not happen if constructed properly
         RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] DroneState not initialized!", name_.c_str());
-        return NavState::UNKNOWN; 
+        return NavState::UNKNOWN;
     }
     return drone_state_->get_nav_state();
 }
@@ -403,16 +414,16 @@ NavState DroneController::get_nav_state() const {
 // Added getter implementation for ArmingState
 ArmingState DroneController::get_arming_state() const {
     // Delegate to DroneState
-    if (!drone_state_) { 
+    if (!drone_state_) {
         RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] DroneState not initialized!", name_.c_str());
-        return ArmingState::UNKNOWN; 
+        return ArmingState::UNKNOWN;
     }
     return drone_state_->get_arming_state();
 }
 
 /**
  * @brief Initiates the takeoff sequence using offboard position control
- * 
+ *
  * Enters offboard mode and commands a position 10m above the current location.
  * Uses local NED coordinates (z negative = up) which avoids AMSL altitude issues.
  */
@@ -522,7 +533,7 @@ bool DroneController::set_mode_sync(Px4CustomMode mode, std::chrono::millisecond
 
     drone_agent_->sendVehicleCommand(VehicleCommand::VEHICLE_CMD_DO_SET_MODE, param1, param2,
         // This callback executes in the ROS spin thread
-        [this, mode_str, &ack_promise](uint8_t result) { 
+        [this, mode_str, &ack_promise](uint8_t result) {
             bool success = (result == 0);
             if (success) {
                 RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Set mode to %s acknowledged [sync].", name_.c_str(), mode_str.c_str());
@@ -557,7 +568,7 @@ void DroneController::arm_callback(
     std::shared_ptr<std_srvs::srv::Trigger::Response> response)
 {
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Arm service called", name_.c_str());
-    
+
     // Pre-condition checks
     if (get_arming_state() == ArmingState::ARMED) {
         RCLCPP_WARN(node_->get_logger(), "[%s][Controller] Arm rejected: Drone is already armed.", name_.c_str());
@@ -577,7 +588,7 @@ void DroneController::arm_callback(
         RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Exception during arm command: %s", name_.c_str(), e.what());
         response->success = false;
         response->message = std::string("Exception during arm: ") + e.what();
-    } 
+    }
 }
 
 void DroneController::takeoff_callback(
@@ -600,7 +611,7 @@ void DroneController::takeoff_callback(
         response->message = "Takeoff rejected: Must be in OFFBOARD mode. Call set_offboard first.";
         return;
     }
-    
+
     try {
         this->takeoff();
         response->success = true;
@@ -611,7 +622,7 @@ void DroneController::takeoff_callback(
         RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Exception during takeoff command: %s", name_.c_str(), e.what());
         response->success = false;
         response->message = std::string("Exception during takeoff: ") + e.what();
-    } 
+    }
 }
 
 void DroneController::land_callback(
@@ -657,7 +668,7 @@ void DroneController::set_offboard_callback(
     std::shared_ptr<std_srvs::srv::Trigger::Response> response)
 {
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Set Offboard Mode service called", name_.c_str());
-    
+
     try {
         // 1. Get current position and yaw from DroneState
         float current_x, current_y, current_z;
@@ -666,14 +677,14 @@ void DroneController::set_offboard_callback(
         bool yaw_valid = !std::isnan(current_yaw);
 
         if (!pos_valid || !yaw_valid) {
-            RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Set Offboard rejected: Cannot get valid current pose (PosValid:%d, YawValid:%d)", 
+            RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Set Offboard rejected: Cannot get valid current pose (PosValid:%d, YawValid:%d)",
                          name_.c_str(), pos_valid, yaw_valid);
             response->success = false;
             response->message = "Cannot get valid current pose to initialize offboard";
             return;
         }
-        
-        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Current pose: X=%.2f, Y=%.2f, Z=%.2f, Yaw=%.2f", 
+
+        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Current pose: X=%.2f, Y=%.2f, Z=%.2f, Yaw=%.2f",
                     name_.c_str(), current_x, current_y, current_z, current_yaw);
 
         // 2. Set initial target to current pose
@@ -682,8 +693,8 @@ void DroneController::set_offboard_callback(
 
         // 3. Start the OffboardControl loop FIRST
         RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Calling offboard_control_->start() to ensure heartbeat...", name_.c_str());
-        offboard_control_->start(); 
-        
+        offboard_control_->start();
+
         // 4. Add a delay to allow PX4 to register the stream before switching mode
         // Not a blocking sleep: blocking the (single-threaded) executor starves the position subscription, and in
         // flight the 1 s staleness guard then stops the stream before PX4 ever switches (found in batch 1 test).
@@ -704,7 +715,7 @@ void DroneController::set_offboard_callback(
         RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Exception during set_offboard command: %s", name_.c_str(), e.what());
         response->success = false;
         response->message = std::string("Exception during set_offboard: ") + e.what();
-    } 
+    }
 }
 
 // Added set_position_mode_callback implementation
@@ -714,7 +725,7 @@ void DroneController::set_position_mode_callback(
     std::shared_ptr<std_srvs::srv::Trigger::Response> response)
 {
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Set Position Mode service called", name_.c_str());
-    
+
     // Pre-condition checks
     // Note: get_nav_state() returns NavState enum, check against NavState::POSCTL
     if (get_nav_state() == NavState::POSCTL) {
@@ -741,7 +752,7 @@ void DroneController::set_position_mode_callback(
         RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Exception during set_position_mode command: %s", name_.c_str(), e.what());
         response->success = false;
         response->message = std::string("Exception during set_position_mode: ") + e.what();
-    } 
+    }
 }
 
 void DroneController::return_to_launch_callback(
@@ -784,10 +795,10 @@ void DroneController::set_position_callback(
     const std::shared_ptr<drone_interfaces::srv::SetPosition::Request> request,
     std::shared_ptr<drone_interfaces::srv::SetPosition::Response> response)
 {
-    RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Set Position service called: X=%.2f, Y=%.2f, Z=%.2f, Yaw=%.2f", 
+    RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Set Position service called: X=%.2f, Y=%.2f, Z=%.2f, Yaw=%.2f",
                 name_.c_str(), request->x, request->y, request->z, request->yaw);
 
-    // Basic check: Is the drone in offboard mode? 
+    // Basic check: Is the drone in offboard mode?
     // You might want more sophisticated checks (e.g., is it armed? is it stable?)
     // Also accept while our offboard stream is running: set_offboard returns before PX4 reports
     // the OFFBOARD switch, and this only updates the target the stream publishes.
@@ -807,7 +818,7 @@ void DroneController::set_position_callback(
         RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Exception during set_position command: %s", name_.c_str(), e.what());
         response->success = false;
         response->message = std::string("Exception during set_position: ") + e.what();
-    } 
+    }
 }
 
 // --- Added GetState Callback Implementation ---
@@ -822,7 +833,7 @@ void DroneController::get_state_callback(
         // Get position data
         float local_x, local_y, local_z;
         bool position_valid = drone_state_->get_latest_local_position(local_x, local_y, local_z);
-        
+
         response->local_x = local_x;
         response->local_y = local_y;
         response->local_z = local_z;
@@ -835,7 +846,7 @@ void DroneController::get_state_callback(
         // Get velocity data
         float velocity_x, velocity_y, velocity_z;
         bool velocity_valid = drone_state_->get_latest_local_velocity(velocity_x, velocity_y, velocity_z);
-        
+
         response->velocity_x = velocity_x;
         response->velocity_y = velocity_y;
         response->velocity_z = velocity_z;
@@ -851,7 +862,7 @@ void DroneController::get_state_callback(
         double latitude, longitude;
         float altitude;
         bool global_position_valid = drone_state_->get_latest_global_position(latitude, longitude, altitude);
-        
+
         response->latitude = latitude;
         response->longitude = longitude;
         response->altitude = altitude;
@@ -917,7 +928,7 @@ void DroneController::get_state_callback(
 
         // Get flight performance data
         response->altitude_rate = velocity_z; // Use velocity_z as altitude rate
-        
+
         // Get safety status
         response->geofence_status = failsafe_data.geofence_breached ? "OUTSIDE" : "INSIDE";
         response->flight_time_elapsed = drone_state_->get_flight_time_elapsed();
@@ -927,8 +938,8 @@ void DroneController::get_state_callback(
         response->success = true;
         response->message = "State data retrieved successfully";
 
-        RCLCPP_DEBUG(node_->get_logger(), 
-                    "[%s][Controller] State: Pos(%.2f,%.2f,%.2f) Valid:%d, Armed:%s, Mode:%s", 
+        RCLCPP_DEBUG(node_->get_logger(),
+                    "[%s][Controller] State: Pos(%.2f,%.2f,%.2f) Valid:%d, Armed:%s, Mode:%s",
                     name_.c_str(), local_x, local_y, local_z, position_valid,
                     response->arming_state.c_str(), response->nav_state.c_str());
 
@@ -945,7 +956,7 @@ void DroneController::upload_mission_callback(const std::shared_ptr<rmw_request_
                                               std::shared_ptr<drone_interfaces::srv::UploadMission::Response> response)
 {
     try {
-        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Upload mission request: %zu waypoints", 
+        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Upload mission request: %zu waypoints",
                     name_.c_str(), request->waypoints.size());
 
         const std::string busy = busy_reason("upload_mission");
@@ -959,13 +970,13 @@ void DroneController::upload_mission_callback(const std::shared_ptr<rmw_request_
         }
         uint32_t mission_id;
         bool success = mission_manager_->upload_mission(request->waypoints, mission_id, request->cruise_speed);
-        
+
         response->success = success;
         response->mission_id = mission_id;
         response->cruise_speed_used = mission_manager_->get_cruise_speed();
         response->message = success ? "Mission uploaded successfully" : "Failed to upload mission";
-        
-        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission upload %s (ID: %u)", 
+
+        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission upload %s (ID: %u)",
                     name_.c_str(), success ? "succeeded" : "failed", mission_id);
 
     } catch (const std::exception& e) {
@@ -981,7 +992,7 @@ void DroneController::mission_control_callback(const std::shared_ptr<rmw_request
                                                std::shared_ptr<drone_interfaces::srv::MissionControl::Response> response)
 {
     try {
-        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission control command: %s", 
+        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission control command: %s",
                     name_.c_str(), request->command.c_str());
 
         bool success = false;
@@ -1065,13 +1076,13 @@ void DroneController::mission_control_callback(const std::shared_ptr<rmw_request
 
         // Get current mission status
         auto status = mission_manager_->get_mission_status();
-        
+
         response->success = success;
         response->message = message;
         response->current_item = status.current_item;
         response->total_items = status.total_items;
 
-        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission control result: %s", 
+        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission control result: %s",
                     name_.c_str(), message.c_str());
 
     } catch (const std::exception& e) {
@@ -1089,7 +1100,7 @@ void DroneController::get_mission_status_callback(const std::shared_ptr<rmw_requ
 {
     try {
         auto status = mission_manager_->get_mission_status();
-        
+
         response->success = true;
         response->message = "Mission status retrieved successfully";
         response->mission_valid = status.mission_valid;
@@ -1103,8 +1114,8 @@ void DroneController::get_mission_status_callback(const std::shared_ptr<rmw_requ
         response->failure_reason = status.failure_reason;
         response->mission_paused = status.mission_paused;
 
-        RCLCPP_DEBUG(node_->get_logger(), "[%s][Controller] Mission status: Valid:%d Running:%d Progress:%.1f%% (%u/%u)", 
-                     name_.c_str(), status.mission_valid, status.mission_running, 
+        RCLCPP_DEBUG(node_->get_logger(), "[%s][Controller] Mission status: Valid:%d Running:%d Progress:%.1f%% (%u/%u)",
+                     name_.c_str(), status.mission_valid, status.mission_running,
                      status.mission_progress * 100.0f, status.current_item, status.total_items);
 
     } catch (const std::exception& e) {
@@ -1190,11 +1201,374 @@ std::string json_escape(const std::string& in) {
     }
     return out;
 }
+
+std::string trim_ws(std::string s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+        s.erase(s.begin());
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+        s.pop_back();
+    }
+    return s;
+}
+
+bool valid_json_object_no_nan(const std::string& s) {
+    return s.size() >= 2 && s.front() == '{' && s.back() == '}' &&
+           s.find("NaN") == std::string::npos && s.find("nan") == std::string::npos &&
+           s.find("Inf") == std::string::npos && s.find("inf") == std::string::npos;
+}
+
+std::string serialize_params_map(const YAML::Node& map_node, int* out_com_arm_odid) {
+    if (!map_node || !map_node.IsMap()) {
+        return "";
+    }
+    std::string out = "{";
+    bool first = true;
+    for (auto it = map_node.begin(); it != map_node.end(); ++it) {
+        if (!it->first.IsScalar() || !it->second.IsScalar()) {
+            continue;
+        }
+        const std::string key = it->first.Scalar();
+        const std::string val = trim_ws(it->second.Scalar());
+        if (key.empty() || val.empty()) {
+            continue;
+        }
+        if (val == "NaN" || val == "nan" || val == ".nan" || val == "Inf" || val == "inf" || val == ".inf" ||
+            val == "-Inf" || val == "-inf" || val == "-.inf") {
+            continue;
+        }
+        if (key == "COM_ARM_ODID" && out_com_arm_odid) {
+            try { *out_com_arm_odid = std::stoi(val); } catch (...) {}
+        }
+        char* endp = nullptr;
+        const double dv = std::strtod(val.c_str(), &endp);
+        const bool is_num = (endp != val.c_str() && *endp == '\0' && std::isfinite(dv));
+        if (!first) {
+            out += ",";
+        }
+        first = false;
+        out += "\"" + json_escape(key) + "\":";
+        if (is_num || val == "true" || val == "false" || val == "null") {
+            out += val;
+        } else {
+            out += "\"" + json_escape(val) + "\"";
+        }
+    }
+    out += "}";
+    return first ? "" : out;
+}
 }  // namespace
 
+void DroneController::apply_companion_json(const std::string& raw_in) {
+    const std::string raw = trim_ws(raw_in);
+    if (!valid_json_object_no_nan(raw)) {
+        return;
+    }
+    YAML::Node doc;
+    try {
+        doc = YAML::Load(raw);
+    } catch (...) {
+        return;
+    }
+    if (!doc || !doc.IsMap()) {
+        return;
+    }
+    CompanionStatus next;
+    {
+        std::lock_guard<std::mutex> lock(companion_mutex_);
+        next = companion_status_;
+    }
+    if (doc["px4_firmware_version"]) {
+        if (doc["px4_firmware_version"].IsNull()) {
+            next.px4_firmware_version.clear();
+        } else if (doc["px4_firmware_version"].IsScalar()) {
+            const std::string v = doc["px4_firmware_version"].Scalar();
+            next.px4_firmware_version = (v == "null" || v == "~") ? "" : v;
+        }
+    }
+    if (doc["px4_git_sha"]) {
+        if (doc["px4_git_sha"].IsNull()) {
+            next.px4_git_sha.clear();
+        } else if (doc["px4_git_sha"].IsScalar()) {
+            const std::string v = doc["px4_git_sha"].Scalar();
+            next.px4_git_sha = (v == "null" || v == "~") ? "" : v;
+        }
+    }
+    if (doc["onboard_logger_ok"] && doc["onboard_logger_ok"].IsScalar()) {
+        try {
+            next.onboard_logger_ok = doc["onboard_logger_ok"].as<bool>();
+            next.has_logger_status = true;
+        } catch (...) {}
+    }
+    if (doc["onboard_disk_free_mb"] && doc["onboard_disk_free_mb"].IsScalar()) {
+        try {
+            const double mb = doc["onboard_disk_free_mb"].as<double>();
+            if (std::isfinite(mb) && mb >= 0.0) {
+                next.onboard_disk_free_mb = mb;
+            }
+        } catch (...) {}
+    }
+    if (doc["com_arm_odid"] && doc["com_arm_odid"].IsScalar()) {
+        try { next.com_arm_odid = doc["com_arm_odid"].as<int>(); } catch (...) {}
+    }
+    if (doc["odid_mav_fresh"] && doc["odid_mav_fresh"].IsScalar()) {
+        try { next.odid_mav_fresh = doc["odid_mav_fresh"].as<bool>(); } catch (...) {}
+    }
+    if (doc["odid_mav_status_ok"] && doc["odid_mav_status_ok"].IsScalar()) {
+        try { next.odid_mav_status_ok = doc["odid_mav_status_ok"].as<bool>(); } catch (...) {}
+    }
+    if (doc["odid_mav_error"]) {
+        if (doc["odid_mav_error"].IsNull()) {
+            next.odid_mav_error.clear();
+        } else if (doc["odid_mav_error"].IsScalar()) {
+            const std::string e = doc["odid_mav_error"].Scalar();
+            next.odid_mav_error = (e == "null" || e == "~") ? "" : e;
+        }
+    }
+    if (doc["px4_params"] && doc["px4_params"].IsMap()) {
+        int odid_param = next.com_arm_odid;
+        const std::string pjson = serialize_params_map(doc["px4_params"], &odid_param);
+        if (!pjson.empty()) {
+            next.px4_params_json = pjson;
+            next.com_arm_odid = odid_param;
+        }
+    } else if (doc["px4_params_json"] && doc["px4_params_json"].IsScalar()) {
+        const std::string pjson = trim_ws(doc["px4_params_json"].Scalar());
+        if (valid_json_object_no_nan(pjson)) {
+            next.px4_params_json = pjson;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(companion_mutex_);
+        companion_status_ = std::move(next);
+    }
+}
+
+void DroneController::setup_traffic_override() {
+    // traffic_bridge (src/traffic_bridge) flags action-level conflicts (NAV_TRAFF_A_HOR / A_VER / COLL_T geometry).
+    // drone_core aborts to AUTO_RTL in every mode a job flies (EXTERNAL/PATROL, OFFBOARD, AUTO_LOITER goto, ORBIT,
+    // AUTO_MISSION, AUTO_TAKEOFF, FOLLOW) and reports it once. It does not rely on PX4's own NAV_TRAFF_AVOID there:
+    // a cloud job re-commands goto/orbit and would pull the drone straight out of PX4's RTL, and PX4 v1.15.4
+    // mavlink_receiver.cpp:2512 turns ADSB_VEHICLE heading by 180 deg, so its own conflict test looks the wrong way.
+    traffic_avoidance_pub_ = node_->create_publisher<std_msgs::msg::String>(
+        "/" + name_ + "/traffic_avoidance", rclcpp::QoS(10).reliable());
+    traffic_conflict_sub_ = node_->create_subscription<std_msgs::msg::String>(
+        "/" + name_ + "/traffic_conflict", rclcpp::QoS(10).reliable(),
+        [this](const std_msgs::msg::String::SharedPtr msg) { on_traffic_conflict(msg->data); });
+    // Episode ends once the drone is out of the job modes (e.g. in AUTO_RTL): a later job can trigger it again.
+    traffic_episode_timer_ = node_->create_wall_timer(std::chrono::milliseconds(500), [this]() {
+        if (!traffic_abort_mode(drone_state_->get_raw_nav_state())) {
+            traffic_override_latched_ = false;
+        }
+    });
+}
+
+bool DroneController::traffic_abort_mode(uint8_t raw_nav) {
+    // Not when already returning/landing, terminated, or a pilot is flying by hand (PX4 NAV_TRAFF_AVOID still acts).
+    using VS = px4_msgs::msg::VehicleStatus;
+    switch (raw_nav) {
+        case VS::NAVIGATION_STATE_AUTO_RTL:
+        case VS::NAVIGATION_STATE_AUTO_LAND:
+        case VS::NAVIGATION_STATE_AUTO_PRECLAND:
+        case VS::NAVIGATION_STATE_DESCEND:
+        case VS::NAVIGATION_STATE_TERMINATION:
+        case VS::NAVIGATION_STATE_MANUAL:
+        case VS::NAVIGATION_STATE_ALTCTL:
+        case VS::NAVIGATION_STATE_POSCTL:
+        case VS::NAVIGATION_STATE_POSITION_SLOW:
+        case VS::NAVIGATION_STATE_ACRO:
+        case VS::NAVIGATION_STATE_STAB:
+            return false;
+        default:
+            return true;
+    }
+}
+
+void DroneController::on_traffic_conflict(const std::string& raw_in) {
+    const std::string raw = trim_ws(raw_in);
+    if (raw.empty() || raw.front() != '{') {
+        return;
+    }
+    YAML::Node ev;
+    try { ev = YAML::Load(raw); } catch (...) { return; }
+    if (!ev || !ev.IsMap()) {
+        return;
+    }
+    const uint8_t raw_nav = drone_state_->get_raw_nav_state();
+    const bool external = DroneState::is_external_nav_state(raw_nav);
+    const bool offboard = raw_nav == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD;
+    const bool airborne = get_arming_state() == ArmingState::ARMED &&
+                          drone_state_->get_landing_state() == LandingState::AIRBORNE;
+    auto s = [&ev](const char* k) -> std::string {
+        if (ev[k] && ev[k].IsScalar()) { const std::string v = ev[k].Scalar(); return (v == "~" || v == "null") ? "" : v; }
+        return "";
+    };
+    auto num = [&ev](const char* k) -> std::string {
+        if (ev[k] && ev[k].IsScalar()) {
+            const std::string v = ev[k].Scalar();
+            char* e = nullptr;
+            const double d = std::strtod(v.c_str(), &e);
+            if (e != v.c_str() && *e == '\0' && std::isfinite(d)) { char b[32]; std::snprintf(b, sizeof(b), "%.1f", d); return b; }
+        }
+        return "null";
+    };
+    if (!traffic_abort_mode(raw_nav) || !airborne) {
+        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] traffic conflict %s (range %s m): nav_state %s, no abort",
+                    name_.c_str(), s("icao").c_str(), num("range_m").c_str(), drone_state_->nav_state_name(raw_nav).c_str());
+        return;
+    }
+    if (traffic_override_latched_) {
+        return;
+    }
+    traffic_override_latched_ = true;
+    const std::string prev_mode = drone_state_->nav_state_name(raw_nav);
+    RCLCPP_WARN(node_->get_logger(), "[%s][Controller] TRAFFIC AVOIDANCE: %s (%s) range %s m rel_alt %s m in %s -> AUTO_RTL",
+                name_.c_str(), s("icao").c_str(), s("callsign").c_str(), num("range_m").c_str(), num("rel_alt_m").c_str(),
+                prev_mode.c_str());
+    if (external || offboard) {
+        release_control_to_px4("traffic avoidance");
+    }
+    return_to_launch();
+    const std::string cs = s("callsign");
+    std::string j = "{\"t\":" + std::to_string(node_->get_clock()->now().seconds()) +
+                    ",\"event\":\"traffic_avoidance_triggered\",\"icao\":\"" + json_escape(s("icao")) + "\"" +
+                    ",\"callsign\":" + (cs.empty() ? std::string("null") : "\"" + json_escape(cs) + "\"") +
+                    ",\"range_m\":" + num("range_m") + ",\"rel_alt_m\":" + num("rel_alt_m") +
+                    ",\"prev_mode\":\"" + json_escape(prev_mode) + "\",\"action\":\"AUTO_RTL\"}";
+    std_msgs::msg::String m;
+    m.data = j;
+    traffic_avoidance_pub_->publish(m);
+}
+
+void DroneController::refresh_px4_params() {
+    // 1. Companion status file fallback (/var/lib/droneos/px4_companion_<drone>.json) when topic not active or updated
+    if (!px4_companion_path_.empty()) {
+        struct stat cst{};
+        if (::stat(px4_companion_path_.c_str(), &cst) == 0) {
+            const long long cmtime = static_cast<long long>(cst.st_mtim.tv_sec) * 1000000000LL + cst.st_mtim.tv_nsec;
+            if (cmtime != px4_companion_mtime_ns_) {
+                std::ifstream cf(px4_companion_path_);
+                if (cf) {
+                    std::ostringstream css;
+                    css << cf.rdbuf();
+                    apply_companion_json(css.str());
+                    px4_companion_mtime_ns_ = cmtime;
+                }
+            }
+        }
+    }
+
+    // 2. Legacy / bootstrap px4_params_<drone>.json file
+    struct stat st{};
+    if (px4_params_path_.empty() || ::stat(px4_params_path_.c_str(), &st) != 0) {
+        if (px4_params_mtime_ns_ != -1) {
+            px4_params_mtime_ns_ = -1;
+            px4_params_json_.clear();
+        }
+        return;
+    }
+    const long long mtime_ns = static_cast<long long>(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
+    if (mtime_ns == px4_params_mtime_ns_) {
+        return;
+    }
+    std::ifstream f(px4_params_path_);
+    if (!f) {
+        return;
+    }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    std::string raw = trim_ws(ss.str());
+    if (valid_json_object_no_nan(raw)) {
+        try {
+            YAML::Node pdoc = YAML::Load(raw);
+            if (pdoc && pdoc["COM_ARM_ODID"] && pdoc["COM_ARM_ODID"].IsScalar()) {
+                const int odid_v = pdoc["COM_ARM_ODID"].as<int>();
+                std::lock_guard<std::mutex> lock(companion_mutex_);
+                companion_status_.com_arm_odid = odid_v;
+            }
+        } catch (...) {}
+        px4_params_json_ = std::move(raw);
+    } else {
+        px4_params_json_.clear();
+    }
+    px4_params_mtime_ns_ = mtime_ns;
+}
+
 std::string DroneController::capabilities_json(bool with_stamp) const {
+    CompanionStatus cs;
+    {
+        std::lock_guard<std::mutex> lock(companion_mutex_);
+        cs = companion_status_;
+    }
+
     // Small and NaN-free (rosbridge). Modes: onboard PX4 external modes drone_core can start (PATROL).
-    std::string j = "{\"drone\":\"" + json_escape(name_) + "\",\"drone_core_build\":\"" DRONE_CORE_BUILD "\",\"modes\":[";
+    std::string j = "{\"drone\":\"" + json_escape(name_) + "\",\"drone_core_git_sha\":\"" DRONE_CORE_GIT_SHA "\"";
+    j += ",\"drone_core_image_digest\":" +
+         (drone_core_image_digest_.empty() ? std::string("null") : ("\"" + json_escape(drone_core_image_digest_) + "\""));
+    j += ",\"drone_core_build\":\"" DRONE_CORE_BUILD "\"";
+    j += ",\"px4_firmware_version\":" +
+         (cs.px4_firmware_version.empty() ? std::string("null") : ("\"" + json_escape(cs.px4_firmware_version) + "\""));
+    j += ",\"px4_git_sha\":" +
+         (cs.px4_git_sha.empty() ? std::string("null") : ("\"" + json_escape(cs.px4_git_sha) + "\""));
+
+    // Remote ID: PX4 v1.15.4 VehicleStatus open_drone_id_system_{present,healthy}
+    // (openDroneIDCheck.cpp:51-82, Commander.cpp:2759-2773,2827-2833) + optional MAVLink #12915 OPEN_DRONE_ID_ARM_STATUS.
+    const DroneState::HealthData h = drone_state_->get_health();
+    bool odid_present = false;
+    bool odid_healthy = false;
+    bool odid_ok = false;
+    std::string odid_err;
+    if (h.status_valid) {
+        odid_present = h.open_drone_id_system_present;
+        odid_healthy = h.open_drone_id_system_healthy;
+        if (!odid_present) {
+            odid_ok = false;
+            odid_err = (cs.odid_mav_fresh && !cs.odid_mav_error.empty()) ? cs.odid_mav_error : "Open Drone ID system missing";
+        } else if (!odid_healthy) {
+            odid_ok = false;
+            odid_err = (cs.odid_mav_fresh && !cs.odid_mav_error.empty()) ? cs.odid_mav_error : "Open Drone ID system not ready";
+        } else if (cs.odid_mav_fresh && !cs.odid_mav_status_ok) {
+            odid_ok = false;
+            odid_err = cs.odid_mav_error.empty() ? "Open Drone ID pre-arm check failed" : cs.odid_mav_error;
+        } else {
+            odid_ok = true;
+            odid_err.clear();
+        }
+    } else if (cs.odid_mav_fresh) {
+        odid_present = true;
+        odid_healthy = cs.odid_mav_status_ok;
+        odid_ok = cs.odid_mav_status_ok;
+        odid_err = odid_ok ? "" : (cs.odid_mav_error.empty() ? "Open Drone ID system not ready" : cs.odid_mav_error);
+    } else {
+        odid_ok = false;
+        odid_err = "Open Drone ID status unavailable";
+    }
+    j += ",\"remote_id\":{\"status_ok\":" + std::string(odid_ok ? "true" : "false") +
+         ",\"error\":\"" + json_escape(odid_err) + "\"" +
+         ",\"com_arm_odid\":" + std::to_string(cs.com_arm_odid) +
+         ",\"system_present\":" + std::string(odid_present ? "true" : "false") +
+         ",\"system_healthy\":" + std::string(odid_healthy ? "true" : "false") + "}";
+
+    double disk_mb = cs.onboard_disk_free_mb;
+    bool logger_ok = cs.onboard_logger_ok;
+    if (!cs.has_logger_status) {
+        struct statvfs vfs{};
+        const std::string probe_dir = px4_params_path_.empty() ? "/tmp" : px4_params_path_.substr(0, px4_params_path_.find_last_of('/'));
+        if (::statvfs(probe_dir.c_str(), &vfs) == 0) {
+            disk_mb = (static_cast<double>(vfs.f_bavail) * static_cast<double>(vfs.f_frsize)) / (1024.0 * 1024.0);
+        }
+        logger_ok = (disk_mb >= 64.0);
+    }
+    j += ",\"onboard_logger_ok\":" + std::string(logger_ok ? "true" : "false");
+    if (std::isfinite(disk_mb) && disk_mb >= 0.0) {
+        char mb_buf[48];
+        std::snprintf(mb_buf, sizeof(mb_buf), "%.1f", disk_mb);
+        j += ",\"onboard_disk_free_mb\":" + std::string(mb_buf);
+    } else {
+        j += ",\"onboard_disk_free_mb\":null";
+    }
+
+    j += ",\"modes\":[";
     drone_interfaces::msg::PatrolStatus s;
     const bool fresh = patrol_fresh(&s);
     bool seen;
@@ -1211,6 +1585,11 @@ std::string DroneController::capabilities_json(bool with_stamp) const {
         j += ",\"version\":null}";   // drone_patrol does not report a version (PatrolStatus has no field)
     }
     j += "]";
+
+    const std::string& eff_params = !cs.px4_params_json.empty() ? cs.px4_params_json : px4_params_json_;
+    if (!eff_params.empty()) {
+        j += ",\"px4_params\":" + eff_params;
+    }
     if (with_stamp) {
         j += ",\"stamp\":" + std::to_string(node_->get_clock()->now().seconds());
     }
@@ -1218,6 +1597,7 @@ std::string DroneController::capabilities_json(bool with_stamp) const {
 }
 
 void DroneController::publish_capabilities(bool force) {
+    refresh_px4_params();
     const std::string content = capabilities_json(false);
     const auto now = std::chrono::steady_clock::now();
     if (!force && content == capabilities_last_ && now - capabilities_sent_ < std::chrono::seconds(5)) {
@@ -1234,8 +1614,23 @@ void DroneController::publish_capabilities(bool force) {
 }
 
 void DroneController::setup_capabilities() {
+    const char* img_dig = std::getenv("DRONE_CORE_IMAGE_DIGEST");
+    if (img_dig && *img_dig) {
+        drone_core_image_digest_ = img_dig;
+    }
+    const char* dir = std::getenv("DRONEOS_PX4_PARAMS_DIR");
+    const std::string state_dir = (dir && *dir) ? dir : "/var/lib/droneos";
+    px4_params_path_ = state_dir + "/px4_params_" + name_ + ".json";
+    px4_companion_path_ = state_dir + "/px4_companion_" + name_ + ".json";
     capabilities_pub_ = node_->create_publisher<std_msgs::msg::String>(
         "/" + name_ + "/capabilities", rclcpp::QoS(1).reliable().transient_local());
+    companion_status_sub_ = node_->create_subscription<std_msgs::msg::String>(
+        "/" + name_ + "/px4_companion_status", rclcpp::QoS(1).reliable().transient_local(),
+        [this](const std_msgs::msg::String::SharedPtr msg) {
+            companion_topic_seen_ = true;
+            apply_companion_json(msg->data);
+            publish_capabilities(false);
+        });
     // Checked every 1 s: published at once on change, otherwise every 5 s.
     capabilities_timer_ = node_->create_wall_timer(std::chrono::seconds(1), [this]() { publish_capabilities(false); });
     publish_capabilities(true);

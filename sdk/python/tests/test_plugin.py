@@ -95,7 +95,8 @@ def test_completed_job_ends_itself_with_its_report(tmp_path):
     assert f.end() == [{"id": "j1", "result": "completed", "reason": "1 photo", "links": {"report": "j1"}}]
     rep = c.get("/reports/j1").json()
     assert rep["status"] == "completed" and rep["summary"] == "1 photo" and rep["seen"] == ["person"]
-    assert rep["photos"][0] | {"time": 0} == {"n": 1, "time": 0, "north": 3.0, "east": 4.0, "altitude": 50.0, "what": "roof"}
+    assert rep["photos"][0] | {"time": 0} == {"n": 1, "time": 0, "north": 3.0, "east": 4.0, "altitude": 50.0, "what": "roof",
+                                              "heading": None, "lat": None, "lon": None, "alt_msl": None, "hdop": None}
     assert c.get("/reports/j1/photos/1.jpg").content == b"\xff\xd8jpg"
     assert [x["id"] for x in c.get("/reports?drone=drone1").json()] == ["j1"]
     assert c.get("/jobs/j1").json()["running"] is False
@@ -280,3 +281,87 @@ def test_fence_in_the_drones_own_north_east(tmp_path):
     run(c, p, {})
     assert got == [{"inclusion": [[100.0, 0.0], [0.0, 50.0], [-20.0, 0.0]], "exclusions": [], "max_altitude": 60,
                     "radius": 300.0}]
+
+
+
+class GpsFleet(Fleet):
+    """Fleet whose drone reports a GPS position (valid unless told otherwise)."""
+
+    def __init__(self, gps=None, **kw):
+        super().__init__(**kw)
+        self.gps = gps if gps is not None else {"lat": 45.0001, "lon": 10.0004, "alt_msl": 210.5, "valid": True, "hdop": 0.8}
+
+    def request(self, method, path, body=None, timeout=30, raw=False):
+        s = super().request(method, path, body, timeout, raw)
+        if method == "GET" and isinstance(s, dict) and "position" in s:
+            s["gps"] = dict(self.gps)
+            s["position"]["heading"] = 92.0
+        return s
+
+
+def test_photo_is_tagged_with_gps_position(tmp_path):
+    p, c = make(tmp_path, GpsFleet())
+
+    @p.job
+    def demo(job):
+        job.climb(30)
+        job.photo(what="roof, south side")
+
+    run(c, p, {})
+    ph = c.get("/reports/j1").json()["photos"][0]
+    assert (ph["lat"], ph["lon"], ph["alt_msl"], ph["hdop"], ph["heading"]) == (45.0001, 10.0004, 210.5, 0.8, 92.0)
+    assert (ph["north"], ph["east"], ph["what"]) == (3.0, 4.0, "roof, south side")
+
+
+@pytest.mark.parametrize("gps", [{"lat": 45.0, "lon": 10.0, "valid": False},       # no fix: a stale last position
+                                 {"lat": 0.0, "lon": 0.0, "valid": True},           # 0/0: never a real position
+                                 {}])                                               # no gps block at all
+def test_photo_without_a_good_fix_has_no_gps_position(tmp_path, gps):
+    p, c = make(tmp_path, GpsFleet(gps=gps))
+
+    @p.job
+    def demo(job):
+        job.photo()
+
+    run(c, p, {})
+    ph = c.get("/reports/j1").json()["photos"][0]
+    assert ph["lat"] is None and ph["lon"] is None and ph["alt_msl"] is None
+    assert ph["north"] == 3.0   # the local position is still there
+
+
+def test_findings_and_the_customer_report_page(tmp_path):
+    p, c = make(tmp_path, GpsFleet())
+
+    @p.job
+    def demo(job, site: str = "1200 Example Rd <test>"):
+        job.climb(30)
+        a = job.photo(what="NE corner")
+        job.photo()
+        job.finding("Lifted shingles near ridge", severity="major", photo=a["n"])
+        job.finding("Gutter debris")
+        with pytest.raises(ValueError):
+            job.finding("x", severity="catastrophic")
+        return "2 photos, 2 findings"
+
+    run(c, p, {})
+    rep = c.get("/reports/j1").json()
+    assert [(f["n"], f["severity"], f["photo"]) for f in rep["findings"]] == [(1, "major", 1), (2, "note", None)]
+    r = c.get("/reports/j1/report.html")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    page = r.text
+    assert "Demo inspection" in page and "1200 Example Rd &lt;test&gt;" in page and "<test>" not in page
+    assert "Lifted shingles near ridge" in page and page.index("Lifted shingles") < page.index("Gutter debris")
+    assert "45.000100, 10.000400" in page and 'src="photos/1.jpg"' in page and "2/2" in page
+    assert "<svg" in page and 'href="#photo-1"' in page
+    d = c.get("/reports/j1/report.html?download=1")
+    assert "attachment" in d.headers["content-disposition"] and "data:image/jpeg;base64," in d.text
+    assert 'src="photos/' not in d.text
+    assert c.get("/reports/nope/report.html").status_code == 404
+
+
+def test_report_page_renders_an_empty_or_failed_job():
+    from droneos.report import render_html
+    page = render_html({"id": "x", "plugin": "inspect", "status": "failed", "photos": [], "events": []})
+    assert "Inspect inspection" in page and "No photos." in page and "<svg" not in page
+    page = render_html({"photos": [{"n": 1, "north": None, "east": None}], "findings": [{"what": "?", "severity": "odd"}]})
+    assert "no GPS position" in page and "?" in page

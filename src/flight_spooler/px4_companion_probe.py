@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""PX4 companion probe: firmware version, live safety params, Remote ID and logger health over local MAVLink.
+
+Feeds drone_core's /<drone>/capabilities through /<drone>/px4_companion_status (std_msgs/String JSON,
+RELIABLE + TRANSIENT_LOCAL) and, optionally, <state_dir>/px4_companion_<drone>.json.
+
+PX4 v1.15.4 references:
+  - AUTOPILOT_VERSION (#148) on MAV_CMD_REQUEST_MESSAGE: src/modules/mavlink/mavlink_main.cpp:1078-1087.
+    flight_sw_version = px4_firmware_version() -> major/minor/patch in bytes 3/2/1, type in byte 0.
+    flight_custom_version = little-endian px4_firmware_version_binary() (git hash); the low 3 bytes may
+    carry the vendor version. Reversed bytes = git hash prefix.
+  - PARAM_VALUE int32 params are encoded bytewise in the float field (MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_BYTEWISE,
+    mavlink_parameters.cpp:481-488).
+  - SDLOG_MODE (logger/params.c:56-68): -1 disables the PX4 logger.
+  - OPEN_DRONE_ID_ARM_STATUS (#12915) is not emitted by PX4 v1.15.4 itself; used if a Remote ID module sends it.
+
+Connects to the local mavlink_hub as an ad-hoc udpout client (the hub --listen port registers it as a dynamic
+peer). Never sends HEARTBEAT, so it cannot mask GCS datalink loss (NAV_DLL_ACT) or offboard loss.
+"""
+
+import json
+import math
+import os
+import struct
+import threading
+import time
+
+# Wire contract: 24 safety-critical params.
+CONTRACT_PARAMS = (
+    "NAV_DLL_ACT", "COM_DL_LOSS_T", "COM_FAIL_ACT_T", "COM_OBL_RC_ACT", "COM_LOW_BAT_ACT",
+    "GF_ACTION", "GF_MAX_HOR_DIST", "GF_MAX_VER_DIST", "RTL_TYPE", "RTL_RETURN_ALT",
+    "EKF2_HGT_REF", "EKF2_BARO_CTRL", "EKF2_BARO_NOISE", "EKF2_NOAID_TOUT",
+    "COM_ARM_WO_GPS", "COM_POSCTL_NAVL", "COM_POS_FS_EPH", "COM_POS_FS_DELAY", "MPC_LAND_SPEED",
+    "NAV_TRAFF_AVOID", "NAV_TRAFF_A_HOR", "NAV_TRAFF_A_VER", "NAV_TRAFF_COLL_T", "COM_ARM_ODID",
+)
+# Read for health only (not published in px4_params).
+HEALTH_PARAMS = ("SDLOG_MODE",)
+WATCHED_TYPES = ["AUTOPILOT_VERSION", "PARAM_VALUE", "OPEN_DRONE_ID_ARM_STATUS"]
+
+MAVLINK_MSG_ID_AUTOPILOT_VERSION = 148
+MAV_CMD_REQUEST_MESSAGE = 512
+# MAV_PARAM_TYPE 1..6 = (u)int8/16/32, bytewise in the float; 9 = REAL32. PX4 uses INT32 (6) and REAL32 (9).
+_INT_PARAM_TYPES = {1: "<B", 2: "<b", 3: "<H", 4: "<h", 5: "<I", 6: "<i"}
+
+MIN_DISK_FREE_MB = 64.0
+ODID_FRESH_S = 5.0
+# No AUTOPILOT_VERSION/PARAM_VALUE from PX4 for this long -> firmware fields go null (fail closed for the pre-flight gate).
+LINK_STALE_S = 30.0
+
+
+def decode_flight_sw_version(v):
+    """px4_firmware_version() uint32 -> 'major.minor.patch' (None if 0/invalid)."""
+    try:
+        v = int(v) & 0xFFFFFFFF
+    except (TypeError, ValueError):
+        return None
+    if v == 0:
+        return None
+    return f"{(v >> 24) & 0xFF}.{(v >> 16) & 0xFF}.{(v >> 8) & 0xFF}"
+
+
+def decode_git_sha(custom_version):
+    """flight_custom_version uint8[8] (little-endian uint64 git hash) -> lowercase hex prefix, or None.
+
+    Trailing zero bytes (vendor version 0) are dropped, never below the 5 guaranteed hash bytes (10 hex).
+    """
+    if custom_version is None:
+        return None
+    if isinstance(custom_version, (bytes, bytearray)):
+        raw = bytes(custom_version)
+    else:
+        try:
+            raw = bytes(int(b) & 0xFF for b in custom_version)
+        except (TypeError, ValueError):
+            return None
+    raw = raw[:8]
+    if len(raw) < 8 or not any(raw):
+        return None
+    be = raw[::-1]
+    while len(be) > 5 and be[-1] == 0:
+        be = be[:-1]
+    return be.hex()
+
+
+def decode_param_value(value, param_type):
+    """PARAM_VALUE.param_value + param_type -> int or float (None if not finite)."""
+    fmt = _INT_PARAM_TYPES.get(int(param_type))
+    if fmt is not None:
+        raw = struct.pack("<f", float(value))
+        return struct.unpack(fmt, raw[: struct.calcsize(fmt)])[0]
+    f = float(value)
+    if not math.isfinite(f):
+        return None
+    return round(f, 6)
+
+
+def _cstr(s):
+    if isinstance(s, (bytes, bytearray)):
+        s = s.decode("ascii", errors="ignore")
+    return str(s or "").split("\x00", 1)[0].strip()
+
+
+def disk_free_mb(path):
+    try:
+        st = os.statvfs(path)
+    except (OSError, TypeError):
+        return None
+    return round(st.f_bavail * st.f_frsize / (1024.0 * 1024.0), 1)
+
+
+def dir_writable(path):
+    return bool(path) and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)
+
+
+class CompanionState:
+    """Pure state + payload builder, fed decoded MAVLink messages."""
+
+    def __init__(self, spool_dir, clock=time.monotonic):
+        self.spool_dir = spool_dir
+        self.clock = clock
+        self.fw_version = None
+        self.git_sha = None
+        self.params = {}
+        self.health_params = {}
+        self.odid_rx_mono = None
+        self.odid_status_ok = False
+        self.odid_error = ""
+        self.last_rx_mono = None
+
+    def handle(self, msg):
+        t = msg.get_type()
+        now = self.clock()
+        if t == "AUTOPILOT_VERSION":
+            fw = decode_flight_sw_version(getattr(msg, "flight_sw_version", 0))
+            if fw:
+                self.fw_version = fw
+            sha = decode_git_sha(getattr(msg, "flight_custom_version", None))
+            if sha:
+                self.git_sha = sha
+            self.last_rx_mono = now
+            return True
+        if t == "PARAM_VALUE":
+            name = _cstr(msg.param_id)
+            if name not in CONTRACT_PARAMS and name not in HEALTH_PARAMS:
+                return False
+            val = decode_param_value(msg.param_value, msg.param_type)
+            if val is None:
+                return False
+            (self.params if name in CONTRACT_PARAMS else self.health_params)[name] = val
+            self.last_rx_mono = now
+            return True
+        if t == "OPEN_DRONE_ID_ARM_STATUS":
+            # MAV_ODID_ARM_STATUS_GOOD_TO_ARM = 0
+            self.odid_status_ok = int(getattr(msg, "status", 1)) == 0
+            self.odid_error = _cstr(getattr(msg, "error", ""))
+            self.odid_rx_mono = now
+            return True
+        return False
+
+    def link_stale(self):
+        return self.last_rx_mono is None or (self.clock() - self.last_rx_mono) > LINK_STALE_S
+
+    def missing_params(self):
+        return [p for p in CONTRACT_PARAMS + HEALTH_PARAMS if p not in self.params and p not in self.health_params]
+
+    def payload(self, wall_now=None):
+        now = self.clock()
+        disk = disk_free_mb(self.spool_dir)
+        sdlog = self.health_params.get("SDLOG_MODE")
+        logger_ok = bool(
+            dir_writable(self.spool_dir)
+            and disk is not None
+            and disk >= MIN_DISK_FREE_MB
+            and sdlog is not None
+            and int(sdlog) >= 0
+        )
+        odid_fresh = self.odid_rx_mono is not None and (now - self.odid_rx_mono) <= ODID_FRESH_S
+        stale = self.link_stale()
+        out = {
+            "px4_firmware_version": None if stale else self.fw_version,
+            "px4_git_sha": None if stale else self.git_sha,
+            "px4_link_ok": not stale,
+            "onboard_logger_ok": logger_ok,
+            "onboard_disk_free_mb": disk,
+            "px4_sdlog_mode": sdlog,
+            "odid_mav_fresh": bool(odid_fresh),
+            "odid_mav_status_ok": bool(odid_fresh and self.odid_status_ok),
+            "odid_mav_error": self.odid_error if odid_fresh else "",
+            "px4_link_age_s": None if self.last_rx_mono is None else round(now - self.last_rx_mono, 1),
+            "stamp": round(time.time() if wall_now is None else wall_now, 3),
+        }
+        if "COM_ARM_ODID" in self.params:
+            out["com_arm_odid"] = int(self.params["COM_ARM_ODID"])
+        if self.params:
+            out["px4_params"] = {k: self.params[k] for k in CONTRACT_PARAMS if k in self.params}
+        return out
+
+    def fingerprint(self):
+        p = self.payload(wall_now=0)
+        p.pop("px4_link_age_s", None)
+        p.pop("onboard_disk_free_mb", None)
+        return json.dumps(p, sort_keys=True)
+
+
+class Px4CompanionProbe:
+    """Background thread: requests AUTOPILOT_VERSION + params; on_payload(dict) on change or every publish period."""
+
+    def __init__(self, mavlink_url, sysid, spool_dir, on_payload, param_period_s=10.0, publish_period_s=5.0,
+                 logger=None, conn_factory=None):
+        self.url = mavlink_url
+        self.sysid = int(sysid)
+        self.on_payload = on_payload
+        self.param_period_s = float(param_period_s)
+        self.publish_period_s = float(publish_period_s)
+        self.log = logger
+        self.conn_factory = conn_factory
+        self.state = CompanionState(spool_dir)
+        self._stop = threading.Event()
+        self._thread = None
+        self._conn = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="px4_companion_probe", daemon=True)
+        self._thread.start()
+        return self._thread
+
+    def stop(self, timeout=2.0):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+
+    def _open(self):
+        if self.conn_factory is not None:
+            return self.conn_factory(self.url)
+        from pymavlink import mavutil
+
+        # 246/192: probe ids (the flight_spooler ulog resolver uses 246/191).
+        return mavutil.mavlink_connection(self.url, source_system=246, source_component=192, dialect="common")
+
+    def request_version(self):
+        self._conn.mav.command_long_send(
+            self.sysid, 1, MAV_CMD_REQUEST_MESSAGE, 0, float(MAVLINK_MSG_ID_AUTOPILOT_VERSION), 0, 0, 0, 0, 0, 0
+        )
+
+    def request_params(self):
+        for name in CONTRACT_PARAMS + HEALTH_PARAMS:
+            self._conn.mav.param_request_read_send(self.sysid, 1, name.encode("ascii"), -1)
+
+    def _emit(self):
+        try:
+            self.on_payload(self.state.payload())
+        except Exception as exc:  # a sink error never kills the probe
+            if self.log:
+                self.log.warning(f"px4_companion_probe: sink error {type(exc).__name__}: {exc}")
+
+    def poll_once(self, now, next_req, next_pub, timeout=0.2):
+        """One loop step; returns (next_req, next_pub)."""
+        if now >= next_req:
+            if self.state.fw_version is None or self.state.git_sha is None or self.state.link_stale():
+                self.request_version()
+            self.request_params()
+            incomplete = bool(self.state.missing_params()) or self.state.fw_version is None
+            next_req = now + (min(2.0, self.param_period_s) if incomplete else self.param_period_s)
+        before = self.state.fingerprint()
+        msg = self._conn.recv_match(type=WATCHED_TYPES, blocking=True, timeout=timeout)
+        while msg is not None:
+            src = msg.get_srcSystem() if hasattr(msg, "get_srcSystem") else self.sysid
+            if src == self.sysid:
+                self.state.handle(msg)
+            msg = self._conn.recv_match(type=WATCHED_TYPES, blocking=False)
+        if self.state.fingerprint() != before or now >= next_pub:
+            self._emit()
+            next_pub = now + self.publish_period_s
+        return next_req, next_pub
+
+    def _run(self):
+        backoff = 1.0
+        while not self._stop.is_set():
+            try:
+                self._conn = self._open()
+                if self.log:
+                    self.log.info(f"px4_companion_probe: {self.url} sysid {self.sysid}")
+                next_req = next_pub = 0.0
+                while not self._stop.is_set():
+                    next_req, next_pub = self.poll_once(time.monotonic(), next_req, next_pub)
+                    backoff = 1.0
+            except Exception as exc:
+                if self.log:
+                    self.log.warning(f"px4_companion_probe: {type(exc).__name__}: {exc}; retry in {backoff:.0f} s")
+                self._emit()
+                self._stop.wait(backoff)
+                backoff = min(backoff * 2.0, 30.0)
+            finally:
+                if self._conn is not None:
+                    try:
+                        self._conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+
+
+def write_json_atomic(path, payload):
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, separators=(",", ":"), allow_nan=False)
+    os.replace(tmp, path)

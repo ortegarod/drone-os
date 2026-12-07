@@ -210,23 +210,42 @@ class Job:
 
     def photo(self, **extra):
         """Take a photo now and add it to the report with where the drone was (+ `extra`).
-        Returns the photo's entry ({"n", "time", "north", "east", "altitude", ...}), or None if
-        the camera failed (noted in the events; the job goes on)."""
+        Returns the photo's entry ({"n", "time", "north", "east", "altitude", "lat", "lon", "alt_msl",
+        "heading", "hdop", ...}), or None if the camera failed (noted in the events; the job goes on).
+        lat/lon are None when the drone has no valid GPS position at that moment."""
         self._check()
         try:
             data = self.plugin.fetch_photo(self.drone.name)
-            p = self.state()["position"]
+            s = self.state()
         except Exception as e:
             self.event(f"photo failed: {e}")
             return None
+        p, g = s.get("position") or {}, s.get("gps") or {}
+        ok = bool(g.get("valid")) and g.get("lat") is not None and g.get("lon") is not None \
+            and not (g.get("lat") == 0 and g.get("lon") == 0)
         with self._lock:
             n = len(self.report["photos"]) + 1
             (self.dir / f"{n}.jpg").write_bytes(data)
             entry = {"n": n, "time": _now(), "north": p.get("north"), "east": p.get("east"),
-                     "altitude": p.get("altitude"), **extra}
+                     "altitude": p.get("altitude"), "heading": p.get("heading"),
+                     "lat": g.get("lat") if ok else None, "lon": g.get("lon") if ok else None,
+                     "alt_msl": g.get("alt_msl") if ok else None, "hdop": g.get("hdop") if ok else None,
+                     **extra}
             self.report["photos"].append(entry)
             self.save()
         return entry
+
+    def finding(self, what, severity="note", photo=None, **extra):
+        """Add a finding to the report (e.g. "missing shingles, NE corner"). severity: "note", "minor",
+        "major" or "urgent"; photo: the photo number it shows (job.photo()["n"]). Returns the entry."""
+        if severity not in ("note", "minor", "major", "urgent"):
+            raise ValueError(f"severity must be note, minor, major or urgent, not {severity!r}")
+        with self._lock:
+            f = {"n": len(self.report.setdefault("findings", [])) + 1, "time": _now(), "what": str(what),
+                 "severity": severity, "photo": photo, **extra}
+            self.report["findings"].append(f)
+            self.save()
+        return f
 
     def status(self, text):
         """The short text operators see for this job (fleet list, Job tab). Sent only when it changes."""
@@ -435,6 +454,8 @@ class Plugin:
     # -- running a job ---------------------------------------------------------------------------
     def start(self, info, raw_args):
         args, bad = self._spec.parse(raw_args or {})
+        if not bad:
+            bad += self._floor_violations(info, args)
         if not bad and self._check:
             try:
                 self._check(args)
@@ -447,6 +468,22 @@ class Plugin:
         self.running[job.id] = (job, t)
         t.start()
         return job
+
+    def _floor_violations(self, info, args):
+        """Every *altitude argument (defaults included) must be at or above the site's cruise floor
+        (min_cruise_altitude_m above the trees) when the fence applies to this drone."""
+        try:
+            g = self.client.request("GET", "/api/v1/geofence")
+        except Exception:
+            return []
+        drone = (info or {}).get("drone")
+        f = (g or {}).get("fence") or {}
+        if not (g or {}).get("drones", {}).get(drone, {}).get("applies"):
+            return []
+        floor = float(f.get("min_cruise_altitude_m") or 0.0)
+        return [f"{k} {v:g} m is below the site's {floor:g} m minimum safe cruise altitude (above the trees)"
+                for k, v in args.items() if k.endswith("altitude") and isinstance(v, (int, float))
+                and not isinstance(v, bool) and v < floor]
 
     def _run(self, job):
         result, reason = "completed", ""
@@ -498,7 +535,9 @@ class Plugin:
 
     def _make_app(self):
         from fastapi import Body, FastAPI, Header, HTTPException
-        from fastapi.responses import FileResponse
+        from fastapi.responses import FileResponse, HTMLResponse
+
+        from .report import render_html
 
         app = FastAPI(title=f"DroneOS {self.id} plugin")
         app.state.plugin = self
@@ -569,6 +608,18 @@ class Plugin:
             if not p.is_file():
                 raise HTTPException(404, "no such photo")
             return FileResponse(p, media_type="image/jpeg")
+
+        @app.get("/reports/{rid}/report.html")
+        def report_html(rid: str, download: bool = False):
+            """The report as a page a customer can read. ?download=1: one file with the photos inside."""
+            r = load(rid)
+            if r is None:
+                raise HTTPException(404, "no such report")
+            if not download:
+                return HTMLResponse(render_html(r))
+            name = Path(rid).name
+            return HTMLResponse(render_html(r, photos_dir=self.reports / name),
+                                headers={"Content-Disposition": f'attachment; filename="report-{name}.html"'})
 
         @app.get("/ui/job.js")
         def ui():

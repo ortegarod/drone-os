@@ -1,13 +1,21 @@
-"""Property geofence: polygons in lat/lon, checked by the fleet API before any flight command.
+"""Property geofence: polygons, above-tree cruise floor, and backup landing spots (Rally Points).
 
 One fence for the site: an inclusion polygon (stay inside), optional exclusion polygons (stay out:
-the house, a neighbour's yard) and a height limit. It applies to a drone whose home is inside the
-inclusion polygon (PX4 likewise refuses a fence that doesn't contain home); other drones (another
-site, the Baylands sim) keep the plain PX4 cylinder. Flat-earth maths: fine at property scale.
+the house, a neighbour's yard), a height ceiling (`max_altitude_m`), an optional above-tree cruise
+floor (`min_cruise_altitude_m`), a return-home ceiling (`rtl_return_alt_m`), and optional backup
+landing spots (`rally_points` -> PX4 `MAV_MISSION_TYPE_RALLY` with `RTL_TYPE = 0`).
 
-PX4 enforces the same fence onboard once the drone side can load it (MAVLink FENCE upload,
-/<drone>/set_geofence); the fleet API's check refuses commands before they reach the drone, with
-a reason a person can act on.
+It applies to any drone whose home is inside the inclusion polygon (PX4 likewise refuses a fence
+that doesn't contain home); other drones (another site, the Baylands sim) keep the plain PX4
+cylinder. Flat-earth maths: fine at property scale.
+
+PX4 v1.15.4 references:
+  - Fence polygons & ceiling: `src/modules/mavlink/mavlink_mission.cpp:940-969, 1174-1200, 1498-1501`,
+    `src/modules/dataman/dataman.h:85` (`DM_KEY_FENCE_POINTS_MAX = 64`), `GF_MAX_VER_DIST`, `GF_ACTION = 3`.
+  - Rally points (`MAV_MISSION_TYPE_RALLY`, `MAV_CMD_NAV_RALLY_POINT = 5100`, `frame = 3`):
+    `src/modules/mavlink/mavlink_mission.cpp:972-975, 1204-1208, 1510-1521`, `dataman.h:83`
+    (`DM_KEY_SAFE_POINTS_MAX = 32`), `src/modules/navigator/rtl.cpp:54-55, 452-550` (`alt_m` is ground
+    elevation relative to Home; return climb ceiling is `rtl_position.alt + RTL_RETURN_ALT`).
 """
 
 import json
@@ -17,7 +25,10 @@ import time
 from pathlib import Path
 
 M_PER_DEG = 111320.0
-MARGIN_M = 3.0   # targets this close to an edge are refused: the drone overshoots a little
+MARGIN_M = 3.0         # targets and rally spots this close to a fence/exclusion edge are refused
+PAD_RADIUS_M = 10.0    # vertical takeoff/landing pad cylinder around Home & Rally Points (PX4 RTL_MIN_DIST)
+MAX_FENCE_ITEMS = 64   # PX4 dataman DM_KEY_FENCE_POINTS_MAX
+MAX_RALLY_POINTS = 32  # PX4 dataman DM_KEY_SAFE_POINTS_MAX
 
 
 class FenceError(ValueError):
@@ -57,15 +68,30 @@ def edge_distance(pt, poly):
     return best
 
 
-def _poly(v, what):
+def _finite_float(v, what):
+    if isinstance(v, bool):
+        raise FenceError(f"{what}: a number")
     try:
-        pts = [(float(a), float(b)) for a, b in v]
+        f = float(v)
     except (TypeError, ValueError):
+        raise FenceError(f"{what}: a number")
+    if not math.isfinite(f):
+        raise FenceError(f"{what}: must be finite")
+    return f
+
+
+def _poly(v, what):
+    if not isinstance(v, (list, tuple)):
         raise FenceError(f"{what}: a list of [lat, lon] points")
+    pts = []
+    for item in v:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise FenceError(f"{what}: a list of [lat, lon] points")
+        pts.append((_finite_float(item[0], what), _finite_float(item[1], what)))
     if len(pts) < 3:
         raise FenceError(f"{what}: at least 3 points")
-    if len(pts) > 64:
-        raise FenceError(f"{what}: at most 64 points")
+    if len(pts) > MAX_FENCE_ITEMS:
+        raise FenceError(f"{what}: at most {MAX_FENCE_ITEMS} points")
     if any(not (-90 <= a <= 90 and -180 <= b <= 180) for a, b in pts):
         raise FenceError(f"{what}: lat/lon out of range")
     return [[round(a, 7), round(b, 7)] for a, b in pts]
@@ -73,20 +99,99 @@ def _poly(v, what):
 
 def validate(body):
     """The fence as sent by an operator -> the stored form; FenceError if it's no good."""
+    if not isinstance(body, dict):
+        raise FenceError("geofence: expected a JSON object")
     inc = _poly(body.get("inclusion"), "inclusion")
-    exc = [_poly(p, f"exclusion {i + 1}") for i, p in enumerate(body.get("exclusions") or [])]
-    try:
-        alt = float(body.get("max_altitude_m", 60))
-    except (TypeError, ValueError):
-        raise FenceError("max_altitude_m: a number")
+    exc_raw = body.get("exclusions") or []
+    if not isinstance(exc_raw, (list, tuple)):
+        raise FenceError("exclusions: a list of polygons")
+    exc = [_poly(p, f"exclusion {i + 1}") for i, p in enumerate(exc_raw)]
+    total_pts = len(inc) + sum(len(x) for x in exc)
+    if total_pts > MAX_FENCE_ITEMS:
+        raise FenceError(f"total fence vertices ({total_pts}) exceeds PX4 limit of {MAX_FENCE_ITEMS}")
+
+    alt = _finite_float(body.get("max_altitude_m", 60), "max_altitude_m")
     if not 5 <= alt <= 120:
         raise FenceError("max_altitude_m: 5-120 m")
+
+    min_raw = body.get("min_cruise_altitude_m")
+    min_alt = 0.0 if min_raw is None else _finite_float(min_raw, "min_cruise_altitude_m")
+    if min_alt < 0 or min_alt >= alt:
+        raise FenceError(f"min_cruise_altitude_m: must be >= 0 and below max_altitude_m ({alt:g} m)")
+
+    rtl_raw = body.get("rtl_return_alt_m")
+    if rtl_raw is None:
+        rtl_alt = min(alt, max(30.0, min_alt))
+    else:
+        rtl_alt = _finite_float(rtl_raw, "rtl_return_alt_m")
+    if rtl_alt < 2.0 or rtl_alt > alt:
+        raise FenceError(f"rtl_return_alt_m: must be between 2 m and max_altitude_m ({alt:g} m)")
+    if min_alt > 0 and rtl_alt < min_alt:
+        raise FenceError(f"rtl_return_alt_m ({rtl_alt:g} m) must be >= min_cruise_altitude_m ({min_alt:g} m)")
+
     c = inc[0]
-    ne = [to_ne(c, a, b) for a, b in inc]
-    span = max(math.hypot(p[0] - q[0], p[1] - q[1]) for p in ne for q in ne)
+    inc_ne = [to_ne(c, a, b) for a, b in inc]
+    span = max(math.hypot(p[0] - q[0], p[1] - q[1]) for p in inc_ne for q in inc_ne)
     if span > 2000:
         raise FenceError("inclusion polygon spans more than 2 km: is a point misplaced?")
-    return {"inclusion": inc, "exclusions": exc, "max_altitude_m": alt}
+
+    exc_ne = [[to_ne(c, a, b) for a, b in p] for p in exc]
+    raw_rallies = body.get("rally_points")
+    if raw_rallies is None:
+        raw_rallies = []
+    if not isinstance(raw_rallies, list):
+        raise FenceError("rally_points: a list of backup landing spots")
+    if len(raw_rallies) > MAX_RALLY_POINTS:
+        raise FenceError(f"rally_points: at most {MAX_RALLY_POINTS} spots")
+
+    rallies = []
+    seen_names = set()
+    for idx, item in enumerate(raw_rallies):
+        if not isinstance(item, dict):
+            raise FenceError(f"rally_points[{idx}]: expected an object")
+        name = str(item.get("name") or "").strip() or f"R{idx + 1}"
+        if len(name) > 40:
+            raise FenceError(f"rally point '{name[:20]}...': name exceeds 40 characters")
+        if name in seen_names:
+            raise FenceError(f"duplicate rally point name '{name}'")
+        seen_names.add(name)
+
+        lat = _finite_float(item.get("lat"), f"rally point '{name}' lat")
+        lon = _finite_float(item.get("lon"), f"rally point '{name}' lon")
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise FenceError(f"rally point '{name}': lat/lon out of range")
+        alt_m = 0.0 if item.get("alt_m") is None else _finite_float(item.get("alt_m"), f"rally point '{name}' alt_m")
+        if not (-100.0 <= alt_m <= 120.0):
+            raise FenceError(f"rally point '{name}': alt_m must be between -100 m and 120 m")
+
+        lat_r, lon_r = round(lat, 7), round(lon, 7)
+        rp_ne = to_ne(c, lat_r, lon_r)
+        if not inside(rp_ne, inc_ne):
+            raise FenceError(f"rally point '{name}' is outside the geofence")
+        if edge_distance(rp_ne, inc_ne) < MARGIN_M:
+            raise FenceError(f"rally point '{name}' is within {MARGIN_M:g} m of the geofence edge")
+        for x_idx, x_ne in enumerate(exc_ne):
+            if inside(rp_ne, x_ne):
+                raise FenceError(f"rally point '{name}' is inside exclusion {x_idx + 1} (no-fly area)")
+            if edge_distance(rp_ne, x_ne) < MARGIN_M:
+                raise FenceError(f"rally point '{name}' is within {MARGIN_M:g} m of exclusion {x_idx + 1} (no-fly area)")
+
+        rallies.append({"name": name, "lat": lat_r, "lon": lon_r, "alt_m": round(alt_m, 2)})
+
+    return {
+        "inclusion": inc,
+        "exclusions": exc,
+        "max_altitude_m": round(alt, 2),
+        "min_cruise_altitude_m": round(min_alt, 2),
+        "rtl_return_alt_m": round(rtl_alt, 2),
+        "rally_points": rallies,
+    }
+
+
+def _copy_fence(f):
+    if not f:
+        return None
+    return json.loads(json.dumps(f))
 
 
 class Geofence:
@@ -96,13 +201,19 @@ class Geofence:
         self.fence = None
         if self.path.is_file():
             try:
-                self.fence = json.loads(self.path.read_text()) or None
-            except ValueError:
+                raw = json.loads(self.path.read_text()) or None
+                if raw:
+                    norm = validate(raw)
+                    for meta_k in ("updated", "by"):
+                        if meta_k in raw:
+                            norm[meta_k] = raw[meta_k]
+                    self.fence = norm
+            except (ValueError, FenceError):
                 self.fence = None
 
     def get(self):
         with self._lock:
-            return dict(self.fence) if self.fence else None
+            return _copy_fence(self.fence)
 
     def set(self, body, by):
         f = {**validate(body), "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "by": by}
@@ -113,7 +224,7 @@ class Geofence:
             tmp.chmod(0o600)   # it's someone's property: not world-readable
             tmp.replace(self.path)
             self.fence = f
-        return dict(f)
+        return _copy_fence(f)
 
     def clear(self):
         with self._lock:
@@ -129,19 +240,22 @@ class Geofence:
         inc = [to_ne(home, a, b) for a, b in f["inclusion"]]
         if not inside((0.0, 0.0), inc):
             return None   # this drone's home isn't in the fence: not its site
-        return f, inc, [[to_ne(home, a, b) for a, b in p] for p in f["exclusions"]]
+        exc = [[to_ne(home, a, b) for a, b in p] for p in f["exclusions"]]
+        rallies = [to_ne(home, rp["lat"], rp["lon"]) for rp in (f.get("rally_points") or [])]
+        return f, inc, exc, rallies
 
     def applies(self, home):
         return self._local(home) is not None
 
-    def check(self, home, points=(), path=(), altitude=None):
+    def check(self, home, points=(), path=(), altitude=None, current_alt=None):
         """Refuse (FenceError with a reason) if any point (north, east from home), or any point
-        along the path segments, is outside the fence or inside an exclusion, or the altitude
-        is over the limit. No-op when the fence doesn't apply to this drone."""
+        along the path segments, is outside the fence or inside an exclusion, if the altitude is
+        over `max_altitude_m`, or if horizontal motion leaves the Home/Rally vertical pad cylinder
+        below `min_cruise_altitude_m`. No-op when the fence doesn't apply to this drone."""
         loc = self._local(home)
         if loc is None:
             return
-        f, inc, exc = loc
+        f, inc, exc, rallies = loc
         if altitude is not None and altitude > f["max_altitude_m"]:
             raise FenceError(f"{altitude:g} m is above the geofence's {f['max_altitude_m']:g} m limit")
         samples = [(p, True) for p in points]
@@ -154,9 +268,22 @@ class Geofence:
                 raise FenceError(f"{where} is outside the geofence" + ("" if is_target else " (on the way there)"))
             if is_target and edge_distance(p, inc) < MARGIN_M:
                 raise FenceError(f"{where} is within {MARGIN_M:g} m of the geofence edge")
-            for i, x in enumerate(exc):
+            for x in exc:
                 if inside(p, x):
                     raise FenceError(f"{where} is inside a no-fly area of the geofence" + ("" if is_target else " (on the way there)"))
+
+        min_floor = float(f.get("min_cruise_altitude_m") or 0.0)
+        if min_floor > 0 and samples:
+            pads = [(0.0, 0.0), *rallies]
+            in_single_pad = any(
+                all(math.hypot(p[0] - pad[0], p[1] - pad[1]) <= PAD_RADIUS_M for p, _ in samples)
+                for pad in pads
+            )
+            eff_alt = altitude if altitude is not None else current_alt
+            if not in_single_pad and eff_alt is not None and eff_alt < min_floor:
+                raise FenceError(
+                    f"{eff_alt:g} m is below the geofence's {min_floor:g} m minimum safe cruise floor (above trees)"
+                )
 
 
 def home_of(state, home_z=None):

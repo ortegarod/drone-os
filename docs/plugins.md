@@ -137,7 +137,7 @@ Useful from the fleet API:
 One plain ES module, no build step. React and helpers come from `window.DroneOS`:
 
 ```js
-const { React, h } = window.DroneOS;          // h = React.createElement
+const { React, h, ui } = window.DroneOS;      // h = React.createElement; ui = shared components
 function Planner({ ctx }) { ... }             // shown in the Job tab when the drone is free
 function Live({ ctx }) { ... }                // while the drone is doing your job
 function Report({ ctx, job }) { ... }         // Reports tab: one finished job of yours, opened from the jobs list
@@ -164,6 +164,24 @@ All the plugins' UIs are written this way: plugins/patrol/ui/job.js (editable ro
 dispatch/ui/job.js (incident pins), plugins/inspect/ui/job.js (the smallest).
 Start your job from the Planner with
 `ctx.api('POST', '/drones/' + ctx.drone + '/job', {plugin: '<id>', args: {...}})`.
+
+#### Styling & Shared Components (`window.DroneOS.ui` + CSS Tokens)
+
+Plugin UIs automatically inherit the Command Center's design tokens and layout classes, and can also render shared React components from `window.DroneOS.ui`:
+
+- **Shared React components (`const { Button, Badge, StatusDot, Panel, SegmentedControl, FieldRow, EmptyState } = window.DroneOS.ui`):**
+  - `h(Button, { variant: 'primary' | 'secondary' | 'success' | 'warn' | 'danger' | 'ghost', size: 'sm' | 'md', wide: true, disabled: !ok, disabledReason: 'Select a point on the map first', onClick }, 'Start')`
+  - `h(Badge, { tone: 'ok' | 'busy' | 'warn' | 'bad' | 'off' | 'accent' | 'neutral', mono: true }, '2/4')`
+  - `h(StatusDot, { tone: 'ok' | 'busy' | 'warn' | 'bad' | 'off', pulse: true })`
+  - `h(FieldRow, { label: 'Radius' }, h('input', { type: 'number', ... }), ' m')`
+  - `h(EmptyState, { title: 'No reports yet', detail: 'Run a job to generate a report.' })`
+- **Built-in layout classes (automatically styled):**
+  - `.mn-block` (section block), `.mn-title` (section heading), `.cc-sub` (muted subtitle), `.cc-row` (labelled input row), `.cc-buttons` (button bar), `.cc-hint` (helper text), `.pr-grid` / `.pr-thumb` (photo grid & thumbnails), `.tabular-nums` / `.mono` (tabular monospace numbers).
+- **CSS Custom Properties (design tokens from `src/styles/tokens.css`):**
+  - Surfaces & borders: `var(--bg-app)`, `var(--bg-panel)`, `var(--bg-elevated)`, `var(--bg-input)`, `var(--border-subtle)`, `var(--border-default)`
+  - Text: `var(--text-primary)`, `var(--text-secondary)`, `var(--text-muted)`
+  - Interactive accent & status: `var(--accent)`, `var(--status-ok)`, `var(--status-warn)`, `var(--status-danger)`
+  - Fonts, spacing & radii: `var(--font-sans)`, `var(--font-mono)`, `var(--space-1)`..`var(--space-6)` (4–32px), `var(--radius-sm)` / `var(--radius-md)` / `var(--radius-lg)`.
 
 ### 4. Run it
 

@@ -1,6 +1,6 @@
 #include "drone_core/utils/state_enums.hpp"
 
-// --- Helper function to convert NavState enum to string --- 
+// --- Helper function to convert NavState enum to string ---
 std::string nav_state_enum_to_string(NavState state) {
     switch (state) {
         case NavState::MANUAL: return "MANUAL";
@@ -9,7 +9,10 @@ std::string nav_state_enum_to_string(NavState state) {
         case NavState::AUTO_MISSION: return "AUTO_MISSION";
         case NavState::AUTO_LOITER: return "AUTO_LOITER";
         case NavState::AUTO_RTL: return "AUTO_RTL";
+        case NavState::POSITION_SLOW: return "POSITION_SLOW";
         case NavState::ACRO: return "ACRO";
+        case NavState::AUTO_DESCEND: return "AUTO_DESCEND";
+        case NavState::TERMINATION: return "TERMINATION";
         case NavState::OFFBOARD: return "OFFBOARD";
         case NavState::STAB: return "STAB";
         case NavState::AUTO_TAKEOFF: return "AUTO_TAKEOFF";
@@ -61,7 +64,7 @@ std::string arming_state_enum_to_string(ArmingState state) {
     }
 }
 
-// --- Helper function to convert Px4CustomMode enum to string --- 
+// --- Helper function to convert Px4CustomMode enum to string ---
 std::string px4_custom_mode_to_string(Px4CustomMode mode) {
     switch (mode) {
         case Px4CustomMode::MANUAL: return "MANUAL";       // Value 1
@@ -75,4 +78,19 @@ std::string px4_custom_mode_to_string(Px4CustomMode mode) {
         case Px4CustomMode::UNKNOWN: // Value 0
         default: return "UNKNOWN";
     }
-} 
+}
+
+// Convert px4_msgs::msg::SensorGps::fix_type (SensorGps.msg:14-21) to DroneState string.
+std::string sensor_gps_fix_type_to_string(uint8_t fix_type) {
+    switch (fix_type) {
+        case 0:
+        case 1: return "NONE";          // 0 or FIX_TYPE_NONE (1)
+        case 2: return "2D";            // FIX_TYPE_2D
+        case 3: return "3D";            // FIX_TYPE_3D
+        case 4: return "DGPS";          // FIX_TYPE_RTCM_CODE_DIFFERENTIAL
+        case 5: return "RTK_FLOAT";     // FIX_TYPE_RTK_FLOAT
+        case 6: return "RTK_FIXED";     // FIX_TYPE_RTK_FIXED
+        case 8: return "EXTRAPOLATED";  // FIX_TYPE_EXTRAPOLATED
+        default: return "UNKNOWN";
+    }
+}

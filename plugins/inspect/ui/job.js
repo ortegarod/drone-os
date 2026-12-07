@@ -1,9 +1,7 @@
-// Inspect plugin UI: a plain ES module the command center loads from this plugin
-// (manifest "ui": "/ui/job.js"). No build step: React comes from window.DroneOS.
-// Default export: { Planner, Live, Report, overlay }: components get { ctx };
-// overlay(ctx) returns what to draw on the map while the drone is on this job.
+// Inspect plugin UI: area/roof survey (polygon outline or center + size) and point orbit.
+// Served by the plugin (manifest "ui": "/ui/job.js") and loaded dynamically by Command Center.
 const { React, h, api, blobUrl } = window.DroneOS;
-const { useState, useEffect } = React;
+const { useState, useEffect, useMemo } = React;
 
 const num = (v, set, min, max, step) => h('input', {
   type: 'number', value: v, min, max, step: step || 1,
@@ -11,30 +9,114 @@ const num = (v, set, min, max, step) => h('input', {
 });
 const row = (label, ...kids) => h('div', { className: 'cc-row' }, h('label', null, label), ...kids);
 
+const drafts = {};   // per-drone polygon corners kept while switching tabs
+
+function boxPoly(pt, len, wid) {
+  if (!pt) return [];
+  const hl = len / 2, hw = wid / 2;
+  return [
+    [pt.north - hl, pt.east - hw],
+    [pt.north + hl, pt.east - hw],
+    [pt.north + hl, pt.east + hw],
+    [pt.north - hl, pt.east + hw],
+  ];
+}
+
 function Planner({ ctx }) {
+  const [kind, setKind] = useState('box');   // 'box' | 'outline' | 'circle'
   const [pt, setPt] = useState(null);
+  const [, tick] = useState(0);
+  const outline = drafts[ctx.drone] || [];
+  const setOutline = pts => { drafts[ctx.drone] = pts; tick(t => t + 1); };
+  const [adding, setAdding] = useState(false);
+
+  const [length, setLength] = useState(60);
+  const [width, setWidth] = useState(40);
+  const [stepM, setStepM] = useState(15);
   const [radius, setRadius] = useState(25);
-  const [speed, setSpeed] = useState(3);
-  const [alt, setAlt] = useState(50);
   const [minutes, setMinutes] = useState(1);
-  const [every, setEvery] = useState(10);
-  // Preview the circle on the map while planning.
+  const [everyS, setEveryS] = useState(10);
+  const [speed, setSpeed] = useState(4);
+  const [alt, setAlt] = useState(50);
+  const [title, setTitle] = useState('');
+  const [site, setSite] = useState('');
+
   useEffect(() => {
-    ctx.map.draw(pt ? [{ type: 'circle', north: pt.north, east: pt.east, radius, color: '#d29922', label: 'inspect here' }] : []);
-  }, [pt && pt.north, pt && pt.east, radius]);
-  const pick = async () => { const p = await ctx.map.pick('Click the point to inspect: the drone circles it with the camera on it'); if (p) setPt(p); };
-  const start = () => ctx.run('Inspect', () => api('POST', '/drones/' + ctx.drone + '/job', {
-    plugin: 'inspect', args: { north: pt.north, east: pt.east, radius, speed, altitude: alt, minutes, photo_every: every },
-  }).then(j => ({ message: j.text || 'started' })));
+    if (kind === 'circle') {
+      ctx.map.draw(pt ? [{ type: 'circle', north: pt.north, east: pt.east, radius, color: '#d29922', label: 'inspect here' }] : []);
+      return;
+    }
+    if (kind === 'box') {
+      const poly = boxPoly(pt, length, width);
+      ctx.map.draw(poly.length ? [
+        { type: 'line', points: poly, closed: true, dashed: true, color: '#d29922' },
+        { type: 'marker', north: pt.north, east: pt.east, color: '#d29922', label: `${length}×${width} m survey` },
+      ] : []);
+      return;
+    }
+    ctx.map.draw(outline.length ? [{ type: 'route', id: 'inspect-outline', points: outline, editable: true, kind: 'draft', closed: true }] : [], {
+      onShape: (sh, ev) => { if (ev.kind === 'edit') setOutline(ev.points); },
+      onClick: adding ? p => setOutline([...(drafts[ctx.drone] || []), [Math.round(p.north * 10) / 10, Math.round(p.east * 10) / 10]]) : undefined,
+      clickHint: 'Click the map to add roof/area corners (' + outline.length + ' so far, need 3+). Drag corners to adjust.',
+    });
+  }, [kind, pt && pt.north, pt && pt.east, length, width, radius, JSON.stringify(outline), adding, ctx.drone]);
+
+  const pickCenter = async () => {
+    const msg = kind === 'circle'
+      ? 'Click the point to circle with the camera on it'
+      : 'Click the center of the roof or area to survey';
+    const p = await ctx.map.pick(msg);
+    if (p) setPt(p);
+  };
+
+  const canStart = !ctx.busy && (kind === 'outline' ? outline.length >= 3 : !!pt);
+
+  const start = () => {
+    const common = { altitude: alt, speed };
+    if (title.trim()) common.title = title.trim();
+    if (site.trim()) common.site = site.trim();
+    let args;
+    if (kind === 'circle') {
+      args = { ...common, mode: 'circle', north: pt.north, east: pt.east, radius, minutes, photo_every: everyS };
+    } else if (kind === 'box') {
+      args = { ...common, mode: 'survey', north: pt.north, east: pt.east, size: [length, width], photo_every_m: stepM };
+    } else {
+      args = { ...common, mode: 'survey', outline, photo_every_m: stepM };
+    }
+    return ctx.run('Inspect', () => api('POST', '/drones/' + ctx.drone + '/job', { plugin: 'inspect', args })
+      .then(j => { setAdding(false); return { message: j.text || 'started' }; }));
+  };
+
   return h('div', { className: 'mn-block' },
-    h('div', { className: 'mn-title' }, 'Point', h('span', { className: 'cc-sub' }, pt ? 'N ' + pt.north.toFixed(0) + ' E ' + pt.east.toFixed(0) + ' m' : 'not picked yet')),
-    h('div', { className: 'cc-buttons' }, h('button', { onClick: pick, disabled: !ctx.home }, pt ? 'Pick again' : 'Pick on map')),
-    row('Radius', num(radius, setRadius, 5, 100), ' m'),
-    row('Speed', num(speed, setSpeed, 1, 8, 0.5), ' m/s'),
-    row('Altitude', num(alt, setAlt, 45, 120), ' m'),
-    row('Minutes', num(minutes, setMinutes, 0.2, 30, 0.5), ' photo every ', num(every, setEvery, 3, 120), ' s'),
-    h('button', { className: 'go wide', onClick: start, disabled: ctx.busy || !pt }, 'Start inspection'),
-    h('div', { className: 'cc-hint' }, 'Example plugin (plugins/inspect): its UI is this file, served by the plugin itself.'));
+    h('div', { className: 'mn-seg' },
+      [['box', 'Center + Size'], ['outline', 'Polygon Outline'], ['circle', 'Circle Point']].map(([id, label]) =>
+        h('button', { key: id, type: 'button', className: kind === id ? 'sel' : '', onClick: () => { setKind(id); setAdding(false); } }, label))),
+    kind === 'outline'
+      ? h(React.Fragment, null,
+          h('div', { className: 'mn-title' }, 'Area outline', h('span', { className: 'cc-sub' }, outline.length ? outline.length + ' corners' : 'need 3+ corners')),
+          h('div', { className: 'cc-buttons' },
+            h('button', { className: adding ? 'armed' : '', onClick: () => setAdding(!adding), disabled: !ctx.home }, adding ? 'Done drawing' : outline.length ? 'Add corners' : 'Draw on map'),
+            h('button', { onClick: () => setOutline(outline.slice(0, -1)), disabled: !outline.length }, 'Undo'),
+            h('button', { onClick: () => { setOutline([]); setAdding(false); }, disabled: !outline.length }, 'Clear')))
+      : h(React.Fragment, null,
+          h('div', { className: 'mn-title' }, kind === 'box' ? 'Area center' : 'Point',
+            h('span', { className: 'cc-sub' }, pt ? 'N ' + pt.north.toFixed(0) + ' E ' + pt.east.toFixed(0) + ' m' : 'not picked yet')),
+          h('div', { className: 'cc-buttons' }, h('button', { onClick: pickCenter, disabled: !ctx.home }, pt ? 'Pick again' : 'Pick on map'))),
+    kind === 'box' ? row('Size (N×E)', num(length, setLength, 10, 400, 5), ' × ', num(width, setWidth, 10, 400, 5), ' m') : null,
+    kind === 'circle'
+      ? h(React.Fragment, null,
+          row('Radius', num(radius, setRadius, 5, 100), ' m'),
+          row('Minutes', num(minutes, setMinutes, 0.2, 30, 0.5), ' photo every ', num(everyS, setEveryS, 3, 120), ' s'))
+      : row('Photo every', num(stepM, setStepM, 3, 100, 1), ' m'),
+    row('Altitude', num(alt, setAlt, 45, 120), ' m', ' · Speed ', num(speed, setSpeed, 1, 8, 0.5), ' m/s'),
+    row('Report title', h('input', { type: 'text', placeholder: 'e.g. Roof survey', value: title, onChange: e => setTitle(e.target.value), style: { flex: 1, minWidth: 120 } })),
+    row('Site', h('input', { type: 'text', placeholder: 'e.g. Bldg A / address', value: site, onChange: e => setSite(e.target.value), style: { flex: 1, minWidth: 120 } })),
+    h('button', { className: 'go wide', onClick: start, disabled: !canStart },
+      kind === 'circle' ? 'Start orbit inspection' : 'Start area survey'),
+    h('div', { className: 'cc-hint' },
+      kind === 'circle'
+        ? 'Circles the point with PX4 orbit and records GPS-tagged photos.'
+        : 'Flies parallel lawnmower passes >= 45 m (above ~40 m trees), offset for the 45°-down camera.'));
 }
 
 function useReports(ctx, limit) {
@@ -49,7 +131,6 @@ function useReports(ctx, limit) {
   return list;
 }
 
-// Use blobUrl (authenticated) instead of raw fetch with localStorage key.
 function Photo({ rid, n }) {
   const [src, setSrc] = useState('');
   useEffect(() => {
@@ -62,7 +143,7 @@ function Photo({ rid, n }) {
 }
 
 function Live({ ctx }) {
-  const rep = useReports(ctx, 1).find(r => r.id === (ctx.job && ctx.job.id));
+  const rep = useReports(ctx, 3).find(r => r.id === (ctx.job && ctx.job.id));
   const shots = rep ? rep.photos : [];
   return h('div', { className: 'mn-block' },
     h('div', { className: 'mn-title' }, 'Inspecting', h('span', { className: 'cc-sub' }, (ctx.job && ctx.job.text) || '')),
@@ -70,19 +151,42 @@ function Live({ ctx }) {
     h('div', { className: 'pr-grid' }, shots.slice(-6).map(p => h(Photo, { key: p.n, rid: rep.id, n: p.n }))));
 }
 
-// Reports tab: the photos of one finished inspection (status and time are on the job row above it).
 function Report({ ctx, job }) {
   const rid = (job.links && job.links.report) || job.id;
   const rep = useReports(ctx, 20).find(r => r.id === rid);
+  useEffect(() => {
+    if (!rep) return;
+    const shapes = [];
+    if (Array.isArray(rep.outline) && rep.outline.length >= 3) {
+      shapes.push({ type: 'line', points: rep.outline, closed: true, color: '#d29922' });
+    }
+    (rep.photos || []).forEach(p => {
+      if (p.lat != null && p.lon != null) shapes.push({ type: 'photo', id: 'p' + p.n, n: p.n, lat: p.lat, lon: p.lon });
+      else if (p.north != null && p.east != null) shapes.push({ type: 'photo', id: 'p' + p.n, n: p.n, north: p.north, east: p.east });
+    });
+    if (shapes.length) ctx.map.draw(shapes);
+  }, [rep && rep.id, rep && rep.photos && rep.photos.length]);
   if (!rep) return h('div', { className: 'cc-hint' }, 'No photos saved for this inspection.');
   return rep.photos.length ? h('div', { className: 'pr-grid' }, rep.photos.map(p => h(Photo, { key: p.n, rid: rep.id, n: p.n })))
     : h('div', { className: 'cc-hint' }, 'No photos.');
 }
 
-// While the job runs (any tab): the circle being flown, from the job's own args.
 function overlay(ctx) {
   const a = (ctx.job && ctx.job.args) || {};
+  if (Array.isArray(a.outline) && a.outline.length >= 3) {
+    return [{ type: 'line', points: a.outline, closed: true, color: '#d29922', label: 'surveying' }];
+  }
+  if (a.size != null || a.length != null || a.width != null) {
+    const s = Array.isArray(a.size) ? a.size : (typeof a.size === 'number' ? [a.size, a.size] : [a.length || a.width || 40, a.width || a.length || 40]);
+    if (a.north != null && a.east != null) {
+      return [{ type: 'line', points: boxPoly({ north: a.north, east: a.east }, Number(s[0]) || 40, Number(s[1]) || 40), closed: true, color: '#d29922', label: 'surveying' }];
+    }
+  }
   return a.north == null ? [] : [{ type: 'circle', north: a.north, east: a.east, radius: a.radius || 20, label: 'inspecting' }];
 }
 
-export default { Planner, Live, Report, overlay };
+function status(ctx) {
+  return (ctx.job && ctx.job.text) || 'inspecting';
+}
+
+export default { Planner, Live, Report, overlay, status };

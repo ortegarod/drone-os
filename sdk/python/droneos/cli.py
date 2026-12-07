@@ -20,22 +20,43 @@
   droneos operators role NAME R | token NAME | remove NAME
   droneos job drone1                     the drone's current job (patrol, dispatch, ...)
   droneos jobs [--drone drone1] [-n 10]  finished jobs and how they ended
+  droneos flights [--drone drone1] [-n 20] [--json]   post-flight FAA reports
+  droneos flights ID [--json|--csv|--raw] [-o FILE]   inspect or export one flight log
+  droneos flights bundle ID [ID ...] [-o DIR]   FAA waiver evidence bundle(s) (.zip with SHA256SUMS)
   droneos route drone1 ["40,0 40,30 -10,30" | clear]   show or set the shared route (operator drags it on the map)
   droneos arm|disarm drone1
   droneos kill drone1 --yes              EMERGENCY motor cut
   droneos control drone1 take [--force] | release
   droneos log [--drone drone1] [-n 20]
+  droneos geofence [status] [--json]      the property fence + per-drone "Onboard PX4 synced"
+  droneos geofence set-rally "R1=LAT,LON[,ALT] LAT,LON ..." | clear   backup safe landing spots (PX4 rally points)
+  droneos geofence set-floor 25 [--rtl 30]   min safe cruise altitude above the trees (+ return-home altitude)
+  droneos geofence sync                  push the fence to the drones again and reload it into PX4
+  droneos preflight drone1 [--json]       the 8 BVLOS pre-flight checks (READY / BLOCKED and why)
+  droneos bvlos [status|on|off|freeze|unfreeze]   BVLOS Mode: refuse takeoff/job start unless all checks pass
+  droneos bvlos attest drone1 MODULE SERIAL       record a standalone Remote ID broadcast module
 
 Add --no-wait to return as soon as the command is accepted.
 Config: DRONEOS_API / DRONEOS_TOKEN, or ~/.config/droneos/client.json {"api": ..., "token": ...}
 """
 
 import argparse
+import hashlib
 import json
 import sys
+from pathlib import Path
 
 from .client import Client, DroneError
-from .drone import Drone, fleet
+from .drone import (Drone, attest_remote_id, bvlos, fleet, flight, flight_bundle, flights, freeze_bvlos, geofence, preflight,
+                    set_bvlos, set_cruise_floor, set_rally_points, sync_geofence, unfreeze_bvlos, wait_geofence_synced)
+
+
+def _preflight_text(r):
+    lines = [f"{r['drone']}: {'READY' if r['ready'] else 'BLOCKED'}  (BVLOS Mode {'ON' if r.get('bvlos_mode') else 'off'}, "
+             f"release {r['manifest']['release']}, manifest {r['manifest']['hash']})"]
+    for c in r["checks"]:
+        lines.append(f"  [{'ok' if c['ok'] else 'FAIL'}] {c['id']:<10} {c['detail']}")
+    return "\n".join(lines)
 
 
 def _row(d):
@@ -48,6 +69,59 @@ def _row(d):
             f"alt {f(p['altitude'], 5)} m  bat {f(b['percent'], 3, 0)}%  control {ctl}{fs}")
 
 
+def _flight_row(r):
+    v = r.get("version") or {}
+    rec = r.get("recording") or {}
+    sha = (v.get("git_sha") or "-")[:8]
+    fs = " [FAILSAFE]" if (r.get("failsafes") or {}).get("triggered") else ""
+    bf = " [BACKFILLED]" if (rec.get("onboard_backfilled") or v.get("onboard_backfilled")) else ""
+    return (f"{r['id']:<24} {r['drone']:<8} {r.get('duration_s', 0):>6.1f}s  "
+            f"{r.get('verdict', '?'):<8} sha:{sha:<8} {r.get('headline', '')}{fs}{bf}")
+
+
+def _short_digest(d):
+    if not d:
+        return "-"
+    return f"sha256:{d[7:19]}" if str(d).startswith("sha256:") else str(d)[:16]
+
+
+def _flight_detail(r):
+    v = r.get("version") or {}
+    rec = r.get("recording") or {}
+    dig = v.get("container_digests") or {}
+    api_img = v.get("fleet_api_image_digest") or dig.get("fleet_api")
+    dc_img = v.get("drone_core_image_digest") or dig.get("drone_core")
+    dc_ver = v.get("drone_core_git_sha") or v.get("drone_core_build") or "-"
+    psrc = v.get("px4_params_source") or "-"
+    backfilled = bool(rec.get("onboard_backfilled") or v.get("onboard_backfilled"))
+    bf_n = int(rec.get("backfilled_samples") if rec.get("backfilled_samples") is not None else (v.get("backfilled_samples") or 0))
+    ulog_sha = rec.get("px4_ulog_sha256") or v.get("px4_ulog_sha256")
+    ulog_file = rec.get("px4_ulog_file") or v.get("px4_ulog_file")
+    bf_label = f"[ONBOARD BACKFILLED +{bf_n} samples]" if backfilled else "cloud_live"
+    ulog_label = f"{ulog_sha}" + (f" ({ulog_file})" if ulog_file else "") if ulog_sha else "-"
+    alt = r.get("altitude") or {}
+    fs = r.get("failsafes") or {}
+    lines = [
+        f"Flight {r['id']}  ({r['drone']}, pilot {r.get('operator', '?')}, {r.get('verdict', '?')})",
+        f"  window:   {r.get('start_iso', '?')} -> {r.get('end_iso', '?')}  "
+        f"armed {r.get('duration_s', 0)}s  airborne {r.get('airborne_s', 0)}s  samples {r.get('samples_count', 0)}",
+        f"  version:  git_sha={v.get('git_sha') or '-'}  drone_core={dc_ver}  "
+        f"px4_params_sha256={v.get('px4_params_sha256') or '-'} ({psrc})  "
+        f"fence_hash={v.get('geofence_onboard_hash') or '-'}",
+        f"  images:   fleet_api={_short_digest(api_img)}  drone_core={_short_digest(dc_img)}",
+        f"  onboard:  {bf_label}  px4_ulog_sha256={ulog_label}",
+        f"  altitude: cmd {alt.get('commanded_agl_m') if alt.get('commanded_agl_m') is not None else '-'}m -> "
+        f"peak {alt.get('effective_peak_agl_m', 0)}m AGL  "
+        f"AMSL {alt.get('start_amsl_m') if alt.get('start_amsl_m') is not None else '-'}m -> "
+        f"{alt.get('end_amsl_m') if alt.get('end_amsl_m') is not None else '-'}m "
+        f"(drift {alt.get('amsl_drift_m') if alt.get('amsl_drift_m') is not None else '-'}m)",
+        f"  failsafe: {', '.join(fs.get('reasons') or []) if fs.get('triggered') else 'none'}",
+    ]
+    for f in r.get("findings") or []:
+        lines.append(f"  [{f.get('severity')}] {f.get('subsystem')}: {f.get('title')}")
+    return "\n".join(lines)
+
+
 def _points(text):
     try:
         route = [tuple(float(v) for v in pt.split(",")) for pt in text.split()]
@@ -55,6 +129,52 @@ def _points(text):
         return route
     except (ValueError, AssertionError):
         sys.exit('route must look like "40,0 40,30 -10,30" (north,east in meters)')
+
+
+def _rally_points(text):
+    """'R1=46.9995,8.0005,0 46.9996,8.0004' -> [{name, lat, lon, alt_m}, ...]; 'clear' -> []."""
+    if text.strip() == "clear":
+        return []
+    out = []
+    try:
+        for i, tok in enumerate(text.split()):
+            name, sep, rest = tok.rpartition("=")
+            v = [float(x) for x in rest.split(",")]
+            assert len(v) in (2, 3)
+            out.append({"name": name if sep and name else f"R{i + 1}", "lat": v[0], "lon": v[1],
+                        "alt_m": v[2] if len(v) == 3 else 0.0})
+        assert out
+    except (ValueError, AssertionError):
+        sys.exit('backup spots must look like "R1=46.9995,8.0005 R2=46.9996,8.0004,0" (lat,lon[,alt_m]) or "clear"')
+    return out
+
+
+def _fence_text(info):
+    f = info.get("fence")
+    if not f:
+        return "geofence: none (PX4's own circle only)"
+    lines = [
+        f"geofence: {len(f['inclusion'])} corners, {len(f.get('exclusions') or [])} no-fly areas, "
+        f"max {f.get('max_altitude_m', 0):g} m, cruise floor {f.get('min_cruise_altitude_m') or 0:g} m, "
+        f"return-home {f.get('rtl_return_alt_m') or 0:g} m"
+        + (f"  (by {f['by']} {f['updated']})" if f.get("by") else ""),
+    ]
+    rps = f.get("rally_points") or []
+    lines.append(f"backup landing spots: {len(rps)}" + ("" if rps else "  (RTL lands at home)"))
+    for rp in rps:
+        lines.append(f"  {rp['name']:<10} {rp['lat']:.7f},{rp['lon']:.7f}  alt {rp.get('alt_m') or 0:g} m")
+    for n, s in sorted((info.get("drones") or {}).items()):
+        if not s.get("applies"):
+            state = "n/a (home not inside the fence)"
+        elif s.get("onboard"):
+            state = (f"Onboard PX4 synced \u2713  hash {s.get('hash')}  {s.get('points') or 0} fence points, "
+                     f"{s.get('rally_points') or 0} rally, RTL {s.get('rtl_return_alt_m') if s.get('rtl_return_alt_m') is not None else '-'} m")
+        elif s.get("onboard_error"):
+            state = f"NOT synced: {s['onboard_error']}"
+        else:
+            state = f"NOT synced yet (onboard {s.get('hash') or '-'} != configured {s.get('configured_hash')})"
+        lines.append(f"{n:<8} {state}")
+    return "\n".join(lines)
 
 
 def main(argv=None):
@@ -107,8 +227,29 @@ def main(argv=None):
     s.add_argument("drone")
     s = sub.add_parser("jobs", help="finished jobs and how they ended")
     s.add_argument("--drone"); s.add_argument("-n", type=int, default=10)
+    s = sub.add_parser("flights", help="recorded post-flight reports and FAA exports")
+    s.add_argument("flight_id", nargs="?", help='flight id (or "show <id>" / "list")')
+    s.add_argument("target_id", nargs="*", help="flight id(s) for `flights show <id>` / `flights bundle <id...>`")
+    s.add_argument("--drone"); s.add_argument("-n", type=int, default=20)
+    fg = s.add_mutually_exclusive_group()
+    fg.add_argument("--json", action="store_true", help="JSON output")
+    fg.add_argument("--csv", action="store_true", help="FAA telemetry CSV export (requires flight_id)")
+    fg.add_argument("--raw", action="store_true", help="raw .jsonl telemetry export (requires flight_id)")
+    s.add_argument("-o", "--output", help="write output to file instead of stdout")
     s = sub.add_parser("log", help="command log")
     s.add_argument("--drone"); s.add_argument("-n", type=int, default=20)
+    s = sub.add_parser("preflight", help="BVLOS pre-flight readiness checks for a drone")
+    s.add_argument("drone"); s.add_argument("--json", action="store_true")
+    s = sub.add_parser("bvlos", help="BVLOS Mode on/off, freeze the release, Remote ID attestation")
+    s.add_argument("action", nargs="?", choices=["status", "on", "off", "freeze", "unfreeze", "attest"], default="status")
+    s.add_argument("args", nargs="*", help="attest: DRONE MODULE SERIAL")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("geofence", help="property fence, cruise floor, backup landing spots, onboard sync")
+    s.add_argument("action", nargs="?", choices=["status", "set-rally", "set-floor", "sync"], default="status")
+    s.add_argument("value", nargs="?", help='set-rally: "R1=LAT,LON[,ALT] ..." or "clear"; set-floor: meters')
+    s.add_argument("--rtl", type=float, help="set-floor: return-home altitude, m (>= the floor)")
+    s.add_argument("--wait", type=float, default=10.0, help="seconds to wait for the drones to load it (0 = don't)")
+    s.add_argument("--json", action="store_true")
     for p in sub.choices.values():
         if p.prog.split()[-1] in ("takeoff", "goto", "land", "home", "patrol"):
             p.add_argument("--no-wait", action="store_true")
@@ -169,6 +310,82 @@ def main(argv=None):
             q = f"?limit={a.n}" + (f"&drone={a.drone}" if a.drone else "")
             for j in c.request("GET", "/api/v1/jobs" + q):
                 print(f"{j['ended']}  {j['drone']:<8} {j['plugin']:<9} {j['result']:<10} by {j['operator']:<8} {j.get('reason','')}")
+        elif a.cmd == "flights":
+            if a.flight_id == "bundle":
+                if not a.target_id:
+                    ap.error("flights bundle needs one or more flight IDs")
+                out_dir = Path(a.output or ".")
+                out_dir.mkdir(parents=True, exist_ok=True)
+                for bid in a.target_id:
+                    data = flight_bundle(bid, client=c)
+                    p = out_dir / f"{bid}.bundle.zip"
+                    p.write_bytes(data)
+                    print(f"wrote {p} ({len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:16]}...)")
+                return
+            fid = (a.target_id[0] if a.target_id else None) if a.flight_id == "show" else (None if a.flight_id == "list" else a.flight_id)
+            if a.flight_id == "show" and not fid:
+                ap.error("flights show needs a flight ID")
+            if not fid:
+                if a.csv or a.raw:
+                    ap.error("--csv and --raw require a flight ID")
+                rs = flights(drone=a.drone, limit=a.n, client=c)
+                text = json.dumps(rs, indent=2) if a.json else ("\n".join(_flight_row(r) for r in rs) or "no flights")
+            else:
+                fmt = "csv" if a.csv else ("raw" if a.raw else "json")
+                res = flight(fid, fmt=fmt, client=c)
+                if fmt in ("csv", "raw"):
+                    text = res.rstrip("\n")
+                else:
+                    text = json.dumps(res, indent=2) if a.json else _flight_detail(res)
+            if a.output:
+                out_text = text + ("\n" if not text.endswith("\n") else "")
+                Path(a.output).write_text(out_text, encoding="utf-8")
+                print(f"wrote {a.output} ({len(out_text.encode('utf-8'))} bytes)")
+            else:
+                print(text)
+        elif a.cmd == "preflight":
+            r = preflight(a.drone, client=c)
+            print(json.dumps(r, indent=2) if a.json else _preflight_text(r))
+            if not r["ready"]:
+                sys.exit(3)
+        elif a.cmd == "bvlos":
+            if a.action == "attest":
+                if len(a.args) != 3:
+                    ap.error("bvlos attest needs DRONE MODULE SERIAL")
+                res = attest_remote_id(*a.args, client=c)
+            elif a.action in ("on", "off"):
+                res = set_bvlos(a.action == "on", client=c)
+            elif a.action == "freeze":
+                res = freeze_bvlos(client=c)
+            elif a.action == "unfreeze":
+                res = unfreeze_bvlos(client=c)
+            else:
+                res = bvlos(client=c)
+            if a.json or a.action != "status":
+                print(json.dumps(res, indent=2))
+            else:
+                m = res["manifest"]
+                print(f"BVLOS Mode {'ON' if res['enabled'] else 'off'} (by {res.get('by') or '-'}, {res.get('updated') or '-'})")
+                print(f"release {m.get('release')} manifest {m['hash']}{' (frozen)' if res.get('frozen') else ''}: "
+                      f"PX4 {m.get('px4_firmware_version')}, fleet API {m.get('git_sha') or 'not pinned'}, "
+                      f"drone_core {m.get('drone_core_git_sha') or 'not pinned'}, {len(m.get('px4_params') or {})} PX4 params")
+                if res.get("attested"):
+                    print("Remote ID attested on: " + ", ".join(res["attested"]))
+        elif a.cmd == "geofence":
+            if a.action in ("set-rally", "set-floor") and a.value is None:
+                ap.error(f"geofence {a.action} needs a value")
+            if a.action == "set-rally":
+                set_rally_points(_rally_points(a.value), client=c)
+            elif a.action == "set-floor":
+                try:
+                    floor = float(a.value)
+                except ValueError:
+                    ap.error("geofence set-floor needs meters, e.g. 25")
+                set_cruise_floor(floor, a.rtl, client=c)
+            elif a.action == "sync":
+                sync_geofence(client=c)
+            info = wait_geofence_synced(a.wait, client=c) if a.action != "status" and a.wait > 0 else geofence(c)
+            print(json.dumps(info, indent=2) if a.json else _fence_text(info))
         elif a.cmd == "log":
             q = f"?limit={a.n}" + (f"&drone={a.drone}" if a.drone else "")
             for e in reversed(c.request("GET", "/api/v1/log" + q)):

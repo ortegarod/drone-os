@@ -8,10 +8,12 @@ command center should talk ROS; everything goes through this module.
 import json
 import logging
 import math
+import os
 import threading
 import time
 
 import roslibpy
+import flights as flightsmod
 
 log = logging.getLogger("fleet")
 
@@ -27,8 +29,10 @@ class CommandError(RuntimeError):
 class RosFleet:
     """Live fleet over rosbridge."""
 
-    def __init__(self, host, port):
+    def __init__(self, host, port, events_fn=None, flight_store=None):
         self.host, self.port = host, port
+        self._events_fn = events_fn
+        self._flight_store = flight_store
         self._ros = None
         self._lock = threading.Lock()
         self._states = {}   # name -> latest DroneState dict
@@ -41,56 +45,141 @@ class RosFleet:
         self._last_completed = {}  # name -> ((mode, result), monotonic time) of the last mode_completed
         self._cap_topics = {}    # name -> /<name>/capabilities subscription (drone_core 1e42acf+)
         self._caps = {}          # name -> {"modes": [...], "drone_core_build": ...}
+        self._onboard_flight_topics = {}  # name -> /<name>/onboard_flights subscription
+        self._onboard_flights_index = {}  # name -> latest list[dict] from /<name>/onboard_flights
+        self._needs_index_refresh = set()  # drone names that just reconnected from an offline gap
         self._det_topics = {}    # name -> /<name>/detections subscription (object detector)
         self._dets = {}          # name -> latest detections dict + "received"
         self._trackers = {}      # name -> DetectionTracker ("seen in N frames at the same spot")
         self._sightings = {}     # name -> Sightings (confirmed objects, one per spot)
         self._fence_pubs = {}    # name -> /<name>/geofence publisher (latched JSON for the drone's fence loader)
+        self._fence_status_topics = {}  # name -> /<name>/geofence_status subscription
         self._fence_status = {}  # name -> latest /<name>/geofence_status {"hash", "error", ...}
+        self._fence_pushed_hash = {}  # name -> latest configured fence hash pushed by fleet_api
+        self._gcs_hb_pubs = {}   # name -> /<px4_ns>/in/telemetry_status publisher (PX4 GCS heartbeat)
+        self._gcs_hb_sent = {}   # name -> monotonic time of last GCS heartbeat
+        self._flight_logs = {}   # name -> active flight recording dict
         self.on_sighting = None  # callback(name, sighting dict) for each new sighting, set by the app
+        self._traffic_pubs = {}  # name -> /<name>/traffic_feed publisher
+        self._traffic_topics = {}  # name -> (/<name>/traffic_in, /<name>/traffic_avoidance) subscriptions
+        self.on_traffic_in = None  # callback(name, msg dict): onboard ADS-B receiver aircraft, set by the app
+        self.on_traffic_avoidance = None  # callback(name, msg dict): drone_core DAA abort, set by the app
         self._stop = threading.Event()
+        self._backfill_wake = threading.Event()
         self._thread = None
+        self._backfill_thread = None
 
     # -- lifecycle ---------------------------------------------------------
 
     def start(self):
         self._thread = threading.Thread(target=self._discovery_loop, name="fleet-discovery", daemon=True)
         self._thread.start()
+        self._backfill_thread = threading.Thread(
+            target=self._backfill_loop, name="fleet-onboard-backfill", daemon=True
+        )
+        self._backfill_thread.start()
 
     def stop(self):
         self._stop.set()
-        if self._ros is not None:
-            try:
-                self._ros.close()
-            except Exception:
-                pass
+        self._backfill_wake.set()
+        ros, self._ros = self._ros, None
+        self._close_ros(ros)
 
     @property
     def connected(self):
         return self._ros is not None and self._ros.is_connected
 
+    @staticmethod
+    def _close_ros(ros):
+        """Stop background retries, close any open socket, and detach its Twisted log observer."""
+        if ros is None:
+            return
+        factory = getattr(ros, "factory", None)
+        if factory is None:
+            try:
+                ros.close()
+            except Exception:
+                pass
+            return
+        try:
+            from twisted.internet import reactor
+
+            def _shutdown():
+                try:
+                    factory.stopTrying()
+                except Exception:
+                    pass
+                proto = getattr(factory, "_proto", None)
+                if proto is not None:
+                    proto._manual_disconnect = True
+                    try:
+                        proto.sendClose()
+                    except Exception:
+                        pass
+                conn = getattr(factory, "connector", None)
+                if conn is not None:
+                    try:
+                        conn.disconnect()
+                    except Exception:
+                        pass
+
+            if reactor.running:
+                reactor.callFromThread(_shutdown)
+            else:
+                _shutdown()
+        except Exception:
+            try:
+                ros.close()
+            except Exception:
+                pass
+        try:
+            factory.remove_all_listeners()
+        except Exception:
+            pass
+        mgr = getattr(factory, "_manager", None)
+        obs = getattr(mgr, "_log_observer", None)
+        if obs is not None:
+            try:
+                obs.stop()
+            except Exception:
+                pass
+
     def _ensure_connected(self):
         if self.connected:
             return True
+        if self._ros is not None:
+            return False
+        ros = None
         try:
-            if self._ros is not None:
-                try:
-                    self._ros.close()
-                except Exception:
-                    pass
             log.info("connecting to rosbridge %s:%s", self.host, self.port)
             ros = roslibpy.Ros(host=self.host, port=self.port)
-            ros.run(timeout=10)
-            self._ros = ros
+            factory = getattr(ros, "factory", None)
+            if factory is not None:
+                factory.maxDelay = DISCOVERY_INTERVAL
+                factory.noisy = False
+                ros.on("ready", lambda *_: log.info("connected to rosbridge %s:%s", self.host, self.port))
             with self._lock:
                 self._topics.clear()  # subscriptions died with the old connection
                 self._event_topics.clear()
                 self._cap_topics.clear()
+                self._onboard_flight_topics.clear()
                 self._det_topics.clear()
-            log.info("connected")
+                self._fence_pubs.clear()
+                self._fence_status_topics.clear()
+                self._traffic_pubs.clear()
+                self._traffic_topics.clear()
+                self._gcs_hb_pubs.clear()
+            self._ros = ros
+            ros.run(timeout=DISCOVERY_INTERVAL)
+            self._backfill_wake.set()
             return True
+        except roslibpy.core.RosTimeoutError as e:
+            log.warning("rosbridge connect failed: %s (retrying in background)", e)
+            return self.connected
         except Exception as e:
             log.warning("rosbridge connect failed: %s", e)
+            self._ros = None
+            self._close_ros(ros)
             return False
 
     def _reconnect(self, why):
@@ -101,11 +190,7 @@ class RosFleet:
         """
         log.warning("reconnecting to rosbridge: %s", why)
         ros, self._ros = self._ros, None
-        if ros is not None:
-            try:
-                ros.close()
-            except Exception:
-                pass
+        self._close_ros(ros)
 
     def _discovery_loop(self):
         failures = 0
@@ -122,8 +207,17 @@ class RosFleet:
                             self._subscribe_events(name)
                         if name not in self._cap_topics and f"/{name}/capabilities" in topics:
                             self._subscribe_caps(name)
+                        if name not in self._onboard_flight_topics and f"/{name}/onboard_flights" in topics:
+                            self._subscribe_onboard_flights(name)
+                        if name not in self._fence_status_topics and f"/{name}/geofence_status" in topics:
+                            self._subscribe_fence_status(name)
+                        if name not in self._traffic_topics and (f"/{name}/traffic_in" in topics
+                                                                  or f"/{name}/traffic_avoidance" in topics):
+                            self._subscribe_traffic(name)
                         if name not in self._det_topics and f"/{name}/detections" in topics:
                             self._subscribe_detections(name)
+                        if hasattr(self._ros, "is_connected"):
+                            self._publish_gcs_heartbeat(name, topics)
                     failures = 0
                 except Exception as e:
                     failures += 1
@@ -132,6 +226,63 @@ class RosFleet:
                         failures = 0
                         self._reconnect("rosapi calls keep failing")
             self._stop.wait(DISCOVERY_INTERVAL)
+
+    @staticmethod
+    def _versioned_topic(base, topics):
+        """Return the highest numerically versioned `<base>_v<N>` topic in `topics`, else `<base>` if present."""
+        prefix = f"{base}_v"
+        versioned = sorted(
+            (t for t in topics if t.startswith(prefix) and t[len(prefix):].isdigit()),
+            key=lambda t: int(t[len(prefix):]),
+        )
+        if versioned:
+            return versioned[-1]
+        return base if base in topics else None
+
+    @classmethod
+    def _vehicle_status_topic(cls, ns, topics):
+        """Return the active PX4 VehicleStatus topic in `ns` (v1.18: vehicle_status_v4; unversioned fallback)."""
+        return cls._versioned_topic(f"{ns}/out/vehicle_status", topics)
+
+    @classmethod
+    def _telemetry_status_topic(cls, ns, topics):
+        """Return the active PX4 TelemetryStatus input topic in `ns`, or None if not present in `topics`."""
+        return cls._versioned_topic(f"{ns}/in/telemetry_status", topics)
+
+    def _px4_ns(self, name, topics):
+        if name.startswith("drone") and name[5:].isdigit():
+            num = int(name[5:])
+            if num < 1:
+                return None
+            cand = "/fmu" if num == 1 else f"/px4_{num - 1}/fmu"
+        elif any(t.startswith("/px4_") for t in topics):
+            return None
+        else:
+            cand = "/fmu"
+        if self._telemetry_status_topic(cand, topics) is not None or self._vehicle_status_topic(cand, topics) is not None:
+            return cand
+        return None
+
+    def _publish_gcs_heartbeat(self, name, topics):
+        ns = self._px4_ns(name, topics)
+        if not ns:
+            return
+        hb_topic = self._telemetry_status_topic(ns, topics)
+        if not hb_topic:
+            return
+        with self._lock:
+            pub = self._gcs_hb_pubs.get(name)
+        if pub is None or getattr(pub, "name", None) != hb_topic:
+            if pub is not None:
+                try:
+                    pub.unadvertise()
+                except Exception:
+                    pass
+            pub = roslibpy.Topic(self._ros, hb_topic, "px4_msgs/msg/TelemetryStatus")
+            pub.advertise()
+            with self._lock:
+                self._gcs_hb_pubs[name] = pub
+        self._send_gcs_hb(name)
 
     def _subscribe(self, name):
         # 4 Hz per drone. The cloud-to-sim link carries only ~50 KB/s; at 10 Hz the (now larger) DroneState of
@@ -159,6 +310,62 @@ class RosFleet:
         with self._lock:
             self._cap_topics[name] = topic
         log.info("tracking %s capabilities", name)
+
+    def _subscribe_onboard_flights(self, name):
+        topic = roslibpy.Topic(self._ros, f"/{name}/onboard_flights", "std_msgs/String", queue_length=1)
+        topic.subscribe(lambda msg, n=name: self._on_onboard_flights(n, msg))
+        with self._lock:
+            self._onboard_flight_topics[name] = topic
+            self._needs_index_refresh.add(name)
+        self._backfill_wake.set()
+        log.info("tracking %s onboard_flights", name)
+
+    def _on_onboard_flights(self, name, msg):
+        try:
+            payload = json.loads(msg.get("data") or "{}")
+        except ValueError:
+            return
+        flights_list = payload.get("flights") if isinstance(payload, dict) else None
+        if not isinstance(flights_list, list):
+            return
+        with self._lock:
+            self._onboard_flights_index[name] = [f for f in flights_list if isinstance(f, dict)]
+        self._backfill_wake.set()
+
+    def _subscribe_traffic(self, name):
+        """Drone side: /<name>/traffic_in = aircraft from an onboard ADS-B receiver,
+        /<name>/traffic_avoidance = drone_core aborted its mode for traffic. Both std_msgs/String JSON."""
+        def cb(kind, n, msg):
+            try:
+                data = json.loads(msg.get("data") or "{}")
+            except ValueError:
+                return
+            fn = self.on_traffic_in if kind == "in" else self.on_traffic_avoidance
+            if fn:
+                fn(n, data)
+        tin = roslibpy.Topic(self._ros, f"/{name}/traffic_in", "std_msgs/String", queue_length=1)
+        tin.subscribe(lambda m, n=name: cb("in", n, m))
+        tav = roslibpy.Topic(self._ros, f"/{name}/traffic_avoidance", "std_msgs/String", queue_length=10)
+        tav.subscribe(lambda m, n=name: cb("avoid", n, m))
+        with self._lock:
+            self._traffic_topics[name] = (tin, tav)
+        log.info("tracking %s traffic_in / traffic_avoidance", name)
+
+    def publish_traffic(self, name, msg):
+        """Nearby aircraft for the drone's ADSB_VEHICLE bridge: /<name>/traffic_feed, ~1 Hz."""
+        if not self.connected:
+            return
+        with self._lock:
+            pub = self._traffic_pubs.get(name)
+            subscribed = name in self._traffic_topics
+        if not subscribed:
+            self._subscribe_traffic(name)
+        if pub is None:
+            pub = roslibpy.Topic(self._ros, f"/{name}/traffic_feed", "std_msgs/String", queue_length=1)
+            pub.advertise()
+            with self._lock:
+                self._traffic_pubs[name] = pub
+        pub.publish(roslibpy.Message({"data": json.dumps(msg)}))
 
     def _subscribe_detections(self, name):
         # Object detector output: std_msgs/String JSON {"stamp", "model", "fps", "objects": [...]}, ~1 KB,
@@ -224,6 +431,13 @@ class RosFleet:
                                 "fps": d.get("fps"), "stamp": d.get("stamp"), "camera": cam, "pose": pose,
                                 "received": now}
 
+    def _subscribe_fence_status(self, name):
+        st = roslibpy.Topic(self._ros, f"/{name}/geofence_status", "std_msgs/String", queue_length=1)
+        st.subscribe(lambda m, n=name: self._on_fence_status(n, m))
+        with self._lock:
+            self._fence_status_topics[name] = st
+        log.info("tracking %s geofence_status", name)
+
     def publish_geofence(self, name, msg):
         """The fence for the drone's onboard loader (drone side: MAVLink FENCE upload to PX4).
         {"fence": {"inclusion", "exclusions", "max_altitude_m"} | null, "hash"}; it answers on
@@ -232,13 +446,17 @@ class RosFleet:
             return
         with self._lock:
             pub = self._fence_pubs.get(name)
+            has_st = name in self._fence_status_topics
+        if not has_st:
+            self._subscribe_fence_status(name)
         if pub is None:
             pub = roslibpy.Topic(self._ros, f"/{name}/geofence", "std_msgs/String", latch=True)
             pub.advertise()
-            st = roslibpy.Topic(self._ros, f"/{name}/geofence_status", "std_msgs/String", queue_length=1)
-            st.subscribe(lambda m, n=name: self._on_fence_status(n, m))
             with self._lock:
                 self._fence_pubs[name] = pub
+        if isinstance(msg, dict) and msg.get("hash"):
+            with self._lock:
+                self._fence_pushed_hash[name] = msg.get("hash")
         pub.publish(roslibpy.Message({"data": json.dumps(msg)}))
 
     def _on_fence_status(self, name, msg):
@@ -253,6 +471,10 @@ class RosFleet:
     def geofence_status(self, name):
         with self._lock:
             return self._fence_status.get(name)
+
+    def geofence_configured_hash(self, name):
+        with self._lock:
+            return self._fence_pushed_hash.get(name)
 
     def sightings(self, name, since=0.0):
         """Sightings for the drone (newest last), optionally only those seen since a unix time."""
@@ -274,8 +496,23 @@ class RosFleet:
         except ValueError:
             return
         with self._lock:
-            self._caps[name] = {"modes": c.get("modes") or [], "drone_core_build": c.get("drone_core_build"),
-                                "received": time.time()}
+            self._caps[name] = {
+                "modes": c.get("modes") or [],
+                "drone_core_git_sha": c.get("drone_core_git_sha"),
+                "drone_core_image_digest": c.get("drone_core_image_digest"),
+                "drone_core_build": c.get("drone_core_build"),
+                "px4_params": c.get("px4_params") if isinstance(c.get("px4_params"), dict) else None,
+                # PX4 firmware/Remote ID/logger health for the pre-flight gate.
+                # px4_firmware_version goes null when the drone's MAVLink link to PX4 is stale.
+                "px4_firmware_version": c.get("px4_firmware_version"),
+                "px4_git_sha": c.get("px4_git_sha"),
+                "remote_id": c.get("remote_id") if isinstance(c.get("remote_id"), dict) else None,
+                "onboard_logger_ok": c.get("onboard_logger_ok"),
+                "onboard_disk_free_mb": c.get("onboard_disk_free_mb"),
+                "px4_link_ok": c.get("px4_link_ok"),
+                "px4_link_age_s": c.get("px4_link_age_s"),
+                "received": time.time(),
+            }
 
     def capabilities(self, name):
         """{"modes": [{"name", "nav_state", "registered", "heartbeat_fresh", "version"}], ...} or None."""
@@ -299,14 +536,237 @@ class RosFleet:
             except Exception:
                 log.exception("mode_completed handler failed")
 
-    def _on_state(self, name, msg):
+    def _send_gcs_hb(self, name):
+        now = time.monotonic()
         with self._lock:
+            pub = self._gcs_hb_pubs.get(name)
+            last = self._gcs_hb_sent.get(name, 0.0)
+            if not pub or now - last < 0.9:
+                return
+            self._gcs_hb_sent[name] = now
+        try:
+            pub.publish(roslibpy.Message({"timestamp": 0, "heartbeat_type_gcs": True}))
+        except Exception:
+            pass
+
+    def _get_flight_store(self):
+        if self._flight_store is None:
+            fdir = os.environ.get("FLEET_API_FLIGHTS", "/var/lib/droneos/flights")
+            self._flight_store = flightsmod.FlightStore(fdir)
+        return self._flight_store
+
+    def _fetch_onboard_flight_samples(self, name, flight_id, chunk_limit=200):
+        return self._fetch_onboard_flight(name, flight_id, chunk_limit)[0]
+
+    def _fetch_onboard_flight(self, name, flight_id, chunk_limit=200):
+        """-> (samples, meta): the spooled telemetry and the flight's onboard metadata (incl. onboard events)."""
+        samples = []
+        meta = {}
+        offset = 0
+        for _ in range(250):
+            res = self.call(
+                name,
+                "get_onboard_flight",
+                "drone_interfaces/srv/GetOnboardFlight",
+                {"flight_id": str(flight_id), "offset": int(offset), "limit": int(chunk_limit)},
+            )
+            lines = res.get("samples_jsonl") or []
+            if not meta:
+                try:
+                    meta = json.loads(res.get("metadata_json") or "{}")
+                except ValueError:
+                    meta = {}
+            for line in lines:
+                if not line:
+                    continue
+                row = json.loads(line)
+                if isinstance(row, dict):
+                    samples.append(row)
+            if not res.get("has_more") or not lines:
+                break
+            offset += len(lines)
+        return samples, (meta if isinstance(meta, dict) else {})
+
+    def _refresh_onboard_index(self, name):
+        try:
+            res = self.call(
+                name,
+                "get_onboard_flight",
+                "drone_interfaces/srv/GetOnboardFlight",
+                {"flight_id": "", "offset": 0, "limit": 1},
+            )
+            meta = json.loads(res.get("metadata_json") or "{}")
+            flights_list = meta.get("flights") if isinstance(meta, dict) else None
+            if isinstance(flights_list, list):
+                with self._lock:
+                    self._onboard_flights_index[name] = [f for f in flights_list if isinstance(f, dict)]
+        except Exception as e:
+            log.debug("onboard index refresh skipped for %s: %s", name, e)
+
+    def _sync_onboard_flights_once(self):
+        if not self.connected:
+            return
+        store = self._get_flight_store()
+        with self._lock:
+            refresh_names = list(self._needs_index_refresh)
+            self._needs_index_refresh.clear()
+        for name in refresh_names:
+            if not self.connected:
+                return
+            self._refresh_onboard_index(name)
+        with self._lock:
+            snapshot = {k: list(v) for k, v in self._onboard_flights_index.items()}
+        for name, entries in snapshot.items():
+            for entry in reversed(entries):
+                if self._stop.is_set() or not self.connected:
+                    return
+                try:
+                    needs_samples, needs_ulog_only, target_id = store.needs_onboard_sync(name, entry)
+                    if not needs_samples and not needs_ulog_only:
+                        continue
+                    if needs_samples:
+                        open_rec = None
+                        t0 = flightsmod._f(entry.get("start_time"), 0.0)
+                        t1 = flightsmod._f(entry.get("end_time"), 0.0)
+                        with self._lock:
+                            cur_rec = self._flight_logs.get(name)
+                            if (
+                                cur_rec is not None
+                                and entry.get("complete")
+                                and (t0 - 15.0) <= cur_rec.get("start_t", 0.0) <= (t1 + 15.0)
+                            ):
+                                open_rec = self._flight_logs.pop(name, None)
+                        onboard_samples, onboard_meta = self._fetch_onboard_flight(name, entry["id"])
+                        if isinstance(onboard_meta.get("events"), list):
+                            entry = {**entry, "events": onboard_meta["events"]}
+                        vstamp = flightsmod.build_version_stamp(
+                            caps=self.capabilities(name),
+                            fence_st=self.geofence_status(name),
+                            fence_configured_hash=self.geofence_configured_hash(name),
+                        )
+                        rep = store.sync_onboard_flight(
+                            name,
+                            entry,
+                            onboard_samples=onboard_samples,
+                            extra_cloud_samples=(open_rec or {}).get("rows"),
+                            events_fn=self._events_fn,
+                            version=vstamp,
+                            preferred_id=(open_rec or {}).get("id"),
+                        )
+                        if rep:
+                            rec_info = rep.get("recording") or {}
+                            log.info(
+                                "onboard flight synced: %s (backfilled=%s, +%d samples, ulog=%s)",
+                                rep["id"],
+                                rec_info.get("onboard_backfilled"),
+                                rec_info.get("backfilled_samples", 0),
+                                rec_info.get("px4_ulog_sha256"),
+                            )
+                    elif needs_ulog_only:
+                        rep = store.sync_onboard_flight(name, entry, onboard_samples=None)
+                        if rep:
+                            log.info(
+                                "onboard flight ulog digest stamped: %s (%s)",
+                                target_id,
+                                entry.get("px4_ulog_sha256"),
+                            )
+                except Exception as e:
+                    log.warning("onboard flight sync failed for %s/%s: %s", name, entry.get("id"), e)
+
+    def _backfill_loop(self):
+        while not self._stop.is_set():
+            self._backfill_wake.wait(DISCOVERY_INTERVAL)
+            self._backfill_wake.clear()
+            if self._stop.is_set():
+                break
+            try:
+                self._sync_onboard_flights_once()
+            except Exception:
+                log.exception("onboard flight backfill loop error")
+
+    def _record_flight_sample(self, name, msg):
+        armed = msg.get("arming_state") == "ARMED"
+        now = time.time()
+        fdir = str(self._get_flight_store().dir)
+        with self._lock:
+            rec = self._flight_logs.get(name)
+            home_z = self._home_z.get(name, 0.0)
+        if armed:
+            if rec is None:
+                try:
+                    os.makedirs(fdir, exist_ok=True)
+                    ts_str = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now))
+                    fid = f"{ts_str}_{name}"
+                    path = os.path.join(fdir, f"{fid}.jsonl")
+                    rec = {
+                        "id": fid,
+                        "path": path,
+                        "start_t": now,
+                        "home_z": home_z,
+                        "rows": [],
+                    }
+                    with self._lock:
+                        self._flight_logs[name] = rec
+                    log.info("flight log started: %s", path)
+                except Exception as e:
+                    log.warning("flight log init failed: %s", e)
+                    return
+            agl = float(rec["home_z"] - msg.get("local_z", 0.0))
+            row = {"t": round(now, 3), "agl": round(agl, 2), **msg}
+            rec["rows"].append(row)
+            try:
+                with open(rec["path"], "a") as fp:
+                    fp.write(json.dumps(row) + "\n")
+            except Exception:
+                pass
+        elif rec is not None:
+            with self._lock:
+                self._flight_logs.pop(name, None)
+            agl = float(rec["home_z"] - msg.get("local_z", 0.0))
+            row = {"t": round(now, 3), "agl": round(agl, 2), **msg}
+            rec["rows"].append(row)
+            try:
+                with open(rec["path"], "a") as fp:
+                    fp.write(json.dumps(row) + "\n")
+                evs = self._events_fn(name, rec["start_t"] - 5.0, now + 5.0) if self._events_fn else []
+                vstamp = flightsmod.build_version_stamp(
+                    caps=self.capabilities(name),
+                    fence_st=self.geofence_status(name),
+                    fence_configured_hash=self.geofence_configured_hash(name),
+                )
+                with self._lock:
+                    has_spooler = name in self._onboard_flights_index
+                # Ground link dropped mid-flight and this drone spools onboard: the report is incomplete until
+                # the backfill merges the drone's own log; say so instead of passing off a gapped report as final.
+                pending = has_spooler and flightsmod.FlightStore.max_sample_gap(rec["rows"]) > flightsmod.BACKFILL_GAP_S
+                report = flightsmod.build_report(rec["id"], name, rec["start_t"], now, rec["home_z"], rec["rows"], evs,
+                                                 version=vstamp, recording={"backfill_pending": pending})
+                with open(rec["path"].replace(".jsonl", ".report.json"), "w") as fp:
+                    json.dump(report, fp, indent=2)
+                log.info("flight report generated: %s (%s)", rec["id"], report.get("verdict"))
+                self._backfill_wake.set()
+            except Exception:
+                log.exception("flight report generation failed")
+
+    def _on_state(self, name, msg):
+        now_mono = time.monotonic()
+        reconnected_gap = False
+        with self._lock:
+            prev_seen = self._seen.get(name)
+            if prev_seen is not None and (now_mono - prev_seen) >= STALE_AFTER:
+                reconnected_gap = True
+                if name in self._onboard_flight_topics:
+                    self._needs_index_refresh.add(name)
             self._states[name] = msg
-            self._seen[name] = time.monotonic()
+            self._seen[name] = now_mono
             # Altitude reference: wherever the drone sits while disarmed (i.e. on the ground).
             # drone_core reports landing_state as UNKNOWN, so arming state is the reliable signal.
             if msg.get("arming_state") != "ARMED":
                 self._home_z[name] = msg.get("local_z", 0.0)
+        self._send_gcs_hb(name)
+        self._record_flight_sample(name, msg)
+        if reconnected_gap:
+            self._backfill_wake.set()
 
     # -- reads -------------------------------------------------------------
 
@@ -855,7 +1315,15 @@ def summarize(name, state, online, home_z, controller=None):
             "alt_msl": s.get("altitude"),
             "valid": s.get("global_position_valid", False),
             "fix": s.get("gps_fix_type"),
+            "fix_type": s.get("gps_fix_type"),
             "satellites": s.get("gps_satellites_used"),
+            "satellites_used": s.get("gps_satellites_used"),
+            "hdop": _r(s.get("gps_hdop"), 2),
+            "vdop": _r(s.get("gps_vdop"), 2),
+            "eph": _r(s.get("gps_accuracy_horizontal"), 2),
+            "epv": _r(s.get("gps_accuracy_vertical"), 2),
+            "jamming_detected": bool(s.get("gps_jamming_detected", False)),
+            "spoofing_detected": bool(s.get("gps_spoofing_detected", False)),
         },
         "velocity": {"north": s.get("velocity_x"), "east": s.get("velocity_y"), "down": s.get("velocity_z")},
         "battery": {

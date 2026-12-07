@@ -38,6 +38,8 @@ services:
       - ../../build:/root/ws_droneOS/build
       - ../../install:/root/ws_droneOS/install
       - ../../logs:/root/ws_droneOS/logs
+      - ../../.git:/root/ws_droneOS/.git:ro
+      - ${HOME}/.local/state/droneos:/var/lib/droneos:ro
       # Mount the FastDDS config file
       - ../../config/fastdds/fastdds_config_dev_simple.xml:/root/ws_droneOS/fastdds_config.xml
     environment:
@@ -137,7 +139,7 @@ services:
       - ROS_LOG_SEVERITY_THRESHOLD=debug
       # DDS Domain ID (must match across all containers)
       - ROS_DOMAIN_ID=0
-      # DDS Discovery settings      
+      # DDS Discovery settings
       - FASTRTPS_DEFAULT_PROFILES_FILE=/root/ws_droneOS/fastdds_config.xml
       - FASTRTPS_WHITELIST_INTERFACES=all
       - DRONE_NAME=drone1 # Set a default drone name

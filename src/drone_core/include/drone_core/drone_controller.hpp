@@ -34,9 +34,9 @@
 /**
  * @class DroneController
  * @brief Manages the state and control of a single drone
- * 
+ *
  * This class handles the core functionality for controlling a drone.
- * 
+ *
  */
 class DroneController {
 public:
@@ -191,7 +191,7 @@ private:
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr flight_termination_service_;
     rclcpp::Service<drone_interfaces::srv::SetPosition>::SharedPtr set_position_service_; // Added SetPosition service
     rclcpp::Service<drone_interfaces::srv::GetState>::SharedPtr get_state_service_; // Added GetState service
-    
+
     // Mission Services
     rclcpp::Service<drone_interfaces::srv::UploadMission>::SharedPtr upload_mission_service_;
     rclcpp::Service<drone_interfaces::srv::MissionControl>::SharedPtr mission_control_service_;
@@ -307,11 +307,43 @@ private:
     bool patrol_available(uint8_t& nav_state) const;  // fresh + registered with PX4
 
     // --- /<drone>/capabilities (std_msgs/String, JSON, transient_local) ---
+    struct CompanionStatus {
+        std::string px4_firmware_version;
+        std::string px4_git_sha;
+        bool has_logger_status = false;
+        bool onboard_logger_ok = false;
+        double onboard_disk_free_mb = -1.0;
+        int com_arm_odid = 0;
+        bool odid_mav_fresh = false;
+        bool odid_mav_status_ok = true;
+        std::string odid_mav_error;
+        std::string px4_params_json;
+    };
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr capabilities_pub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr companion_status_sub_;
     rclcpp::TimerBase::SharedPtr capabilities_timer_;
+    mutable std::mutex companion_mutex_;
+    CompanionStatus companion_status_;
+    bool companion_topic_seen_{false};
     std::string capabilities_last_;                       // last published content (without stamp)
     std::chrono::steady_clock::time_point capabilities_sent_{};
+    std::string drone_core_image_digest_;
+    std::string px4_params_path_;
+    long long px4_params_mtime_ns_{-1};
+    std::string px4_params_json_;
+    std::string px4_companion_path_;
+    long long px4_companion_mtime_ns_{-1};
+    // --- detect-and-avoid override for EXTERNAL (PATROL) / OFFBOARD ---
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr traffic_conflict_sub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr traffic_avoidance_pub_;
+    rclcpp::TimerBase::SharedPtr traffic_episode_timer_;
+    bool traffic_override_latched_{false};
+    void setup_traffic_override();
+    void on_traffic_conflict(const std::string& json);
+    static bool traffic_abort_mode(uint8_t raw_nav);   // true in modes a job flies (traffic -> AUTO_RTL)
     void setup_capabilities();
+    void refresh_px4_params();
+    void apply_companion_json(const std::string& raw);
     std::string capabilities_json(bool with_stamp) const;
     void publish_capabilities(bool force);
     // one job per drone; empty when a new mission (upload/START) may replace the current one

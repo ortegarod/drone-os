@@ -61,7 +61,7 @@ public:
     /** @brief Get the currently tracked arming state. */
     ArmingState get_arming_state() const;
 
-    /** 
+    /**
      * @brief Get the latest received global position.
      * @param lat Latitude (degrees).
      * @param lon Longitude (degrees).
@@ -74,7 +74,7 @@ public:
     /** True if no VehicleLocalPosition has arrived for more than LOCAL_POS_STALE_NS (or none yet). */
     bool is_local_position_stale() const;
 
-    /** 
+    /**
      * @brief Get the latest received local position.
      * @param x Local X position (meters, NED).
      * @param y Local Y position (meters, NED).
@@ -83,7 +83,7 @@ public:
      */
     bool get_latest_local_position(float& x, float& y, float& z) const;
 
-    /** 
+    /**
      * @brief Get the latest received local velocity.
      * @param vx Local X velocity (m/s, NED).
      * @param vy Local Y velocity (m/s, NED).
@@ -92,13 +92,13 @@ public:
      */
     bool get_latest_local_velocity(float& vx, float& vy, float& vz) const;
 
-    /** 
+    /**
      * @brief Get the latest received local heading (yaw).
      * @return The latest yaw angle in radians (North=0, East=PI/2). Returns NAN if not available/valid.
      */
     float get_latest_local_yaw() const;
 
-    /** 
+    /**
      * @brief Get the latest compass heading.
      * @return The latest compass heading in degrees (0-360, 0=North). Returns NAN if not available/valid.
      */
@@ -126,6 +126,7 @@ public:
         bool jamming_detected = false;
         bool spoofing_detected = false;
         bool valid = false;
+        int64_t rx_steady_ns = 0;
         rclcpp::Time timestamp;
     };
 
@@ -173,6 +174,8 @@ public:
         bool status_valid = false;
         bool failsafe = false;                     // vehicle_status.failsafe
         bool pre_flight_checks_pass = false;       // vehicle_status.pre_flight_checks_pass
+        bool open_drone_id_system_present = false; // vehicle_status.open_drone_id_system_present (VehicleStatus.msg:126)
+        bool open_drone_id_system_healthy = false; // vehicle_status.open_drone_id_system_healthy (VehicleStatus.msg:127)
         std::string nav_state_user_intention = "UNKNOWN";
         bool flags_valid = false;
         std::vector<std::string> failsafe_reasons; // active failsafe_flags (manual control filtered if rc_input_mode==4)
@@ -286,8 +289,8 @@ private:
     // --- Latest Data (Protected by mutex for consistent access if needed, though atomic loads might suffice for simple types) ---
     // Consider using a mutex if returning complex structs or needing transactional reads
     mutable std::mutex data_mutex_; // Protects access to non-atomic latest data
-    double latest_lat_{0.0}; 
-    double latest_lon_{0.0}; 
+    double latest_lat_{0.0};
+    double latest_lon_{0.0};
     float latest_alt_{0.0f};
     std::atomic<float> latest_eph_{0.0f};
     std::atomic<float> latest_epv_{0.0f};
@@ -307,13 +310,13 @@ private:
     mutable std::mutex failsafe_mutex_;
     mutable std::mutex telemetry_mutex_;
     mutable std::mutex wind_mutex_;
-    
+
     BatteryData battery_data_;
     GpsData gps_data_;
     FailsafeData failsafe_data_;
     TelemetryData telemetry_data_;
     WindData wind_data_;
-    
+
     std::chrono::steady_clock::time_point flight_start_time_;
 
     // --- Private Callbacks ---
@@ -340,4 +343,4 @@ private:
     NavState uint8_t_to_nav_state(uint8_t px4_state) const;
     PositionFixState msg_to_position_fix_state(const px4_msgs::msg::VehicleGlobalPosition& msg);
     ArmingState uint8_t_to_arming_state(uint8_t px4_arming_state);
-}; 
+};
