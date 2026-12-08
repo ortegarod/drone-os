@@ -21,12 +21,16 @@ services:
     build:
       context: ../..
       dockerfile: docker/prod/drone_core.Dockerfile
+      args:
+        DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
     container_name: drone_core_node # Explicit name for the running container
     network_mode: "host" # ESSENTIAL: Use the host's network for Tailscale & agent comms
+    ipc: "host" # Share /dev/shm with onboard companion nodes once discovered via ROS_DISCOVERY_SERVER
     restart: unless-stopped # Optional: Restart policy
     volumes:
       # Mount a host directory into the container for persistent logs
       - ./logs:/root/ws_droneOS/logs
+      - /var/lib/droneos:/var/lib/droneos:ro
     environment:
       # Set the ROS 2 DDS implementation (ensure it matches your setup)
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -38,6 +42,8 @@ services:
       - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
       # Whitelist specific interface for Fast-RTPS
       - FASTRTPS_WHITELIST_INTERFACES=tailscale0
+      - DRONEOS_PX4_PARAMS_DIR=/var/lib/droneos
+      - DRONE_CORE_IMAGE_DIGEST=${DRONE_CORE_IMAGE_DIGEST:-}
     depends_on:
       # Ensure the agent starts before the core logic
       - micro_agent
@@ -67,6 +73,127 @@ services:
       # "-p", "drone_name:=drone3",         # Logical drone name parameter
       # "-p", "px4_namespace:=/px4_2/fmu/", # PX4 topic namespace (e.g., /px4_2/fmu/ for ID 3)
       # "-p", "mav_sys_id:=3"               # Unique MAVLink System ID
+    ]
+
+  # --- Local MAVLink Router / Hub (/dev/pixhawk-usb) ---
+  # Multiplexes Pixhawk USB MAVLink (/dev/pixhawk-usb -> /dev/ttyACM0) onto dedicated
+  # localhost UDP ports so geofence_loader (14540), flight_spooler / param helper (14541),
+  # and traffic_bridge (14542) never contend for one serial file descriptor.
+  mavlink_router:
+    build:
+      context: ../..
+      dockerfile: docker/prod/drone_core.Dockerfile
+      args:
+        DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
+    container_name: mavlink_router_service
+    network_mode: "host"
+    restart: unless-stopped
+    devices:
+      - "${PIXHAWK_USB_DEV:-/dev/pixhawk-usb}:/dev/pixhawk-usb"
+    command: [
+      "ros2", "run", "geofence_loader", "mavlink_hub",
+      "--upstream", "serial:/dev/pixhawk-usb:${PIXHAWK_USB_BAUD:-115200}",
+      "--listen", "127.0.0.1:14550",
+      "--peer", "127.0.0.1:14540",
+      "--peer", "127.0.0.1:14541",
+      "--peer", "127.0.0.1:14542"
+    ]
+
+  # --- Onboard Geofence Loader Service ---
+  # Uploads and verifies MAV_MISSION_TYPE_FENCE polygons + GF_MAX_VER_DIST over local MAVLink UDP 14540.
+  geofence_loader:
+    build:
+      context: ../..
+      dockerfile: docker/prod/drone_core.Dockerfile
+      args:
+        DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
+    container_name: geofence_loader_node
+    network_mode: "host"
+    ipc: "host"
+    restart: unless-stopped
+    volumes:
+      - /var/lib/droneos:/var/lib/droneos
+    environment:
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=0
+      - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
+      - FASTRTPS_WHITELIST_INTERFACES=${FASTRTPS_WHITELIST_INTERFACES:-lo,tailscale0}
+      - DRONEOS_STATE_DIR=/var/lib/droneos
+    depends_on:
+      - drone_core
+      - mavlink_router
+    command: [
+      "ros2", "run", "geofence_loader", "geofence_loader",
+      "--drone", "${DRONE_NAME:-drone1}",
+      "--mavlink", "${GEOFENCE_MAVLINK_URL:-udpin:127.0.0.1:14540}",
+      "--sysid", "${MAV_SYS_ID:-1}"
+    ]
+
+  # --- Onboard Flight Spooler Service ---
+  # Spools arm-to-disarm DroneState .jsonl + PX4 .ulg SHA-256 locally on the companion.
+  # Keeps recording across WAN/rosbridge link drops once DDS peers have discovered each other,
+  # but with remote ROS_DISCOVERY_SERVER and tailscale0-only whitelists a container (re)start
+  # during a WAN outage loses DDS discovery until the link returns (onboard discovery is deferred
+  # to companion hardware bring-up). Also writes px4_companion_<drone>.json into /var/lib/droneos.
+  flight_spooler:
+    build:
+      context: ../..
+      dockerfile: docker/prod/drone_core.Dockerfile
+      args:
+        DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
+    container_name: flight_spooler_node
+    network_mode: "host"
+    ipc: "host"
+    restart: unless-stopped
+    volumes:
+      - /var/lib/droneos:/var/lib/droneos
+      - /var/lib/droneos/onboard_flights:/var/lib/droneos/onboard_flights
+    environment:
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=0
+      - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
+      - FASTRTPS_WHITELIST_INTERFACES=${FASTRTPS_WHITELIST_INTERFACES:-lo,tailscale0}
+      - DRONEOS_ONBOARD_FLIGHTS_DIR=/var/lib/droneos/onboard_flights
+      - DRONEOS_PX4_COMPANION_FILE=/var/lib/droneos/px4_companion_${DRONE_NAME:-drone1}.json
+    depends_on:
+      - drone_core
+      - mavlink_router
+    command: [
+      "ros2", "run", "flight_spooler", "flight_spooler",
+      "--drone", "${DRONE_NAME:-drone1}",
+      "--dir", "/var/lib/droneos/onboard_flights",
+      "--mavlink", "${SPOOLER_MAVLINK_URL:-udpin:127.0.0.1:14541}",
+      "--companion-mavlink", "${SPOOLER_COMPANION_MAVLINK_URL:-udpout:127.0.0.1:14550}",
+      "--companion-file", "/var/lib/droneos/px4_companion_${DRONE_NAME:-drone1}.json",
+      "--sysid", "${MAV_SYS_ID:-1}"
+    ]
+
+  # --- Onboard ADS-B Traffic Bridge ---
+  # /<drone>/traffic_feed -> PX4 ADSB_VEHICLE (#246) on the local MAVLink hub (14542, no HEARTBEAT);
+  # onboard-receiver transponder_report -> /<drone>/traffic_in; DAA conflicts -> drone_core (/<drone>/traffic_conflict).
+  traffic_bridge:
+    build:
+      context: ../..
+      dockerfile: docker/prod/drone_core.Dockerfile
+      args:
+        DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
+    container_name: traffic_bridge_node
+    network_mode: "host"
+    ipc: "host"
+    restart: unless-stopped
+    environment:
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=0
+      - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
+      - FASTRTPS_WHITELIST_INTERFACES=${FASTRTPS_WHITELIST_INTERFACES:-lo,tailscale0}
+    depends_on:
+      - drone_core
+      - mavlink_router
+    command: [
+      "ros2", "run", "traffic_bridge", "traffic_bridge",
+      "--drone", "${DRONE_NAME:-drone1}",
+      "--mavlink", "${TRAFFIC_MAVLINK_URL:-udpin:127.0.0.1:14542}",
+      "--sysid", "${MAV_SYS_ID:-1}"
     ]
 
   # --- Micro XRCE-DDS Agent Service ---
@@ -128,7 +255,7 @@ services:
       # Let netplan manage network interface priority (wlan0 preferred over wwan0)
       - FASTRTPS_WHITELIST_INTERFACES=${NETWORK_INTERFACE:-all}
       - DRONE_NAME=drone1 # Set a default drone name
-      
+
       # === VIDEO STREAMING CONFIGURATION ===
       # Optimized for 4G bandwidth conservation
       - VIDEO_WIDTH=${VIDEO_WIDTH:-320}        # 320p for low bandwidth

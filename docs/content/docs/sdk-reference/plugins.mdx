@@ -55,7 +55,7 @@ plugin = Plugin("inspect")            # the manifest's id
 def inspect(job, north: float, east: float,
             radius: float = arg(20.0, min=5, max=100),
             minutes: float = arg(2.0, min=0.2, max=30)):
-    job.climb(50)                                   # take off, wait until it's up there
+    job.climb(40)                                   # take off, wait until it's up there
     job.drone.orbit(north, east, radius=radius)     # job.drone is a droneos.Drone
     for _ in range(int(minutes * 6)):
         job.photo()                                 # into the report, with where the drone was
@@ -140,7 +140,7 @@ Useful from the fleet API:
 One plain ES module, no build step. React and helpers come from `window.DroneOS`:
 
 ```js
-const { React, h } = window.DroneOS;          // h = React.createElement
+const { React, h, api, blobUrl } = window.DroneOS;
 function Planner({ ctx }) { ... }             // shown in the Job tab when the drone is free
 function Live({ ctx }) { ... }                // while the drone is doing your job
 function Report({ ctx, job }) { ... }         // Reports tab: one finished job of yours, opened from the jobs list
@@ -148,6 +148,8 @@ function overlay(ctx) { return [...] }        // shapes on the map while the dro
 function status(ctx) { return 'point 2/4' }   // short status (plain function)
 export default { Planner, Live, Report, overlay, status };
 ```
+
+`window.DroneOS` exports `{ React, h, api, command, blobUrl, version }` (`h = React.createElement`, `api(method, path, body)` for `/api/v1` calls, `command(drone, cmd, body)` for drone commands, `blobUrl(path)` for authenticated binary/photo object URLs, and `version: 1`). Plugin UIs render standard HTML elements styled with the Command Center layout classes (`.mn-block`, `.mn-title`, `.cc-sub`, `.cc-row`, `.cc-buttons`, `.cc-hint`, `.cc-warnline`, `.cc-pill`, `.cc-progress`, `.pr-grid`, `.pr-thumb`, `.pr-modal`, `button.go`, `button.warn`).
 
 `ctx` has: `drone`, `d` (live state), `job` (current job or null), `home`, `busy`,
 `run(label, fn)` (runs a call with a toast + log refresh), `api(method, path, body)` (fleet API),
@@ -183,7 +185,7 @@ From the CLI/SDK any job can be started the same way: `POST /api/v1/drones/{name
 ## Rules that keep it safe
 
 - Fly only through the fleet API. No ROS from the cloud side.
-- Climb to 50 m before moving sideways in the sim (trees reach ~40 m, no obstacle sensors).
+- Climb to an altitude within the site's fence band (at or above `min_cruise_altitude_m` and at least 5 m below `max_altitude_m`) before moving sideways (no obstacle sensors).
 - Assume your service can die mid-job: if the drone must not depend on you, put that part onboard
   (patrol does: its PATROL mode finishes and returns home on its own).
 - Hold pauses a job; land, return home, kill or a takeover end it. Don't fight it.

@@ -71,23 +71,25 @@ cd ~/drone-os
 
 ## 2. Start the Control Stack (`micro_agent` + `drone_core` + `rosbridge`)
 
-Build and start the PX4 serial bridge, DroneOS control node, and `rosbridge_server` (port `9090`):
+Because `.dockerignore` excludes `.git` from the Docker build context, pass `DRONE_CORE_GIT_SHA` from the checked-out commit when building production companion images (compose config and image builds fail closed if `DRONE_CORE_GIT_SHA` is unset):
 
 ```bash
-docker compose -f docker/prod/docker-compose.yml -f docker/prod/docker-compose.web.yml up -d --build micro_agent drone_core rosbridge_server
+export DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)
+[ -z "$(git status --porcelain --untracked-files=no)" ] || DRONE_CORE_GIT_SHA="${DRONE_CORE_GIT_SHA}-dirty"
+docker compose -f docker/prod/docker-compose.yml -f docker/prod/docker-compose.web.yml up -d --build
 ```
 
 *(Optional)* The camera service builds `libcamera` and `rpicam-apps` from source (~2 hours on first build). Build and run it separately only when needed:
 
 ```bash
-docker compose -f docker/prod/docker-compose.yml build camera_service
-docker compose -f docker/prod/docker-compose.yml up -d camera_service
+DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose -f docker/prod/docker-compose.yml build camera_service
+DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose -f docker/prod/docker-compose.yml up -d camera_service
 ```
 
-After the images are built, start services without rebuilding:
+After the images are built, start services (keep `DRONE_CORE_GIT_SHA` exported or in `docker/prod/.env` alongside `DISCOVERY_SERVER`):
 
 ```bash
-docker compose -f docker/prod/docker-compose.yml -f docker/prod/docker-compose.web.yml up -d micro_agent drone_core rosbridge_server
+DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose -f docker/prod/docker-compose.yml -f docker/prod/docker-compose.web.yml up -d
 ```
 
 ## 3. Verify Onboard Connection

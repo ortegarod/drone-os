@@ -48,6 +48,8 @@ class Client:
                 detail = json.loads(e.read()).get("detail")
             except Exception:
                 detail = e.reason
+            if isinstance(detail, dict) and detail.get("message"):
+                detail = detail["message"]      # e.g. the BVLOS pre-flight gate's 409
             raise DroneError(f"{detail}", e.code) from None
         except urllib.error.URLError as e:
             raise DroneError(f"cannot reach fleet API at {self.api}: {e.reason}", 503) from None

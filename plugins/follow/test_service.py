@@ -42,6 +42,10 @@ class World:
 
     def request(self, method, path, body=None, raw=False, timeout=30):
         self.calls.append((method, path, body))
+        if method == "GET" and path == "/api/v1/geofence":
+            return {"fence": None, "drones": {"drone1": {"applies": False}}}
+        if method == "GET" and path == "/api/v1/config":
+            return {"geofence": {"max_altitude_m": 120.0, "radius_m": 300.0}}
         if method == "GET":
             pn, pe = self.person()
             objs = []
@@ -187,3 +191,37 @@ def test_tilted_fixes_are_not_trusted_but_not_lost_either():
     assert service.people_in(v, confirmed_only=False) == [(1, 2, True), (5, 5, False)]
     assert service.people_in({**v, "attitude": {"roll": 0.0, "pitch": -9.0}}) is None
     assert service.people_in({}) == []
+
+
+def test_altitude_defaults_and_bounds_from_fence_band(tmp_path):
+    clock = Clock()
+    w = World(clock)
+    orig_req = w.request
+
+    def fenced_req(method, path, body=None, raw=False, timeout=30):
+        if method == "GET" and path == "/api/v1/geofence":
+            return {
+                "fence": {"min_cruise_altitude_m": 25.0, "max_altitude_m": 50.0},
+                "drones": {"drone1": {"applies": True}},
+            }
+        if method == "GET" and path == "/api/v1/config":
+            return {"geofence": {"max_altitude_m": 50.0, "radius_m": 300.0}}
+        return orig_req(method, path, body=body, raw=raw, timeout=timeout)
+
+    w.request = fenced_req
+    service.plugin.configure(client=w, reports=tmp_path, fetch_photo=lambda d: b"\xff\xd8x",
+                             sleep=lambda job, s: clock.sleep(s), clock=clock)
+    c = TestClient(service.app)
+    for bad in ({"north": -30, "east": -30, "altitude": 20},
+                {"north": -30, "east": -30, "altitude": 46},
+                {"north": -30, "east": -30, "transit_altitude": 20},
+                {"north": -30, "east": -30, "transit_altitude": 46}):
+        r = c.post("/jobs", json={"job": {"id": "bad", "drone": "drone1"}, "args": bad}, headers=FLEET)
+        assert r.status_code == 422, (bad, r.text)
+
+    r_ok = c.post("/jobs", json={"job": {"id": "f_band", "drone": "drone1", "operator": "alice"},
+                                 "args": {"north": -30, "east": -30, "minutes": 0.5}}, headers=FLEET)
+    assert r_ok.status_code == 200, r_ok.text
+    j, th = service.plugin.running["f_band"]
+    th.join(5)
+    assert 25.0 <= j.args["altitude"] <= j.args["transit_altitude"] <= 45.0

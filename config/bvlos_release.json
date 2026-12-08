@@ -1,0 +1,45 @@
+{
+  "_comment": "BVLOS waiver frozen configuration. In BVLOS Mode, takeoff and job start are refused unless every check passes. Null version pins fail in BVLOS Mode: freeze the running release with POST /api/v1/bvlos/freeze (writes a runtime copy) or pin them here for a tagged release. RTL_MIN_DIST=10 must match PAD_RADIUS_M in fleet_api/geofence.py; RTL_CONE_ANG=45 pins PX4 v1.15.4's default half-cone angle (rtl_params.c).",
+  "release": "bvlos-dev",
+  "px4_firmware_version": "1.15.4",
+  "git_sha": null,
+  "drone_core_git_sha": null,
+  "px4_params": {
+    "NAV_DLL_ACT": 2,
+    "COM_DL_LOSS_T": 10,
+    "COM_FAIL_ACT_T": 5,
+    "COM_OBL_RC_ACT": 3,
+    "COM_LOW_BAT_ACT": 3,
+    "GF_ACTION": 3,
+    "GF_MAX_VER_DIST": {
+      "max": 50
+    },
+    "RTL_TYPE": 0,
+    "RTL_RETURN_ALT": {
+      "min": 25,
+      "max": 45
+    },
+    "RTL_MIN_DIST": 10,
+    "RTL_CONE_ANG": 45,
+    "EKF2_HGT_REF": 1,
+    "EKF2_BARO_CTRL": 1,
+    "EKF2_BARO_NOISE": 15,
+    "EKF2_NOAID_TOUT": 5000000,
+    "COM_ARM_WO_GPS": 0,
+    "COM_POSCTL_NAVL": 1,
+    "COM_POS_FS_EPH": 5,
+    "COM_POS_FS_DELAY": 1,
+    "MPC_LAND_SPEED": 0.7,
+    "NAV_TRAFF_AVOID": 2
+  },
+  "min_battery_percent": 60,
+  "max_hdop": 2,
+  "min_satellites": 10,
+  "min_rally_points": 1,
+  "require_cruise_floor": true,
+  "require_adsb_feed": true,
+  "remote_id_min_com_arm_odid": 1,
+  "remote_id_attestation_max_age_h": 12,
+  "min_cruise_floor_m": null,
+  "max_ceiling_m": null
+}

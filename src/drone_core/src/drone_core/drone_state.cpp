@@ -167,7 +167,7 @@ DroneState::DroneState(rclcpp::Node* node, const std::string& ns, const std::str
     failsafe_data_.valid = false;
     telemetry_data_.valid = false;
     wind_data_.valid = false;
-    
+
     // Initialize flight timer
     flight_start_time_ = std::chrono::steady_clock::now();
 
@@ -201,28 +201,28 @@ DroneState::~DroneState() {
 // --- Callbacks ---
 
 void DroneState::vehicle_status_callback(const px4_msgs::msg::VehicleStatus::SharedPtr msg) {
-    // --- Navigation State --- 
+    // --- Navigation State ---
     raw_nav_state_.store(msg->nav_state);
     raw_user_intention_.store(msg->nav_state_user_intention);
     NavState new_nav_state = uint8_t_to_nav_state(msg->nav_state);
     NavState previous_nav_state = current_nav_state_.exchange(new_nav_state, std::memory_order_relaxed);
 
     if (new_nav_state != previous_nav_state) {
-        RCLCPP_INFO(node_->get_logger(), 
-                    "[%s][State] Navigation State changed: %s -> %s", 
-                    name_.c_str(), 
+        RCLCPP_INFO(node_->get_logger(),
+                    "[%s][State] Navigation State changed: %s -> %s",
+                    name_.c_str(),
                     nav_state_enum_to_string(previous_nav_state).c_str(),
                     nav_state_enum_to_string(new_nav_state).c_str());
     }
 
-    // --- Arming State --- 
+    // --- Arming State ---
     ArmingState new_arming_state = uint8_t_to_arming_state(msg->arming_state);
     ArmingState previous_arming_state = current_arming_state_.exchange(new_arming_state, std::memory_order_relaxed);
 
     if (new_arming_state != previous_arming_state) {
-         RCLCPP_INFO(node_->get_logger(), 
-                    "[%s][State] Arming State changed: %s -> %s", 
-                    name_.c_str(), 
+         RCLCPP_INFO(node_->get_logger(),
+                    "[%s][State] Arming State changed: %s -> %s",
+                    name_.c_str(),
                     arming_state_enum_to_string(previous_arming_state).c_str(),
                     arming_state_enum_to_string(new_arming_state).c_str());
     }
@@ -232,6 +232,8 @@ void DroneState::vehicle_status_callback(const px4_msgs::msg::VehicleStatus::Sha
         health_.status_valid = true;
         health_.failsafe = msg->failsafe;                              // VehicleStatus.msg:100
         health_.pre_flight_checks_pass = msg->pre_flight_checks_pass;  // VehicleStatus.msg:138
+        health_.open_drone_id_system_present = msg->open_drone_id_system_present;  // VehicleStatus.msg:126
+        health_.open_drone_id_system_healthy = msg->open_drone_id_system_healthy;  // VehicleStatus.msg:127
         health_.nav_state_user_intention = nav_state_name(msg->nav_state_user_intention);
     }
 
@@ -244,9 +246,9 @@ void DroneState::vehicle_status_callback(const px4_msgs::msg::VehicleStatus::Sha
     LandingState previous_state = current_landing_state_.exchange(new_landing_state, std::memory_order_relaxed);
 
     if (new_landing_state != previous_state) {
-        RCLCPP_INFO(node_->get_logger(), 
-                    "[%s][State] Landing State changed: %s -> %s", 
-                    name_.c_str(), 
+        RCLCPP_INFO(node_->get_logger(),
+                    "[%s][State] Landing State changed: %s -> %s",
+                    name_.c_str(),
                     landing_state_enum_to_string(previous_state).c_str(),
                     landing_state_enum_to_string(new_landing_state).c_str());
     }
@@ -257,12 +259,12 @@ void DroneState::vehicle_global_position_callback(const px4_msgs::msg::VehicleGl
     last_global_pos_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count(), relaxed);
 
-    // --- TEMPORARILY COMMENTED OUT FOR TESTING --- 
-    // --- DO NOT FLY WITH THESE CHECKS REMOVED --- 
+    // --- TEMPORARILY COMMENTED OUT FOR TESTING ---
+    // --- DO NOT FLY WITH THESE CHECKS REMOVED ---
     // lat_lon_valid_.store(msg->eph < HORIZONTAL_ACCURACY_THRESHOLD, relaxed); // Requires definition of HORIZONTAL_ACCURACY_THRESHOLD
     // alt_valid_.store(msg->epv < VERTICAL_ACCURACY_THRESHOLD, relaxed); // Requires definition of VERTICAL_ACCURACY_THRESHOLD
     // --- END TEMPORARY MODIFICATION ---
-    
+
     // Global position is only valid when PX4's accuracy estimate is good enough and it is not dead-reckoning.
     // (px4_msgs for PX4 v1.15 has no lat_lon_valid/alt_valid fields; those arrive in v1.16.)
     lat_lon_valid_.store(!msg->dead_reckoning && msg->eph < HORIZONTAL_ACCURACY_THRESHOLD, relaxed);
@@ -276,31 +278,31 @@ void DroneState::vehicle_global_position_callback(const px4_msgs::msg::VehicleGl
     update_home();
 
     // Update latitude if valid and changed significantly
-    // --- TEMPORARILY COMMENTED OUT FOR TESTING --- 
+    // --- TEMPORARILY COMMENTED OUT FOR TESTING ---
     // if (msg->eph < HORIZONTAL_ACCURACY_THRESHOLD && std::abs(msg->lat - latest_lat_) > 1e-7) {
-    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING --- 
+    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING ---
     if (std::abs(msg->lat - latest_lat_) > 1e-7) {
-        // --- FIX: Direct assignment --- 
+        // --- FIX: Direct assignment ---
         latest_lat_ = msg->lat;
         RCLCPP_DEBUG(node_->get_logger(), "Updated latitude to: %.7f", msg->lat);
     }
 
     // Update longitude if valid and changed significantly
-    // --- TEMPORARILY COMMENTED OUT FOR TESTING --- 
+    // --- TEMPORARILY COMMENTED OUT FOR TESTING ---
     // if (msg->eph < HORIZONTAL_ACCURACY_THRESHOLD && std::abs(msg->lon - latest_lon_) > 1e-7) {
-    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING --- 
+    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING ---
      if (std::abs(msg->lon - latest_lon_) > 1e-7) {
-        // --- FIX: Direct assignment --- 
+        // --- FIX: Direct assignment ---
         latest_lon_ = msg->lon;
         RCLCPP_DEBUG(node_->get_logger(), "Updated longitude to: %.7f", msg->lon);
     }
 
     // Update altitude if valid and changed significantly
-    // --- TEMPORARILY COMMENTED OUT FOR TESTING --- 
+    // --- TEMPORARILY COMMENTED OUT FOR TESTING ---
     //  if (msg->epv < VERTICAL_ACCURACY_THRESHOLD && std::abs(msg->alt - latest_alt_) > 0.1f) {
-    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING --- 
+    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING ---
      if (std::abs(msg->alt - latest_alt_) > 0.1f) {
-        // --- FIX: Direct assignment --- 
+        // --- FIX: Direct assignment ---
         latest_alt_ = msg->alt;
         RCLCPP_DEBUG(node_->get_logger(), "Updated altitude to: %.1f", msg->alt);
      }
@@ -319,31 +321,31 @@ void DroneState::vehicle_global_position_callback(const px4_msgs::msg::VehicleGl
                     msg->eph, msg->epv, msg->dead_reckoning ? "true" : "false",
                     HORIZONTAL_ACCURACY_THRESHOLD, VERTICAL_ACCURACY_THRESHOLD);
     }
-    
+
     // Update latest data if valid
     // std::lock_guard<std::mutex> lock(data_mutex_); // Protect write access to data // DEBUG: Removed mutex
     bool pos_changed = false;
     std::string pos_changes_str;
 
-    // --- TEMPORARILY COMMENTED OUT FOR TESTING --- 
-    // if (msg->eph < HORIZONTAL_ACCURACY_THRESHOLD && std::abs(msg->lat - latest_lat_) > 1e-7) { 
-    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING --- 
+    // --- TEMPORARILY COMMENTED OUT FOR TESTING ---
+    // if (msg->eph < HORIZONTAL_ACCURACY_THRESHOLD && std::abs(msg->lat - latest_lat_) > 1e-7) {
+    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING ---
     if (std::abs(msg->lat - latest_lat_) > 1e-7) { // Check only if changed
         pos_changes_str += " Lat:" + std::to_string(latest_lat_) + "->" + std::to_string(msg->lat);
         latest_lat_ = msg->lat;
         pos_changed = true;
     }
-    // --- TEMPORARILY COMMENTED OUT FOR TESTING --- 
+    // --- TEMPORARILY COMMENTED OUT FOR TESTING ---
     // if (msg->eph < HORIZONTAL_ACCURACY_THRESHOLD && std::abs(msg->lon - latest_lon_) > 1e-7) {
-    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING --- 
+    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING ---
     if (std::abs(msg->lon - latest_lon_) > 1e-7) { // Check only if changed
         pos_changes_str += " Lon:" + std::to_string(latest_lon_) + "->" + std::to_string(msg->lon);
         latest_lon_ = msg->lon;
         pos_changed = true;
     }
-    // --- TEMPORARILY COMMENTED OUT FOR TESTING --- 
+    // --- TEMPORARILY COMMENTED OUT FOR TESTING ---
     //  if (msg->epv < VERTICAL_ACCURACY_THRESHOLD && std::abs(msg->alt - latest_alt_) > 0.1f) {
-    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING --- 
+    // --- TEMPORARILY ALWAYS UPDATE FOR TESTING ---
      if (std::abs(msg->alt - latest_alt_) > 0.1f) { // Check only if changed
         pos_changes_str += " Alt:" + std::to_string(latest_alt_) + "->" + std::to_string(msg->alt);
         latest_alt_ = msg->alt;
@@ -364,6 +366,7 @@ void DroneState::vehicle_local_position_callback(const px4_msgs::msg::VehicleLoc
     z_valid_.store(msg->z_valid, relaxed);
     v_xy_valid_.store(msg->v_xy_valid, relaxed);
     v_z_valid_.store(msg->v_z_valid, relaxed);
+    heading_good_for_control_.store(msg->heading_good_for_control, relaxed);
     if (msg->xy_global) {
         std::lock_guard<std::mutex> lock(home_mutex_);
         ref_valid_ = true;
@@ -421,17 +424,21 @@ void DroneState::vehicle_local_position_callback(const px4_msgs::msg::VehicleLoc
         latest_local_vy_ = msg->vy;
         latest_local_vz_ = msg->vz;
         latest_local_yaw_ = msg->heading; // Store heading
-        
-        // Calculate compass heading from NED heading
-        float compass_heading_deg = msg->heading * 180.0f / M_PI;
-        if (compass_heading_deg < 0.0f) {
-            compass_heading_deg += 360.0f;
+
+        // Calculate compass heading from NED heading only when PX4 marks heading good for control
+        if (msg->heading_good_for_control && std::isfinite(msg->heading)) {
+            float compass_heading_deg = std::fmod(msg->heading * 180.0f / static_cast<float>(M_PI), 360.0f);
+            if (compass_heading_deg < 0.0f) {
+                compass_heading_deg += 360.0f;
+            }
+            latest_compass_heading_.store(compass_heading_deg, relaxed);
+        } else {
+            latest_compass_heading_.store(NAN, relaxed);
         }
-        latest_compass_heading_ = compass_heading_deg;
 
         // Optional: Log position update
-        // RCLCPP_DEBUG(node_->get_logger(), "[%s] Local Pos: x=%.2f, y=%.2f, z=%.2f, vx=%.2f, vy=%.2f, vz=%.2f, hdg=%.2f", 
-        //             name_.c_str(), latest_local_x_, latest_local_y_, latest_local_z_, 
+        // RCLCPP_DEBUG(node_->get_logger(), "[%s] Local Pos: x=%.2f, y=%.2f, z=%.2f, vx=%.2f, vy=%.2f, vz=%.2f, hdg=%.2f",
+        //             name_.c_str(), latest_local_x_, latest_local_y_, latest_local_z_,
         //             latest_local_vx_, latest_local_vy_, latest_local_vz_, latest_local_yaw_);
     // }
 }
@@ -558,12 +565,11 @@ float DroneState::get_latest_local_yaw() const {
  * @return The latest compass heading in degrees (0-360, 0=North). Returns NAN if not available/valid.
  */
 float DroneState::get_latest_compass_heading() const {
-    // Compass heading is valid if xy position is valid
-    if (xy_valid_.load()) {
-        return latest_compass_heading_;
-    } else {
+    if (is_local_position_stale() || !heading_good_for_control_.load(std::memory_order_relaxed)) {
         return NAN;
     }
+    const float hdg = latest_compass_heading_.load(std::memory_order_relaxed);
+    return std::isfinite(hdg) ? hdg : NAN;
 }
 // --- End Added Yaw/Compass Getters ---
 
@@ -578,7 +584,10 @@ NavState DroneState::uint8_t_to_nav_state(uint8_t px4_state) const {
         case px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_MISSION: return NavState::AUTO_MISSION;
         case px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER: return NavState::AUTO_LOITER;
         case px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_RTL: return NavState::AUTO_RTL;
+        case px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_POSITION_SLOW: return NavState::POSITION_SLOW;
         case px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ACRO: return NavState::ACRO;
+        case px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_DESCEND: return NavState::AUTO_DESCEND;
+        case px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_TERMINATION: return NavState::TERMINATION;
         case px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD: return NavState::OFFBOARD;
         case px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_STAB: return NavState::STAB;
         case px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_TAKEOFF: return NavState::AUTO_TAKEOFF;
@@ -621,13 +630,13 @@ ArmingState DroneState::uint8_t_to_arming_state(uint8_t px4_arming_state) {
 // Additional telemetry callbacks
 void DroneState::battery_status_callback(const px4_msgs::msg::BatteryStatus::SharedPtr msg) {
     std::lock_guard<std::mutex> lock(battery_mutex_);
-    
+
     battery_data_.voltage = msg->voltage_v;
     battery_data_.current = msg->current_a;
     battery_data_.remaining = msg->remaining;
     battery_data_.time_remaining = msg->time_remaining_s;
     battery_data_.temperature = msg->temperature;
-    
+
     // Convert warning level
     switch (msg->warning) {
         case px4_msgs::msg::BatteryStatus::BATTERY_WARNING_NONE:
@@ -645,36 +654,39 @@ void DroneState::battery_status_callback(const px4_msgs::msg::BatteryStatus::Sha
         default:
             battery_data_.warning = "UNKNOWN";
     }
-    
+
     battery_data_.valid = true;
     battery_data_.timestamp = node_->get_clock()->now();
 }
 
 void DroneState::sensor_gps_callback(const px4_msgs::msg::SensorGps::SharedPtr msg) {
+    auto clean = [](float v) { return std::isfinite(v) ? v : 0.0f; };
     std::lock_guard<std::mutex> lock(gps_mutex_);
-    
-    // Convert fix type
-    switch (msg->fix_type) {
-        case 0: gps_data_.fix_type = "NONE"; break;
-        case 1: gps_data_.fix_type = "DEAD_RECKONING"; break;
-        case 2: gps_data_.fix_type = "2D"; break;
-        case 3: gps_data_.fix_type = "3D"; break;
-        case 4: gps_data_.fix_type = "GNSS_DR"; break;
-        case 5: gps_data_.fix_type = "RTK_FLOAT"; break;
-        case 6: gps_data_.fix_type = "RTK_FIXED"; break;
-        default: gps_data_.fix_type = "UNKNOWN";
-    }
-    
+
+    const std::string prev_fix = gps_data_.fix_type;
+    gps_data_.fix_type = sensor_gps_fix_type_to_string(msg->fix_type);
     gps_data_.satellites_used = msg->satellites_used;
-    gps_data_.hdop = msg->hdop;
-    gps_data_.vdop = msg->vdop;
-    gps_data_.accuracy_horizontal = msg->eph;
-    gps_data_.accuracy_vertical = msg->epv;
-    gps_data_.jamming_detected = (msg->jamming_state == px4_msgs::msg::SensorGps::JAMMING_STATE_CRITICAL);
-    gps_data_.spoofing_detected = (msg->spoofing_state == px4_msgs::msg::SensorGps::SPOOFING_STATE_INDICATED);
-    
+    gps_data_.hdop = clean(msg->hdop);
+    gps_data_.vdop = clean(msg->vdop);
+    gps_data_.accuracy_horizontal = clean(msg->eph);
+    gps_data_.accuracy_vertical = clean(msg->epv);
+    // SensorGps.msg:32-42: JAMMING_STATE_WARNING=2, CRITICAL=3; SPOOFING_STATE_INDICATED=2, MULTIPLE=3
+    gps_data_.jamming_detected = (msg->jamming_state >= px4_msgs::msg::SensorGps::JAMMING_STATE_WARNING);
+    gps_data_.spoofing_detected = (msg->spoofing_state >= px4_msgs::msg::SensorGps::SPOOFING_STATE_INDICATED);
+
     gps_data_.valid = true;
+    gps_data_.rx_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     gps_data_.timestamp = node_->get_clock()->now();
+
+    if (gps_data_.fix_type != prev_fix) {
+        RCLCPP_INFO(node_->get_logger(),
+                    "[%s][State] GPS fix changed: %s -> %s (sats=%u, eph=%.2f m, epv=%.2f m, hdop=%.2f, vdop=%.2f)",
+                    name_.c_str(), prev_fix.c_str(), gps_data_.fix_type.c_str(),
+                    static_cast<unsigned>(gps_data_.satellites_used),
+                    gps_data_.accuracy_horizontal, gps_data_.accuracy_vertical,
+                    gps_data_.hdop, gps_data_.vdop);
+    }
 }
 
 void DroneState::failsafe_flags_callback(const px4_msgs::msg::FailsafeFlags::SharedPtr msg) {
@@ -731,7 +743,7 @@ void DroneState::failsafe_flags_callback(const px4_msgs::msg::FailsafeFlags::Sha
 
     // Health score (0-100) over the checks below
     int issues = 0;
-    const int total_checks = 7;
+    const int total_checks = 8;
     if (manual_lost) issues++;
     if (msg->gcs_connection_lost) issues++;
     if (msg->geofence_breached) issues++;
@@ -739,6 +751,7 @@ void DroneState::failsafe_flags_callback(const px4_msgs::msg::FailsafeFlags::Sha
     if (msg->battery_unhealthy) issues++;
     if (msg->wind_limit_exceeded) issues++;
     if (msg->flight_time_limit_exceeded) issues++;
+    if (msg->local_position_invalid || msg->global_position_invalid) issues++;
     failsafe_data_.system_health_score = ((total_checks - issues) * 100) / total_checks;
 
     failsafe_data_.active_warnings.clear();
@@ -747,6 +760,7 @@ void DroneState::failsafe_flags_callback(const px4_msgs::msg::FailsafeFlags::Sha
     if (msg->battery_low_remaining_time) failsafe_data_.active_warnings.push_back("Battery low remaining flight time");
     if (msg->wind_limit_exceeded) failsafe_data_.active_warnings.push_back("Wind limit exceeded");
     if (msg->flight_time_limit_exceeded) failsafe_data_.active_warnings.push_back("Flight time limit exceeded");
+    if (msg->local_position_accuracy_low) failsafe_data_.active_warnings.push_back("Position accuracy low");
 
     if (manual_lost) failsafe_data_.critical_failures.push_back("Manual control signal lost");
     if (msg->gcs_connection_lost) failsafe_data_.critical_failures.push_back("GCS connection lost");
@@ -843,9 +857,27 @@ bool DroneState::get_battery_data(BatteryData& data) const {
 }
 
 bool DroneState::get_gps_data(GpsData& data) const {
+    static constexpr int64_t kGpsStaleNs = 3000000000LL;  // 3 s (PX4 SensorGps publishes at 5-10 Hz)
     std::lock_guard<std::mutex> lock(gps_mutex_);
     data = gps_data_;
-    return gps_data_.valid;
+    if (!gps_data_.valid) {
+        return false;
+    }
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (gps_data_.rx_steady_ns > 0 && now_ns - gps_data_.rx_steady_ns > kGpsStaleNs) {
+        data.fix_type = "NONE";
+        data.satellites_used = 0;
+        data.hdop = NAN;
+        data.vdop = NAN;
+        data.accuracy_horizontal = NAN;
+        data.accuracy_vertical = NAN;
+        data.jamming_detected = false;
+        data.spoofing_detected = false;
+        data.valid = false;
+        return false;
+    }
+    return true;
 }
 
 bool DroneState::get_failsafe_data(FailsafeData& data) const {
@@ -880,20 +912,23 @@ void DroneState::publish_state() {
     msg.drone_name = name_;
 
     // Position
+    auto finite_or_zero = [](float v) { return std::isfinite(v) ? v : 0.0f; };
     float x, y, z;
     msg.position_valid = get_latest_local_position(x, y, z);
-    msg.local_x = x;
-    msg.local_y = y;
-    msg.local_z = z;
-    msg.local_yaw = std::isnan(get_latest_local_yaw()) ? 0.0f : get_latest_local_yaw();
-    msg.compass_heading = get_latest_compass_heading();
+    msg.local_x = finite_or_zero(x);
+    msg.local_y = finite_or_zero(y);
+    msg.local_z = finite_or_zero(z);
+    msg.local_yaw = finite_or_zero(get_latest_local_yaw());
+    const float compass_hdg = get_latest_compass_heading();
+    msg.compass_heading_valid = std::isfinite(compass_hdg);
+    msg.compass_heading = finite_or_zero(compass_hdg);
 
     // Velocity
     float vx, vy, vz;
     msg.velocity_valid = get_latest_local_velocity(vx, vy, vz);
-    msg.velocity_x = vx;
-    msg.velocity_y = vy;
-    msg.velocity_z = vz;
+    msg.velocity_x = finite_or_zero(vx);
+    msg.velocity_y = finite_or_zero(vy);
+    msg.velocity_z = finite_or_zero(vz);
 
     // State
     msg.nav_state = raw_nav_state_.load() == 255 ? nav_state_enum_to_string(get_nav_state()) : nav_state_name(raw_nav_state_.load());
@@ -923,18 +958,17 @@ void DroneState::publish_state() {
         msg.battery_warning = "UNKNOWN";
     }
 
-    // GPS
+    // GPS (always populate so fix_type is UNKNOWN before first sample and NONE on loss/staleness, never empty)
     GpsData gps;
-    if (get_gps_data(gps)) {
-        msg.gps_fix_type = gps.fix_type;
-        msg.gps_satellites_used = gps.satellites_used;
-        msg.gps_hdop = gps.hdop;
-        msg.gps_vdop = gps.vdop;
-        msg.gps_accuracy_horizontal = gps.accuracy_horizontal;
-        msg.gps_accuracy_vertical = gps.accuracy_vertical;
-        msg.gps_jamming_detected = gps.jamming_detected;
-        msg.gps_spoofing_detected = gps.spoofing_detected;
-    }
+    (void)get_gps_data(gps);
+    msg.gps_fix_type = gps.fix_type;
+    msg.gps_satellites_used = gps.satellites_used;
+    msg.gps_hdop = gps.hdop;
+    msg.gps_vdop = gps.vdop;
+    msg.gps_accuracy_horizontal = gps.accuracy_horizontal;
+    msg.gps_accuracy_vertical = gps.accuracy_vertical;
+    msg.gps_jamming_detected = gps.jamming_detected;
+    msg.gps_spoofing_detected = gps.spoofing_detected;
 
     // Failsafe
     FailsafeData failsafe;
@@ -969,7 +1003,7 @@ void DroneState::publish_state() {
     // rc_signal_*, telemetry_link_quality, packet_loss_rate, wind_*: not bridged on PX4 v1.15.4, left 0 (deprecated)
 
     // Flight time
-    msg.altitude_rate = vz;
+    msg.altitude_rate = finite_or_zero(vz);
     msg.flight_time_elapsed = get_flight_time_elapsed();
     msg.flight_time_limit = 1800;
 

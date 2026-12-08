@@ -171,7 +171,8 @@ class PatrolRecorder:
             rep["_mode"] = mode
         fs = bool(state.get("failsafe"))
         if fs and not rep["_failsafe"]:
-            reasons = [r for r in (state.get("failsafe_reasons") or []) if r != "gcs_connection_lost"]
+            all_reasons = list(state.get("failsafe_reasons") or [])
+            reasons = [r for r in all_reasons if r != "gcs_connection_lost"] or all_reasons
             rep["events"].append(self._event("PX4 failsafe: " + (", ".join(reasons) or "active"), state, home_z))
         rep["_failsafe"] = fs
 
@@ -201,7 +202,8 @@ class PatrolRecorder:
             rep["_mission_failed"] = ms.get("failure_reason") or "mission failed"
             rep["events"].append(self._event("mission failed: " + rep["_mission_failed"], state, home_z))
 
-        if not armed and (rep["_item"] > 0 or age > 15):
+        has_fs = any(e["what"].startswith("PX4 failsafe") for e in rep["events"])
+        if not armed and (rep["_item"] > 0 or age > 15 or rep.get("_mission_failed") or has_fs):
             with self._lock:
                 self._landed(rep, state)
         else:

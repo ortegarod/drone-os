@@ -19,7 +19,7 @@ import math
 import threading
 import time
 
-from droneos.plugin import Plugin, arg
+from droneos.plugin import CEILING_MARGIN_M, Plugin, altitude_band, arg
 
 log = logging.getLogger("search")
 GEOFENCE_M = 290.0   # PX4 keeps drones within 300 m of home
@@ -44,8 +44,32 @@ def started(a):
     return f"{n} point{'s' if n > 1 else ''}, looking from {a['look_altitude']:g} m"
 
 
-def check(a):
-    if a["look_altitude"] >= a["altitude"]:
+def check(a, info=None):
+    drone = (info or {}).get("drone") or "drone1"
+    fence = plugin.fence_for(drone)
+    min_alt, max_alt, def_transit = altitude_band(fence, default_cap=50.0)
+    if a.get("altitude") is None:
+        a["altitude"] = def_transit
+    alt = float(a["altitude"])
+    if not (min_alt <= alt <= max_alt):
+        raise ValueError(
+            f"altitude {alt:g} m must be within {min_alt:g}-{max_alt:g} m "
+            f"(fence floor {min_alt:g} m, ceiling - {CEILING_MARGIN_M:g} m = {max_alt:g} m)"
+        )
+    if a.get("look_altitude") is None:
+        if alt <= min_alt:
+            raise ValueError(f"altitude {alt:g} m leaves no room above fence floor {min_alt:g} m for look_altitude")
+        if alt - min_alt >= 5.0:
+            a["look_altitude"] = round(max(min_alt, min(30.0, alt - 5.0)), 2)
+        else:
+            a["look_altitude"] = round((min_alt + alt) / 2.0, 2)
+    look_alt = float(a["look_altitude"])
+    if not (min_alt <= look_alt <= max_alt):
+        raise ValueError(
+            f"look_altitude {look_alt:g} m must be within {min_alt:g}-{max_alt:g} m "
+            f"(fence floor {min_alt:g} m, ceiling - {CEILING_MARGIN_M:g} m = {max_alt:g} m)"
+        )
+    if look_alt >= alt:
         raise ValueError("look_altitude must be below altitude")
 
 
@@ -55,8 +79,8 @@ def _angle(a, b):
 
 @plugin.job(text=started, check=check)
 def search(job, points: look_points,
-           look_altitude: float = arg(30.0, min=20, max=45),
-           altitude: float = arg(50.0, min=45, max=120),
+           look_altitude: float = arg(None, help="m above home; defaults within fence band below altitude"),
+           altitude: float = arg(None, help="m above home; defaults to min(50, ceiling - 5) within fence band"),
            looks: int = arg(4, min=1, max=8),
            look_seconds: float = arg(6.0, min=3, max=30),
            speed: float = arg(5.0, min=1, max=10)):

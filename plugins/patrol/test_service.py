@@ -15,6 +15,10 @@ class FakeClient:
 
     def request(self, method, path, body=None, raw=False, timeout=30):
         self.calls.append((method, path, body))
+        if method == "GET" and path == "/api/v1/geofence":
+            return {"fence": None, "drones": {}}
+        if method == "GET" and path == "/api/v1/config":
+            return {"geofence": {"max_altitude_m": 120.0, "radius_m": 300.0}}
         if path.endswith("/patrol") and method == "POST":
             if len(body["route"]) < 2:
                 raise DroneError("bad route", 422)
@@ -84,3 +88,28 @@ def test_px4_events_go_into_the_report(tmp_path):
     rid = app.state.recorder.list("drone2")[0]["id"]
     whats = [e["what"] for e in app.state.recorder.get(rid)["events"]]
     assert "PX4: takeoff finished" in whats and "other drone" not in whats
+
+
+def test_altitude_defaults_and_bounds_from_fence_band(tmp_path):
+    fc, ff, app, c = make(tmp_path)
+    orig_req = fc.request
+
+    def fenced_req(method, path, body=None, raw=False, timeout=30):
+        if method == "GET" and path == "/api/v1/geofence":
+            return {
+                "fence": {"min_cruise_altitude_m": 25.0, "max_altitude_m": 50.0},
+                "drones": {"drone2": {"applies": True}},
+            }
+        if method == "GET" and path == "/api/v1/config":
+            return {"geofence": {"max_altitude_m": 50.0, "radius_m": 300.0}}
+        return orig_req(method, path, body=body, raw=raw, timeout=timeout)
+
+    fc.request = fenced_req
+    job = {"id": "jb1", "drone": "drone2", "operator": "alice"}
+    route = [[10, 0], [10, 10]]
+    assert c.post("/jobs", json={"job": job, "args": {"route": route, "altitude": 20}}, headers=FLEET).status_code == 422
+    assert c.post("/jobs", json={"job": job, "args": {"route": route, "altitude": 46}}, headers=FLEET).status_code == 422
+    r_ok = c.post("/jobs", json={"job": job, "args": {"route": route}}, headers=FLEET)
+    assert r_ok.status_code == 200, r_ok.text
+    patrol_posts = [b for m, p, b in fc.calls if m == "POST" and p.endswith("/patrol")]
+    assert len(patrol_posts) == 1 and 25.0 <= patrol_posts[0]["altitude"] <= 45.0

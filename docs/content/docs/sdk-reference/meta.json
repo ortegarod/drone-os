@@ -4,6 +4,7 @@
     "drone-core",
     "drone-control",
     "droneos-cli",
+    "bvlos-cli",
     "mcp-server",
     "plugins"
   ]

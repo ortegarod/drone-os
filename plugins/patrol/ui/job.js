@@ -39,14 +39,48 @@ const clock = iso => { if (!iso) return ''; const t = new Date(iso); return isNa
 const day = iso => new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' });
 const num = (v, set, min, max, step) => h('input', { type: 'number', value: v, min, max, step: step || 1,
   onChange: e => set(Math.max(min, Math.min(max, Number(e.target.value) || min))) });
+const CEILING_MARGIN_M = 5;
+const MIN_NO_FLOOR_ALT_M = 2;
+const DEFAULT_ALT_CAP_M = 30;
+
+function bandFromGeofence(g, cfg, drone) {
+  const dInfo = g && g.drones && g.drones[drone];
+  const f = g && g.fence;
+  const applies = !!(f && dInfo && dInfo.applies);
+  const floor = applies && Number(f.min_cruise_altitude_m) > 0 ? Number(f.min_cruise_altitude_m) : 0;
+  const min = floor > 0 ? floor : MIN_NO_FLOOR_ALT_M;
+  const cfgMax = cfg && cfg.geofence && Number(cfg.geofence.max_altitude_m) > 0 ? Number(cfg.geofence.max_altitude_m) : 120;
+  const ceil = applies && Number(f.max_altitude_m) > 0 ? Number(f.max_altitude_m) : cfgMax;
+  const max = Math.max(min, ceil - CEILING_MARGIN_M);
+  const def = Math.max(min, Math.min(DEFAULT_ALT_CAP_M, max));
+  return { min, max, def };
+}
 
 // -- Planner -------------------------------------------------------------------------------
 function Planner({ ctx }) {
   useStore();
   const [adding, setAdding] = useState(false);
-  const [alt, setAlt] = useState(50);      // trees in the sim reach ~40 m
+  const [band, setBand] = useState({ min: MIN_NO_FLOOR_ALT_M, max: 120 - CEILING_MARGIN_M, def: DEFAULT_ALT_CAP_M });
+  const [alt, setAlt] = useState(DEFAULT_ALT_CAP_M);
+  const [altCustom, setAltCustom] = useState(false);
   const [speed, setSpeed] = useState(5);
   const [loops, setLoops] = useState(1);
+  useEffect(() => { setAltCustom(false); }, [ctx.drone]);
+  useEffect(() => {
+    let alive = true;
+    const loadBand = () => Promise.all([
+      api('GET', '/geofence'),
+      api('GET', '/config').catch(() => null),
+    ]).then(([g, cfg]) => {
+      if (!alive) return;
+      const b = bandFromGeofence(g, cfg, ctx.drone);
+      setBand(b);
+      setAlt(prev => altCustom ? Math.max(b.min, Math.min(b.max, prev)) : b.def);
+    }).catch(() => {});
+    loadBand();
+    const t = setInterval(loadBand, 5000);
+    return () => { alive = false; clearInterval(t); };
+  }, [ctx.drone, altCustom]);
   const r = routes[ctx.drone] || { points: [] };
   const route = r.points || [];
   useEffect(() => {
@@ -76,7 +110,8 @@ function Planner({ ctx }) {
       h('button', { onClick: () => { saveRoute(ctx, []); setAdding(false); }, disabled: !route.length }, 'Clear')),
     h('div', { className: 'cc-hint' }, adding ? 'Click the map to add points.' : route.length ? 'Drag points to move them, right-click to remove.' : 'Draw it, or ask your agent to drop points for you to drag.'),
     noMode ? h('div', { className: 'cc-warnline' }, "This drone's PATROL mode isn't running: drone_core will fly the route in OFFBOARD instead (no PX4 RTL if the patrol process dies).") : null,
-    h('div', { className: 'cc-row' }, h('label', null, 'Altitude'), num(alt, setAlt, 5, 120), ' m', alt < 45 ? h('span', { className: 'cc-warnline' }, 'trees ~40 m') : null),
+    h('div', { className: 'cc-row' }, h('label', null, 'Altitude'), num(alt, v => { setAltCustom(true); setAlt(v); }, band.min, band.max), ' m',
+      h('span', { className: 'cc-sub' }, 'band ' + band.min + '–' + band.max + ' m')),
     h('div', { className: 'cc-row' }, h('label', null, 'Speed'), num(speed, setSpeed, 1, 10, 0.5), ' m/s',
       h('label', { style: { minWidth: 0, marginLeft: 8 } }, 'Loops'), num(loops, setLoops, 1, 20)),
     h('button', { className: 'go wide', onClick: start, disabled: ctx.busy || route.length < 2 },

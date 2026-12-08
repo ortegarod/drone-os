@@ -49,10 +49,52 @@ from pathlib import Path
 from .client import Client, DroneError
 from .drone import Drone
 
-__all__ = ["Plugin", "Job", "Stopped", "arg", "DroneError"]
+__all__ = ["Plugin", "Job", "Stopped", "arg", "DroneError", "altitude_band", "CEILING_MARGIN_M", "MIN_NO_FLOOR_ALT_M"]
 log = logging.getLogger("droneos.plugin")
 _REQUIRED = object()
 _M_PER_DEG = 111320.0
+_SAFETY_COMMANDS = {"land", "return_home", "kill", "hold", "patrol_pause"}
+_FAILSAFE_MODES = ("AUTO_RTL", "AUTO_LAND", "AUTO_DESCEND")
+CEILING_MARGIN_M = 5.0      # headroom below fence ceiling (matches fleet_api/geofence.py RTL_CEILING_MARGIN_M)
+MIN_NO_FLOOR_ALT_M = 2.0    # minimum operating altitude when no fence cruise floor is configured
+DEFAULT_ALT_CAP_M = 40.0    # preferred default operating altitude before clamping into [min, max]
+
+
+def altitude_band(fence, default_cap=DEFAULT_ALT_CAP_M):
+    """(min_m, max_m, default_m) from fence_for(); raises ValueError if floor exceeds ceiling - margin."""
+    f = fence or {}
+    applies = f.get("applies", bool(f.get("inclusion") or f.get("min_cruise_altitude_m")))
+    floor = float(f.get("min_cruise_altitude_m") or 0.0) if applies else 0.0
+    min_m = round(floor if floor > 0 else MIN_NO_FLOOR_ALT_M, 2)
+    ceil_raw = f.get("max_altitude_m") if f.get("max_altitude_m") is not None else f.get("max_altitude")
+    ceil_m = float(ceil_raw) if ceil_raw is not None else 120.0
+    max_m = round(ceil_m - CEILING_MARGIN_M, 2)
+    if min_m > max_m:
+        raise ValueError(
+            f"fence leaves no valid altitude band: floor {min_m:g} m > ceiling margin {max_m:g} m "
+            f"(max_altitude_m {ceil_m:g} m - {CEILING_MARGIN_M:g} m)"
+        )
+    default_m = round(max(min_m, min(float(default_cap), max_m)), 2)
+    return min_m, max_m, default_m
+
+
+def _in_failsafe_or_return(s, *, include_return=True):
+    if not isinstance(s, dict):
+        return False
+    if s.get("failsafe"):
+        return True
+    if not include_return:
+        return False
+    mode = s.get("mode") or s.get("nav_state") or (s.get("raw") or {}).get("nav_state")
+    return mode in _FAILSAFE_MODES
+
+
+def _failsafe_reason(s):
+    if isinstance(s, dict) and s.get("failsafe"):
+        reasons = ", ".join(s.get("failsafe_reasons") or []) or "failsafe"
+        return f"PX4 failsafe ({reasons})"
+    mode = (s or {}).get("mode") or (s or {}).get("nav_state") or ((s or {}).get("raw") or {}).get("nav_state")
+    return f"PX4 {mode or 'failsafe/return'} active"
 
 
 def _now():
@@ -154,7 +196,16 @@ class _JobClient:
     def request(self, method, path, body=None, timeout=30, raw=False):
         if method != "GET":
             self._job._check()
-        return self._c.request(method, path, body, timeout=timeout, raw=raw)
+        try:
+            out = self._c.request(method, path, body, timeout=timeout, raw=raw)
+        except DroneError as e:
+            if e.status == 409 and "PX4 failsafe/return active" in str(e):
+                self._job._stop(str(e))
+                raise Stopped(self._job.stop_reason) from None
+            raise
+        if method == "GET" and not raw and isinstance(out, dict) and path.split("?", 1)[0] == f"/api/v1/drones/{self._job.drone.name}":
+            self._job._last_state = out
+        return out
 
 
 class _JobDrone(Drone):
@@ -162,6 +213,32 @@ class _JobDrone(Drone):
 
     def __init__(self, name, client, job):
         self.name, self._c, self._job = name, client, job
+        self._own_landing = False
+
+    def _require_not_failsafe(self):
+        s = self._job._last_state
+        if _in_failsafe_or_return(s):
+            self._job._stop(_failsafe_reason(s))
+            raise Stopped(self._job.stop_reason)
+
+    def _cmd(self, command, **args):
+        if command not in _SAFETY_COMMANDS:
+            self._require_not_failsafe()
+        elif command in ("land", "return_home"):
+            self._own_landing = True
+        return super()._cmd(command, **args)
+
+    def patrol(self, *args, **kwargs):
+        self._require_not_failsafe()
+        return super().patrol(*args, **kwargs)
+
+    def dispatch(self, *args, **kwargs):
+        self._require_not_failsafe()
+        return super().dispatch(*args, **kwargs)
+
+    def take_control(self, *args, **kwargs):
+        self._require_not_failsafe()
+        return super().take_control(*args, **kwargs)
 
     def _wait(self, done, timeout, what, interval=0.5):
         s = self._job.wait_until(done, timeout, every=interval)
@@ -181,6 +258,7 @@ class Job:
         self.operator = info.get("operator")
         self.stopped = threading.Event()
         self.stop_reason = ""
+        self._last_state = None
         self._lock = threading.RLock()
         self._listeners = []
         self._c = plugin.client
@@ -210,23 +288,42 @@ class Job:
 
     def photo(self, **extra):
         """Take a photo now and add it to the report with where the drone was (+ `extra`).
-        Returns the photo's entry ({"n", "time", "north", "east", "altitude", ...}), or None if
-        the camera failed (noted in the events; the job goes on)."""
+        Returns the photo's entry ({"n", "time", "north", "east", "altitude", "lat", "lon", "alt_msl",
+        "heading", "hdop", ...}), or None if the camera failed (noted in the events; the job goes on).
+        lat/lon are None when the drone has no valid GPS position at that moment."""
         self._check()
         try:
             data = self.plugin.fetch_photo(self.drone.name)
-            p = self.state()["position"]
+            s = self.state()
         except Exception as e:
             self.event(f"photo failed: {e}")
             return None
+        p, g = s.get("position") or {}, s.get("gps") or {}
+        ok = bool(g.get("valid")) and g.get("lat") is not None and g.get("lon") is not None \
+            and not (g.get("lat") == 0 and g.get("lon") == 0)
         with self._lock:
             n = len(self.report["photos"]) + 1
             (self.dir / f"{n}.jpg").write_bytes(data)
             entry = {"n": n, "time": _now(), "north": p.get("north"), "east": p.get("east"),
-                     "altitude": p.get("altitude"), **extra}
+                     "altitude": p.get("altitude"), "heading": p.get("heading"),
+                     "lat": g.get("lat") if ok else None, "lon": g.get("lon") if ok else None,
+                     "alt_msl": g.get("alt_msl") if ok else None, "hdop": g.get("hdop") if ok else None,
+                     **extra}
             self.report["photos"].append(entry)
             self.save()
         return entry
+
+    def finding(self, what, severity="note", photo=None, **extra):
+        """Add a finding to the report (e.g. "missing shingles, NE corner"). severity: "note", "minor",
+        "major" or "urgent"; photo: the photo number it shows (job.photo()["n"]). Returns the entry."""
+        if severity not in ("note", "minor", "major", "urgent"):
+            raise ValueError(f"severity must be note, minor, major or urgent, not {severity!r}")
+        with self._lock:
+            f = {"n": len(self.report.setdefault("findings", [])) + 1, "time": _now(), "what": str(what),
+                 "severity": severity, "photo": photo, **extra}
+            self.report["findings"].append(f)
+            self.save()
+        return f
 
     def status(self, text):
         """The short text operators see for this job (fleet list, Job tab). Sent only when it changes."""
@@ -242,7 +339,10 @@ class Job:
     # -- the drone -------------------------------------------------------------------------------
     def state(self):
         """The drone's state from the fleet API: position, armed, battery, heading, detections..."""
-        return self._c.request("GET", f"/api/v1/drones/{self.drone.name}", timeout=5)
+        s = self._c.request("GET", f"/api/v1/drones/{self.drone.name}", timeout=5)
+        if isinstance(s, dict):
+            self._last_state = s
+        return s
 
     def sleep(self, seconds):
         """Wait; raises Stopped as soon as an operator steps in."""
@@ -258,6 +358,9 @@ class Job:
             self._check()
             try:
                 s = self.state()
+                if _in_failsafe_or_return(s, include_return=not self.drone._own_landing):
+                    self._stop(_failsafe_reason(s))
+                    raise Stopped(self.stop_reason)
                 if pred(s):
                     return s
             except DroneError:
@@ -267,9 +370,10 @@ class Job:
             self.sleep(every)
 
     def climb(self, altitude, timeout=120):
-        """Take off (or climb) to `altitude` m above home and wait until it's there. Do this before
-        moving sideways: trees reach ~40 m in the sim and the drone has no obstacle sensors."""
+        """Take off (or climb) to `altitude` m above home and wait until it's there. Reach cruise
+        altitude before moving sideways so obstacles stay below the flight path (no obstacle sensors)."""
         s = self.state()
+        self.drone._require_not_failsafe()
         if s["armed"] and (s["position"]["altitude"] or 0) >= altitude - 5:
             return s
         self.event(self.drone._cmd("takeoff", altitude=altitude))
@@ -280,6 +384,7 @@ class Job:
 
     def home(self):
         """Send the drone home (it lands there). Doesn't wait."""
+        self.drone._require_not_failsafe()
         self.event(self.drone._cmd("return_home"))
 
     def fence(self):
@@ -338,6 +443,8 @@ class Job:
             raise Stopped(self.stop_reason or "stopped")
 
     def _stop(self, reason):
+        if self.stopped.is_set():
+            return
         self.stop_reason = reason or "stopped by an operator"
         self.event(f"stopped: {self.stop_reason}")
         self.stopped.set()
@@ -435,11 +542,19 @@ class Plugin:
     # -- running a job ---------------------------------------------------------------------------
     def start(self, info, raw_args):
         args, bad = self._spec.parse(raw_args or {})
-        if not bad and self._check:
-            try:
-                self._check(args)
-            except (TypeError, ValueError) as e:
-                bad.append(str(e))
+        if not bad:
+            floor_bad = self._floor_violations(info, args)
+            cannot_verify = any(msg.startswith("cannot verify") for msg in floor_bad)
+            if not cannot_verify and self._check:
+                try:
+                    if len(_inspect.signature(self._check).parameters) >= 2:
+                        self._check(args, info)
+                    else:
+                        self._check(args)
+                except (TypeError, ValueError) as e:
+                    bad.append(str(e))
+                floor_bad = self._floor_violations(info, args)
+            bad = floor_bad + bad
         if bad:
             raise ValueError("; ".join(bad) + f". Arguments: {self._spec.usage()}")
         job = Job(self, info, args)
@@ -447,6 +562,116 @@ class Plugin:
         self.running[job.id] = (job, t)
         t.start()
         return job
+
+    def fence_for(self, drone):
+        """Where `drone` may fly (metres north/east of Home) plus floor, ceiling and cylinder radius.
+        Raises ValueError (fail closed) if the geofence state cannot be fetched or verified."""
+        if not drone:
+            raise ValueError("cannot verify geofence: missing drone name")
+        try:
+            g = self.client.request("GET", "/api/v1/geofence", timeout=5)
+        except Exception as e:
+            raise ValueError(f"cannot verify geofence: {e or type(e).__name__}") from None
+        if not isinstance(g, dict) or not isinstance(g.get("drones"), dict):
+            raise ValueError("cannot verify geofence: invalid geofence response")
+        d_info = g["drones"].get(drone)
+        if g.get("error") and (d_info is None or d_info.get("applies")):
+            raise ValueError(f"cannot verify geofence: {g['error']}")
+        if d_info is None and g.get("fence") is not None:
+            raise ValueError(f"cannot verify geofence: unknown geofence status for {drone}")
+        try:
+            cfg = self.client.request("GET", "/api/v1/config", timeout=5)
+        except Exception:
+            cfg = None
+        px4 = (cfg if isinstance(cfg, dict) else {}).get("geofence") or {}
+        px4_max = px4.get("max_altitude_m")
+        px4_radius = px4.get("radius_m")
+        out = {
+            "applies": False,
+            "inclusion": None,
+            "exclusions": [],
+            "min_cruise_altitude_m": 0.0,
+            "max_altitude_m": float(px4_max) if isinstance(px4_max, (int, float)) and not isinstance(px4_max, bool) else 120.0,
+            "radius": float(px4_radius) if isinstance(px4_radius, (int, float)) and not isinstance(px4_radius, bool) else None,
+        }
+        if not (d_info or {}).get("applies"):
+            return out
+        f = g.get("fence")
+        if not isinstance(f, dict):
+            raise ValueError("cannot verify geofence: missing fence definition")
+        try:
+            floor = 0.0 if f.get("min_cruise_altitude_m") is None else _convert(float, f["min_cruise_altitude_m"])
+            ceil_m = out["max_altitude_m"] if f.get("max_altitude_m") is None else _convert(float, f["max_altitude_m"])
+            if isinstance(f.get("min_cruise_altitude_m"), bool) or isinstance(f.get("max_altitude_m"), bool):
+                raise ValueError("bool")
+        except (TypeError, ValueError):
+            raise ValueError("cannot verify geofence: invalid fence altitude limits") from None
+        out.update(applies=True, min_cruise_altitude_m=floor, max_altitude_m=ceil_m)
+        if f.get("inclusion"):
+            try:
+                s = self.client.request("GET", f"/api/v1/drones/{drone}", timeout=5)
+            except Exception as e:
+                raise ValueError(f"cannot verify geofence: {e or type(e).__name__}") from None
+            gps = (s if isinstance(s, dict) else {}).get("gps") or {}
+            pos = (s if isinstance(s, dict) else {}).get("position") or {}
+            lat, lon = gps.get("lat"), gps.get("lon")
+            if (gps.get("valid") is False or not isinstance(lat, (int, float)) or not isinstance(lon, (int, float))
+                    or isinstance(lat, bool) or isinstance(lon, bool)
+                    or not (math.isfinite(lat) and math.isfinite(lon)) or (lat == 0 and lon == 0)):
+                raise ValueError(f"cannot verify geofence: {drone} has no valid GPS position")
+            n_raw, e_raw = pos.get("north"), pos.get("east")
+            if (n_raw is None or e_raw is None or isinstance(n_raw, bool) or isinstance(e_raw, bool)
+                    or not isinstance(n_raw, (int, float)) or not isinstance(e_raw, (int, float))
+                    or not (math.isfinite(float(n_raw)) and math.isfinite(float(e_raw)))):
+                raise ValueError(f"cannot verify geofence: {drone} has no valid local position")
+            n0, e0 = float(n_raw), float(e_raw)
+            home = (lat - n0 / _M_PER_DEG, lon - e0 / (_M_PER_DEG * math.cos(math.radians(lat))))
+            kh = math.cos(math.radians(home[0]))
+
+            def ne(poly):
+                return [[round((a - home[0]) * _M_PER_DEG, 2), round((b - home[1]) * _M_PER_DEG * kh, 2)] for a, b in poly]
+
+            out.update(here=[round(n0, 2), round(e0, 2)], inclusion=ne(f["inclusion"]),
+                       exclusions=[ne(x) for x in f.get("exclusions") or []])
+        return out
+
+    def _floor_violations(self, info, args):
+        """Every *altitude argument (defaults included) must be at or above the site's cruise floor
+        (min_cruise_altitude_m above the trees) when the fence applies to this drone."""
+        try:
+            g = self.client.request("GET", "/api/v1/geofence")
+        except Exception as e:
+            return [f"cannot verify cruise floor: {e or type(e).__name__}"]
+        if not isinstance(g, dict) or not isinstance(g.get("drones"), dict):
+            return ["cannot verify cruise floor: invalid geofence response"]
+        drone = (info or {}).get("drone")
+        if not drone:
+            return ["cannot verify cruise floor: missing drone name"]
+        d_info = g["drones"].get(drone)
+        if g.get("error") and (d_info is None or d_info.get("applies")):
+            return [f"cannot verify cruise floor: {g['error']}"]
+        if d_info is None and g.get("fence") is not None:
+            return [f"cannot verify cruise floor: unknown geofence status for {drone}"]
+        if not (d_info or {}).get("applies"):
+            return []
+        f = g.get("fence")
+        if not isinstance(f, dict):
+            return ["cannot verify cruise floor: missing fence definition"]
+        raw_floor = f.get("min_cruise_altitude_m")
+        if raw_floor is None:
+            floor = 0.0
+        else:
+            try:
+                if isinstance(raw_floor, bool):
+                    raise ValueError("bool")
+                floor = float(raw_floor)
+                if not math.isfinite(floor):
+                    raise ValueError("non-finite")
+            except (TypeError, ValueError):
+                return ["cannot verify cruise floor: invalid min_cruise_altitude_m"]
+        return [f"{k} {v:g} m is below the site's {floor:g} m minimum safe cruise altitude (above the trees)"
+                for k, v in args.items() if k.endswith("altitude") and isinstance(v, (int, float))
+                and not isinstance(v, bool) and v < floor]
 
     def _run(self, job):
         result, reason = "completed", ""
@@ -481,7 +706,7 @@ class Plugin:
         try:
             s = job.state()
             if job.stopped.is_set() or not s.get("armed") or s.get("landed_state") != "AIRBORNE" \
-                    or s.get("mode") in ("AUTO_RTL", "AUTO_LAND"):
+                    or _in_failsafe_or_return(s):
                 return False
             job.event(job.client.request("POST", f"/api/v1/drones/{job.drone.name}/return_home", {}).get("message"))
             return True
@@ -498,7 +723,9 @@ class Plugin:
 
     def _make_app(self):
         from fastapi import Body, FastAPI, Header, HTTPException
-        from fastapi.responses import FileResponse
+        from fastapi.responses import FileResponse, HTMLResponse
+
+        from .report import render_html
 
         app = FastAPI(title=f"DroneOS {self.id} plugin")
         app.state.plugin = self
@@ -519,7 +746,10 @@ class Plugin:
                 j = self.start(job, args)
             except ValueError as e:
                 raise HTTPException(422, str(e))
-            text = self._text(j.args) if self._text else f"{self.id} started"
+            if self._text:
+                text = self._text(j.args, job) if len(_inspect.signature(self._text).parameters) >= 2 else self._text(j.args)
+            else:
+                text = f"{self.id} started"
             return {"text": text, "links": {"report": j.id}}
 
         @app.get("/jobs/{jid}")
@@ -569,6 +799,18 @@ class Plugin:
             if not p.is_file():
                 raise HTTPException(404, "no such photo")
             return FileResponse(p, media_type="image/jpeg")
+
+        @app.get("/reports/{rid}/report.html")
+        def report_html(rid: str, download: bool = False):
+            """The report as a page a customer can read. ?download=1: one file with the photos inside."""
+            r = load(rid)
+            if r is None:
+                raise HTTPException(404, "no such report")
+            if not download:
+                return HTMLResponse(render_html(r))
+            name = Path(rid).name
+            return HTMLResponse(render_html(r, photos_dir=self.reports / name),
+                                headers={"Content-Disposition": f'attachment; filename="report-{name}.html"'})
 
         @app.get("/ui/job.js")
         def ui():
