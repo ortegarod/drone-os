@@ -35,3 +35,95 @@ def test_pause_resume_commands(env):
     assert c.post("/api/v1/drones/drone2/patrol_pause", headers=R).status_code == 200
     assert c.post("/api/v1/drones/drone2/patrol_resume", headers=R).status_code == 200
     assert calls == [("drone2", "PAUSE"), ("drone2", "RESUME")]
+def test_px4_versioned_vehicle_status_topic():
+    rf = fleetmod.RosFleet("127.0.0.1", 9090)
+    topics = ["/fmu/out/vehicle_status_v4", "/px4_1/fmu/out/vehicle_status_v4", "/px4_2/fmu/in/telemetry_status"]
+    assert rf._px4_ns("drone1", topics) == "/fmu"
+    assert rf._px4_ns("drone2", topics) == "/px4_1/fmu"
+    assert rf._px4_ns("drone3", topics) == "/px4_2/fmu"
+    assert rf._px4_ns("drone4", topics) is None
+    assert rf._px4_ns("drone0", topics) is None
+    assert rf._vehicle_status_topic("/fmu", topics) == "/fmu/out/vehicle_status_v4"
+    assert rf._vehicle_status_topic("/px4_1/fmu", topics) == "/px4_1/fmu/out/vehicle_status_v4"
+    assert rf._vehicle_status_topic("/px4_2/fmu", topics) is None
+    # Numeric version sorting: v10 > v4 > v2
+    multi = ["/fmu/out/vehicle_status_v2", "/fmu/out/vehicle_status_v10", "/fmu/out/vehicle_status_v4"]
+    assert rf._vehicle_status_topic("/fmu", multi) == "/fmu/out/vehicle_status_v10"
+
+
+def test_numbered_drone_gcs_heartbeat_never_falls_back_or_caches_guessed_topic(monkeypatch):
+    created = []
+
+    class FakeTopic:
+        def __init__(self, ros, name, message_type, **kwargs):
+            self.name = name
+            self.message_type = message_type
+            self.advertised = False
+            self.published = []
+            created.append(self)
+
+        def advertise(self):
+            self.advertised = True
+
+        def unadvertise(self):
+            self.advertised = False
+
+        def publish(self, msg):
+            self.published.append(dict(msg))
+
+    monkeypatch.setattr(fleetmod.roslibpy, "Topic", FakeTopic)
+    rf = fleetmod.RosFleet("localhost", 9090)
+    rf._ros = object()
+
+    # Only drone1 (/fmu) is up so far: drone2 must NOT fall back to /fmu or cache a publisher.
+    rf._publish_gcs_heartbeat("drone2", ["/fmu/out/vehicle_status", "/fmu/in/telemetry_status"])
+    assert created == [] and "drone2" not in rf._gcs_hb_pubs
+
+    # /px4_1/fmu has vehicle_status, but /px4_1/fmu/in/telemetry_status isn't in topics yet: do not guess/cache.
+    rf._publish_gcs_heartbeat("drone2", ["/fmu/in/telemetry_status", "/px4_1/fmu/out/vehicle_status"])
+    assert created == [] and "drone2" not in rf._gcs_hb_pubs
+
+    # Once /px4_1/fmu/in/telemetry_status appears, drone2 advertises and publishes only to /px4_1/fmu.
+    rf._publish_gcs_heartbeat("drone2", ["/fmu/in/telemetry_status", "/px4_1/fmu/out/vehicle_status",
+                                         "/px4_1/fmu/in/telemetry_status"])
+    assert [t.name for t in created] == ["/px4_1/fmu/in/telemetry_status"]
+    assert len(created[0].published) == 1
+def test_gcs_heartbeat_uses_zero_timestamp_for_px4_hrt(monkeypatch):
+    created = []
+
+    class FakeTopic:
+        def __init__(self, ros, name, message_type, **kwargs):
+            self.name = name
+            self.message_type = message_type
+            self.advertised = False
+            self.subscribed = False
+            self.published = []
+            created.append(self)
+
+        def advertise(self):
+            self.advertised = True
+
+        def subscribe(self, cb):
+            self.subscribed = True
+            self.cb = cb
+
+        def publish(self, msg):
+            self.published.append(dict(msg))
+
+    monkeypatch.setattr(fleetmod.roslibpy, "Topic", FakeTopic)
+    rf = fleetmod.RosFleet("localhost", 9090)
+    rf._ros = object()
+    topics = ["/fmu/out/vehicle_status", "/fmu/in/telemetry_status"]
+
+    rf._publish_gcs_heartbeat("drone1", topics)
+
+    hb_topics = [t for t in created if t.name == "/fmu/in/telemetry_status"]
+    assert len(hb_topics) == 1 and hb_topics[0].advertised
+    for t in created:
+        if t.subscribed:
+            t.cb({"timestamp": 1796436781000000})
+    rf._gcs_hb_sent.clear()
+    rf._send_gcs_hb("drone1")
+    assert all(m == {"timestamp": 0, "heartbeat_type_gcs": True} for m in hb_topics[0].published)
+    assert len(hb_topics[0].published) >= 1
+    assert not [t for t in created if t.subscribed]

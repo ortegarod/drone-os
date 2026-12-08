@@ -17,6 +17,8 @@ droneos goto drone1 20 0                # meters north, east of home
 droneos patrol drone1 "40,0 40,30 -10,30" --alt 15 --loops 2   # runs onboard
 droneos land drone1                     # or: droneos home drone1
 droneos control drone1 release          # let someone else fly it
+droneos flights                         # recorded FAA post-flight reports
+droneos flights <id> --csv -o flight.csv
 droneos log -n 20
 ```
 Run `droneos -h` for everything.

@@ -7,10 +7,10 @@
 
 /**
  * @brief Constructs a new DroneAgent instance
- * 
+ *
  * Initializes the command relay with a ROS2 node and sets up the vehicle command service client.
  * The constructor will wait for the service to become available before proceeding.
- * 
+ *
  * @param node Pointer to the ROS2 node
  * @param ns PX4 namespace for communication
  * @param name Name of the drone for logging
@@ -28,16 +28,34 @@ DroneAgent::DroneAgent(rclcpp::Node* node, const std::string& ns, const std::str
  */
 DroneAgent::~DroneAgent() {
     RCLCPP_INFO(node_->get_logger(), "[%s][Agent] Destructor called. Releasing service client...", name_.c_str());
-    client_.reset(); // Explicitly reset the client shared pointer
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++command_seq_;
+        command_in_flight_ = false;
+        command_queue_.clear();
+        timeout_callback_ = nullptr;
+        timeout_ack_callback_ = nullptr;
+        timeout_plain_callback_ = nullptr;
+        in_flight_request_.reset();
+        if (command_timeout_timer_) {
+            command_timeout_timer_->cancel();
+            command_timeout_timer_.reset();
+        }
+        if (stats_timer_) {
+            stats_timer_->cancel();
+            stats_timer_.reset();
+        }
+    }
+    client_.reset();
     RCLCPP_INFO(node_->get_logger(), "[%s][Agent] Service client released.", name_.c_str());
 }
 
 /**
  * @brief Sends a command to the PX4 autopilot
- * 
+ *
  * Creates and sends a vehicle command with the specified parameters.
  * The command is sent asynchronously, and the result is handled through the provided callback.
- * 
+ *
  * @param command The command ID (from px4_msgs::msg::VehicleCommand)
  * @param param1 First parameter for the command
  * @param param2 Second parameter for the command
@@ -59,9 +77,10 @@ void DroneAgent::sendVehicleCommand(uint32_t command, float param1, float param2
     msg.source_component = 1;
     msg.from_external = true;
     request->request = msg;
+    std::lock_guard<std::mutex> lock(mutex_);
     command_queue_.push_back({request, callback});
     if (!command_in_flight_) {
-        send_next_command();
+        send_next_command_locked();
     } else {
         RCLCPP_INFO(node_->get_logger(), "[%s][Agent] Command %u queued behind pending command (%zu waiting)",
                     name_.c_str(), command, command_queue_.size());
@@ -87,9 +106,10 @@ void DroneAgent::sendVehicleCommandFull(uint32_t command, float p1, float p2, fl
     msg.source_component = 1;
     msg.from_external = true;
     request->request = msg;
+    std::lock_guard<std::mutex> lock(mutex_);
     command_queue_.push_back({request, callback, true});
     if (!command_in_flight_) {
-        send_next_command();
+        send_next_command_locked();
     }
 }
 
@@ -111,9 +131,10 @@ void DroneAgent::sendCommand(uint32_t command, float p1, float p2, float p3, flo
     pc.request = request;
     pc.callback = [](uint8_t) {};
     pc.ack_callback = callback;
+    std::lock_guard<std::mutex> lock(mutex_);
     command_queue_.push_back(pc);
     if (!command_in_flight_) {
-        send_next_command();
+        send_next_command_locked();
     }
 }
 
@@ -165,7 +186,7 @@ std::string DroneAgent::describe(const Ack& a)
     return s;
 }
 
-void DroneAgent::send_next_command()
+void DroneAgent::send_next_command_locked()
 {
     if (command_queue_.empty()) {
         command_in_flight_ = false;
@@ -187,19 +208,29 @@ void DroneAgent::send_next_command()
     ++stat_sent_;
     if (!stats_timer_) {
         stats_timer_ = node_->create_wall_timer(std::chrono::minutes(10), [this]() {
-            if (stat_sent_ > 0) RCLCPP_INFO(node_->get_logger(), "[%s][Agent] %s", name_.c_str(), ack_stats().c_str());
+            std::string stats;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (stat_sent_ > 0) stats = ack_stats_locked();
+            }
+            if (!stats.empty()) RCLCPP_INFO(node_->get_logger(), "[%s][Agent] %s", name_.c_str(), stats.c_str());
         });
     }
     client_->async_send_request(next.request,
         [this, callback, ack_callback, seq, command](rclcpp::Client<px4_msgs::srv::VehicleCommand>::SharedFuture future) {
             const auto reply = future.get()->reply;
-            if (seq != command_seq_ || !command_in_flight_) {
-                return;  // reply after timeout: the timeout path already handled this command
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (seq != command_seq_ || !command_in_flight_) {
+                    return;  // reply after timeout: the timeout path already handled this command
+                }
+                timeout_callback_ = nullptr;
+                timeout_ack_callback_ = nullptr;
+                timeout_plain_callback_ = nullptr;
+                in_flight_request_.reset();
+                ++stat_acked_;
+                finish_command_locked(seq);
             }
-            timeout_callback_ = nullptr;
-            timeout_ack_callback_ = nullptr;
-            timeout_plain_callback_ = nullptr;
-            ++stat_acked_;
             log_result(reply.result);
             Ack ack;
             ack.command = command;
@@ -210,47 +241,61 @@ void DroneAgent::send_next_command()
             if (reply.command != command) {  // PX4 matches ids (vehicle_command_srv.cpp:71); guard anyway
                 ack.replied = false;
             }
-            callback(reply.result);
+            if (callback) callback(reply.result);
             if (ack_callback) ack_callback(ack);
-            finish_command(seq);
         });
 
     if (command_timeout_timer_) {
         command_timeout_timer_->cancel();
     }
     command_timeout_timer_ = node_->create_wall_timer(COMMAND_REPLY_TIMEOUT, [this, seq, command]() {
-        if (seq == command_seq_ && command_in_flight_) {
-            auto cb = timeout_callback_;
-            auto acb = timeout_ack_callback_;
-            auto pcb = timeout_plain_callback_;
-            auto req = in_flight_request_;
+        std::function<void(uint8_t)> cb;
+        std::function<void(const Ack&)> acb;
+        std::function<void(uint8_t)> pcb;
+        std::shared_ptr<px4_msgs::srv::VehicleCommand::Request> req;
+        EffectChecker checker;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (seq != command_seq_ || !command_in_flight_) {
+                return;
+            }
+            cb = std::move(timeout_callback_);
+            acb = std::move(timeout_ack_callback_);
+            pcb = std::move(timeout_plain_callback_);
+            req = std::move(in_flight_request_);
+            checker = effect_checker_;
             timeout_callback_ = nullptr;
             timeout_ack_callback_ = nullptr;
             timeout_plain_callback_ = nullptr;
-            // no ack -> look at vehicle_status for the requested effect before reporting
-            const int effect = (effect_checker_ && req) ? effect_checker_(req->request) : -1;
+            finish_command_locked(seq);
+        }
+        // no ack -> look at vehicle_status for the requested effect before reporting
+        const int effect = (checker && req) ? checker(req->request) : -1;
+        std::string stats;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
             ++stat_no_ack_;
             if (effect == 1) ++stat_no_ack_effect_;
-            RCLCPP_WARN(node_->get_logger(), "[%s][Agent] No ack for %s within %ld ms; vehicle_status: %s. %s",
-                        name_.c_str(), command_name(command).c_str(), static_cast<long>(COMMAND_REPLY_TIMEOUT.count()),
-                        effect == 1 ? "effect seen (treated as accepted)" : effect == 0 ? "effect NOT seen" : "no observable effect",
-                        ack_stats().c_str());
-            finish_command(seq);
-            Ack a;
-            a.command = command;
-            a.effect_seen = effect == 1;
-            if (effect == 1) {
-                if (cb) cb(0);
-                if (pcb) pcb(0);
-            } else if (cb) {
-                cb(RESULT_NO_REPLY);
-            }
-            if (acb) acb(a);
+            stats = ack_stats_locked();
         }
+        RCLCPP_WARN(node_->get_logger(), "[%s][Agent] No ack for %s within %ld ms; vehicle_status: %s. %s",
+                    name_.c_str(), command_name(command).c_str(), static_cast<long>(COMMAND_REPLY_TIMEOUT.count()),
+                    effect == 1 ? "effect seen (treated as accepted)" : effect == 0 ? "effect NOT seen" : "no observable effect",
+                    stats.c_str());
+        Ack a;
+        a.command = command;
+        a.effect_seen = effect == 1;
+        if (effect == 1) {
+            if (cb) cb(0);
+            if (pcb) pcb(0);
+        } else if (cb) {
+            cb(RESULT_NO_REPLY);
+        }
+        if (acb) acb(a);
     });
 }
 
-void DroneAgent::finish_command(uint64_t seq)
+void DroneAgent::finish_command_locked(uint64_t seq)
 {
     if (seq != command_seq_ || !command_in_flight_) {
         return;  // late reply for a command that already timed out
@@ -260,14 +305,14 @@ void DroneAgent::finish_command(uint64_t seq)
         command_timeout_timer_.reset();
     }
     command_in_flight_ = false;
-    send_next_command();
+    send_next_command_locked();
 }
 
 /**
  * @brief Logs the result of a command
- * 
+ *
  * Logs the command result with appropriate severity level based on the result code.
- * 
+ *
  * @param result The result code from the PX4 autopilot:
  *              - 0: Command accepted
  *              - 1: Command temporarily rejected
@@ -302,14 +347,14 @@ void DroneAgent::log_result(uint8_t result)
 
 // ADDED: Non-blocking check for service readiness
 bool DroneAgent::is_service_ready() const {
-    if (!client_) { 
+    if (!client_) {
         RCLCPP_ERROR(node_->get_logger(), "[%s][Agent] Client pointer is null in is_service_ready!", name_.c_str());
-        return false; 
+        return false;
     }
     return client_->service_is_ready();
 }
 
-std::string DroneAgent::ack_stats() const
+std::string DroneAgent::ack_stats_locked() const
 {
     char b[200];
     const double pct = stat_sent_ ? 100.0 * static_cast<double>(stat_no_ack_) / static_cast<double>(stat_sent_) : 0.0;
@@ -317,4 +362,10 @@ std::string DroneAgent::ack_stats() const
                   static_cast<unsigned long long>(stat_sent_), static_cast<unsigned long long>(stat_acked_),
                   static_cast<unsigned long long>(stat_no_ack_), pct, static_cast<unsigned long long>(stat_no_ack_effect_));
     return b;
+}
+
+std::string DroneAgent::ack_stats() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ack_stats_locked();
 }

@@ -4,6 +4,7 @@
     "multi-drone",
     "cameras",
     "preflight",
+    "bvlos-safety",
     "troubleshooting"
   ]
 }

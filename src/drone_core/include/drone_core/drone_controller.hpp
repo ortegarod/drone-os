@@ -10,6 +10,7 @@
 #include "drone_core/offboard_control.hpp"
 #include "drone_core/mission_manager.hpp"
 #include "drone_core/failsafe_monitor.hpp"
+#include "drone_core/safety_helpers.hpp"
 #include <memory>
 #include <future>     // Used for sync methods
 #include <chrono>     // Used for sync methods
@@ -34,9 +35,9 @@
 /**
  * @class DroneController
  * @brief Manages the state and control of a single drone
- * 
+ *
  * This class handles the core functionality for controlling a drone.
- * 
+ *
  */
 class DroneController {
 public:
@@ -163,6 +164,9 @@ public:
      */
     std::string getFailsafeDescription() const;
 
+    /** True in autonomous/job modes where an air-traffic conflict triggers an onboard abort. */
+    static bool traffic_abort_mode(uint8_t raw_nav);
+
 private:
     rclcpp::Node* node_;                    ///< Pointer to ROS2 node
     std::string name_;                      ///< Name of the drone
@@ -191,7 +195,7 @@ private:
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr flight_termination_service_;
     rclcpp::Service<drone_interfaces::srv::SetPosition>::SharedPtr set_position_service_; // Added SetPosition service
     rclcpp::Service<drone_interfaces::srv::GetState>::SharedPtr get_state_service_; // Added GetState service
-    
+
     // Mission Services
     rclcpp::Service<drone_interfaces::srv::UploadMission>::SharedPtr upload_mission_service_;
     rclcpp::Service<drone_interfaces::srv::MissionControl>::SharedPtr mission_control_service_;
@@ -307,12 +311,45 @@ private:
     bool patrol_available(uint8_t& nav_state) const;  // fresh + registered with PX4
 
     // --- /<drone>/capabilities (std_msgs/String, JSON, transient_local) ---
+    using CompanionStatus = drone_core::safety::CompanionData;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr capabilities_pub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr companion_status_sub_;
     rclcpp::TimerBase::SharedPtr capabilities_timer_;
+    mutable std::mutex companion_mutex_;
+    CompanionStatus companion_status_;
+    std::chrono::steady_clock::time_point last_companion_reject_log_{};
+    bool companion_topic_seen_{false};
     std::string capabilities_last_;                       // last published content (without stamp)
     std::chrono::steady_clock::time_point capabilities_sent_{};
+    std::string drone_core_image_digest_;
+    std::string px4_params_path_;
+    long long px4_params_mtime_ns_{-1};
+    std::string px4_params_json_;
+    std::chrono::steady_clock::time_point px4_params_rx_{};
+    int px4_params_com_arm_odid_{0};
+    std::string px4_companion_path_;
+    long long px4_companion_mtime_ns_{-1};
+    // --- detect-and-avoid override for EXTERNAL (PATROL) / OFFBOARD ---
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr traffic_conflict_sub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr traffic_avoidance_pub_;
+    rclcpp::TimerBase::SharedPtr traffic_episode_timer_;
+    mutable std::mutex traffic_mutex_;
+    bool traffic_override_latched_{false};
+    bool traffic_override_in_progress_{false};
+    void setup_traffic_override();
+    void on_traffic_conflict(const std::string& json);
+    void attempt_traffic_land(const std::string& icao, const std::string& callsign,
+                              const std::string& range_m_json, const std::string& rel_alt_m_json,
+                              const std::string& prev_mode, const std::string& rtl_reason);
+    void finish_traffic_avoidance(const std::string& icao, const std::string& callsign,
+                                  const std::string& range_m_json, const std::string& rel_alt_m_json,
+                                  const std::string& prev_mode,
+                                  const drone_core::safety::TrafficAvoidanceOutcome& outcome);
     void setup_capabilities();
-    std::string capabilities_json(bool with_stamp) const;
+    void refresh_px4_params();
+    void apply_companion_json(const std::string& raw, bool from_file = false, double wall_now_s = 0.0);
+    void log_companion_reject_throttled(const std::string& reason, std::chrono::steady_clock::time_point now_steady);
+    std::string capabilities_json(bool with_stamp, bool fingerprint_mode = false) const;
     void publish_capabilities(bool force);
     // one job per drone; empty when a new mission (upload/START) may replace the current one
     std::string busy_reason(const char* what) const;

@@ -122,3 +122,15 @@ def test_http_snapshot_reports_clear_photo_error_when_camera_down(tmp_path):
     assert pt1["photo"] is False
     assert pt1.get("photo_error") and "Connection refused" in pt1["photo_error"]
     assert rec.photo_path(rid, 1) is None
+
+
+def test_gcs_connection_lost_failsafe_abort_names_reason(env):
+    f, rec = env
+    rid = rec.start("drone2", "alice", [(10, 0), (10, 10)], 20, 1)
+    st = f.states["drone2"]
+    f.status = {"mission_valid": True, "current_item": 0}
+    rec.tick()
+    st.update(failsafe=True, failsafe_reasons=["gcs_connection_lost"], nav_state="AUTO_RTL"); rec.tick()
+    st.update(arming_state="DISARMED"); rec.tick()
+    rep = rec.get(rid)
+    assert rep["status"] == "aborted" and "gcs_connection_lost" in rep["summary"]

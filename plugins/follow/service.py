@@ -20,7 +20,7 @@ Env: FOLLOW_CONFIG (json {"api", "token"}), FOLLOW_REPORTS (dir), CAMERA_URL
 
 import math
 
-from droneos.plugin import DroneError, Plugin, arg
+from droneos.plugin import CEILING_MARGIN_M, DroneError, Plugin, altitude_band, arg
 
 GEOFENCE_M = 280.0   # PX4 keeps drones within 300 m of home; stay a bit inside
 LOST_AFTER = 3.0     # s without a fix before it counts as losing them (the detector misses frames)
@@ -130,15 +130,37 @@ def started(a):
     return f"person near N{a['north']:g} E{a['east']:g}, from {a['altitude']:g} m"
 
 
-def check(a):
+def check(a, info=None):
     if math.hypot(a["north"], a["east"]) > GEOFENCE_M:
         raise ValueError(f"north, east must be within {GEOFENCE_M:g} m of home")
+    drone = (info or {}).get("drone") or "drone1"
+    fence = plugin.fence_for(drone)
+    min_alt, max_alt, def_alt = altitude_band(fence, default_cap=30.0)
+    _, _, def_transit = altitude_band(fence, default_cap=50.0)
+    if a.get("altitude") is None:
+        a["altitude"] = def_alt
+    alt = float(a["altitude"])
+    if not (min_alt <= alt <= max_alt):
+        raise ValueError(
+            f"altitude {alt:g} m must be within {min_alt:g}-{max_alt:g} m "
+            f"(fence floor {min_alt:g} m, ceiling - {CEILING_MARGIN_M:g} m = {max_alt:g} m)"
+        )
+    if a.get("transit_altitude") is None:
+        a["transit_altitude"] = max(alt, def_transit)
+    t_alt = float(a["transit_altitude"])
+    if not (min_alt <= t_alt <= max_alt):
+        raise ValueError(
+            f"transit_altitude {t_alt:g} m must be within {min_alt:g}-{max_alt:g} m "
+            f"(fence floor {min_alt:g} m, ceiling - {CEILING_MARGIN_M:g} m = {max_alt:g} m)"
+        )
+    if t_alt < alt:
+        raise ValueError("transit_altitude must be at least altitude")
 
 
 @plugin.job(text=started, check=check)
 def follow(job, north: float, east: float,
-           altitude: float = arg(30.0, min=20, max=60),
-           transit_altitude: float = arg(50.0, min=45, max=120),
+           altitude: float = arg(None, help="m above home; defaults to min(30, ceiling - 5) within fence band"),
+           transit_altitude: float = arg(None, help="m above home; defaults to min(50, ceiling - 5) within fence band"),
            distance: float = arg(None, min=10, max=80, help="default = altitude"),
            minutes: float = arg(5.0, min=0.5, max=30),
            lost_seconds: float = arg(30.0, min=5, max=120),

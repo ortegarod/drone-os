@@ -137,7 +137,7 @@ Useful from the fleet API:
 One plain ES module, no build step. React and helpers come from `window.DroneOS`:
 
 ```js
-const { React, h } = window.DroneOS;          // h = React.createElement
+const { React, h, api, blobUrl } = window.DroneOS;
 function Planner({ ctx }) { ... }             // shown in the Job tab when the drone is free
 function Live({ ctx }) { ... }                // while the drone is doing your job
 function Report({ ctx, job }) { ... }         // Reports tab: one finished job of yours, opened from the jobs list
@@ -145,6 +145,13 @@ function overlay(ctx) { return [...] }        // shapes on the map while the dro
 function status(ctx) { return 'point 2/4' }   // short status (plain function)
 export default { Planner, Live, Report, overlay, status };
 ```
+
+`window.DroneOS` provides:
+- `React` and `h` (`React.createElement`)
+- `api(method, path, body)`: authenticated call to `/api/v1<path>` (e.g. `api('GET', '/geofence')`, `api('GET', '/plugins/<id>/reports')`)
+- `command(drone, cmd, body)`: shortcut for `POST /api/v1/drones/<drone>/<cmd>`
+- `blobUrl(path)`: fetches an authenticated `/api/v1<path>` binary response (such as report JPEGs) and returns a cached object URL
+- `version`: plugin host API version (`1`)
 
 `ctx` has: `drone`, `d` (live state), `job` (current job or null), `home`, `busy`,
 `run(label, fn)` (runs a call with a toast + log refresh), `api(method, path, body)` (fleet API),
@@ -160,8 +167,9 @@ Handlers: `onShape(shape, ev)` with `ev.kind` `'click'` or `'edit'` (`ev.points`
 `onClick({north, east})` + `clickHint` to listen for map clicks (e.g. "click to add points").
 Also export `status(ctx)` for the short text in the job header and tab badge.
 
-All the plugins' UIs are written this way: plugins/patrol/ui/job.js (editable route, live report, photo viewer),
-dispatch/ui/job.js (incident pins), plugins/inspect/ui/job.js (the smallest).
+All the plugins' UIs are written this way: `plugins/patrol/ui/job.js` (editable route, live report, photo viewer),
+`plugins/inspect/ui/job.js` (survey/orbit planner), `plugins/search/ui/job.js`, `plugins/follow/ui/job.js`, and
+`dispatch/ui/job.js` (incident pins). Plugins render plain HTML elements (`button`, `input`, `select`, `div`) using the Command Center's stylesheet classes (`.mn-block`, `.mn-title`, `.cc-sub`, `.cc-row`, `.cc-buttons`, `.cc-hint`, `.cc-warnline`, `.cc-pill`, `.cc-progress`, `.pr-grid`, `.pr-thumb`, `.pr-modal`, `button.go`, `button.warn`).
 Start your job from the Planner with
 `ctx.api('POST', '/drones/' + ctx.drone + '/job', {plugin: '<id>', args: {...}})`.
 
@@ -180,7 +188,7 @@ From the CLI/SDK any job can be started the same way: `POST /api/v1/drones/{name
 ## Rules that keep it safe
 
 - Fly only through the fleet API. No ROS from the cloud side.
-- Climb to 50 m before moving sideways in the sim (trees reach ~40 m, no obstacle sensors).
+- Derive altitude defaults and limits from the site's fence band (`Plugin.fence_for` / `altitude_band`: `[min_cruise_altitude_m, max_altitude_m - 5 m]`) and climb into that band before moving sideways (no obstacle sensors).
 - Assume your service can die mid-job: if the drone must not depend on you, put that part onboard
   (patrol does: its PATROL mode finishes and returns home on its own).
 - Hold pauses a job; land, return home, kill or a takeover end it. Don't fight it.

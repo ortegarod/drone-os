@@ -16,6 +16,7 @@ Env: PATROL_CONFIG (json {"api", "token"}), PATROL_REPORTS (dir), PATROL_ROUTES 
 import asyncio
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -27,6 +28,7 @@ from fastapi.responses import FileResponse
 
 import recorder as recmod
 from droneos.client import Client, DroneError
+from droneos.plugin import CEILING_MARGIN_M, Plugin, altitude_band
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("patrol")
@@ -105,6 +107,8 @@ def create_app(client=None, fleet=None, reports_dir=None, routes_path=None, fetc
         cfg = json.loads(Path(os.environ.get("PATROL_CONFIG", "~/.config/droneos/patrol_plugin.json")).expanduser().read_text())
         client = Client(cfg.get("api", "http://127.0.0.1:8090"), cfg["token"])
     fleet = fleet or ApiFleet(client)
+    fence_helper = Plugin("patrol")
+    fence_helper.configure(client=client)
     routes = RouteStore(routes_path or os.environ.get("PATROL_ROUTES", "~/.local/state/droneos/patrol_routes.json"))
 
     def end_job(rep):
@@ -183,7 +187,20 @@ def create_app(client=None, fleet=None, reports_dir=None, routes_path=None, fetc
             raise HTTPException(422, str(e))
         if len(route) < 2:
             raise HTTPException(422, f"{drone} has no route: draw one on the map (2+ points) or pass one")
-        alt, loops = float(args.get("altitude", 30.0)), int(args.get("loops", 1))
+        try:
+            fence = fence_helper.fence_for(drone)
+            min_alt, max_alt, def_alt = altitude_band(fence, default_cap=30.0)
+            alt = def_alt if args.get("altitude") is None else float(args["altitude"])
+            if not math.isfinite(alt) if hasattr(math, "isfinite") else (alt != alt):
+                raise ValueError("altitude must be a number")
+            if not (min_alt <= alt <= max_alt):
+                raise ValueError(
+                    f"altitude {alt:g} m must be within {min_alt:g}-{max_alt:g} m "
+                    f"(fence floor {min_alt:g} m, ceiling - {CEILING_MARGIN_M:g} m = {max_alt:g} m)"
+                )
+            loops = int(args.get("loops", 1))
+        except (TypeError, ValueError) as e:
+            raise HTTPException(422, str(e))
         body = {"route": [list(p) for p in route], "altitude": alt, "loops": loops}
         for k in ("speed", "hold", "radius"):
             if args.get(k) is not None:

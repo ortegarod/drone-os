@@ -8,6 +8,7 @@ float32 local_y
 float32 local_z
 float32 local_yaw
 float32 compass_heading        # Compass heading in degrees (0-360, 0=North)
+bool compass_heading_valid     # True when VehicleLocalPosition.heading_good_for_control and fresh (< 1 s)
 bool position_valid
 
 # Velocity data (NED frame)

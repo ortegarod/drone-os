@@ -8,6 +8,22 @@ const clock = t => (t ? t.slice(11, 19) : '');
 const num = (v, set, min, max, step) => h('input', { type: 'number', value: v, min, max, step: step || 1,
   onChange: e => set(Math.max(min, Math.min(max, Number(e.target.value) || min))) });
 const row = (label, ...kids) => h('div', { className: 'cc-row' }, h('label', null, label), ...kids);
+const CEILING_MARGIN_M = 5;
+const MIN_NO_FLOOR_ALT_M = 2;
+const DEFAULT_ALT_CAP_M = 30;
+
+function bandFromGeofence(g, cfg, drone) {
+  const dInfo = g && g.drones && g.drones[drone];
+  const f = g && g.fence;
+  const applies = !!(f && dInfo && dInfo.applies);
+  const floor = applies && Number(f.min_cruise_altitude_m) > 0 ? Number(f.min_cruise_altitude_m) : 0;
+  const min = floor > 0 ? floor : MIN_NO_FLOOR_ALT_M;
+  const cfgMax = cfg && cfg.geofence && Number(cfg.geofence.max_altitude_m) > 0 ? Number(cfg.geofence.max_altitude_m) : 120;
+  const ceil = applies && Number(f.max_altitude_m) > 0 ? Number(f.max_altitude_m) : cfgMax;
+  const max = Math.max(min, ceil - CEILING_MARGIN_M);
+  const def = Math.max(min, Math.min(DEFAULT_ALT_CAP_M, max));
+  return { min, max, def };
+}
 
 // Report of the running job, one shared poll (overlay() can't use hooks).
 let cur = { id: null, rep: null, timer: null };
@@ -43,8 +59,26 @@ const pathShape = rep => (rep && rep.path.length > 1
 
 function Planner({ ctx }) {
   const [pt, setPt] = useState(null);
-  const [alt, setAlt] = useState(30);
+  const [band, setBand] = useState({ min: MIN_NO_FLOOR_ALT_M, max: 120 - CEILING_MARGIN_M, def: DEFAULT_ALT_CAP_M });
+  const [alt, setAlt] = useState(DEFAULT_ALT_CAP_M);
+  const [altCustom, setAltCustom] = useState(false);
   const [minutes, setMinutes] = useState(5);
+  useEffect(() => { setAltCustom(false); }, [ctx.drone]);
+  useEffect(() => {
+    let alive = true;
+    const loadBand = () => Promise.all([
+      api('GET', '/geofence'),
+      api('GET', '/config').catch(() => null),
+    ]).then(([g, cfg]) => {
+      if (!alive) return;
+      const b = bandFromGeofence(g, cfg, ctx.drone);
+      setBand(b);
+      setAlt(prev => altCustom ? Math.max(b.min, Math.min(b.max, prev)) : b.def);
+    }).catch(() => {});
+    loadBand();
+    const t = setInterval(loadBand, 5000);
+    return () => { alive = false; clearInterval(t); };
+  }, [ctx.drone, altCustom]);
   // people this drone sees right now (confirmed, on the ground)
   const seen = ((ctx.d && ctx.d.detections && ctx.d.detections.tracks) || []).filter(t => t.label === 'person' && t.ground);
   useEffect(() => {
@@ -60,7 +94,8 @@ function Planner({ ctx }) {
       ...seen.slice(0, 3).map(t => h('button', { key: t.id, onClick: () => setPt(t.ground) }, 'Person at N ' + t.ground.north.toFixed(0) + ' E ' + t.ground.east.toFixed(0))),
       h('button', { onClick: pick, disabled: !ctx.home }, seen.length ? 'Pick on map' : pt ? 'Pick again' : 'Pick on map')),
     h('div', { className: 'cc-hint' }, 'The drone stays as far from them as it is high, camera on them, and goes home if it loses them for 30 s.'),
-    row('Height', num(alt, setAlt, 20, 60), ' m', alt < 45 ? h('span', { className: 'cc-warnline' }, 'open ground only, trees ~40 m') : null),
+    row('Height', num(alt, v => { setAltCustom(true); setAlt(v); }, band.min, band.max), ' m',
+      h('span', { className: 'cc-sub' }, 'band ' + band.min + '–' + band.max + ' m')),
     row('Minutes', num(minutes, setMinutes, 0.5, 30, 0.5)),
     h('button', { className: 'go wide', onClick: start, disabled: ctx.busy || !pt }, 'Start following'));
 }

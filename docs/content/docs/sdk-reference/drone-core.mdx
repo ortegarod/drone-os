@@ -10,8 +10,9 @@ description: "The C++ SDK for drone control on ROS 2."
 ### DroneState (`drone_state.hpp`)
 
 Tracks drone state through PX4 topic subscriptions:
-- Navigation state, arming state, landing state, position fix
-- Subscribes to: `VehicleStatus`, `VehicleLandDetected`, `VehicleGlobalPosition`, `VehicleLocalPosition`
+- Navigation state, arming state, landing state, position fix (`NONE`, `2D`, `3D`, `DGPS`, `RTK_FLOAT`, `RTK_FIXED`, `EXTRAPOLATED`, `UNKNOWN`)
+- Compass heading validity (`compass_heading_valid`): `true` only when `VehicleLocalPosition.heading_good_for_control` is `true` and the `VehicleLocalPosition` sample is at most 1 s old (`steady_clock`); `get_latest_compass_heading()` returns `NaN` otherwise
+- Subscribes to: `VehicleStatus`, `VehicleGlobalPosition`, `VehicleLocalPosition`, `BatteryStatus`, `SensorGps`, `FailsafeFlags`, `VehicleAttitude`, `EstimatorStatusFlags`, `PositionSetpointTriplet`, `ModeCompleted`
 
 ### DroneAgent (`drone_agent.hpp`)
 
@@ -37,7 +38,45 @@ The ROS 2 node that exposes drone control as services:
 | `/{drone}/return_to_launch` | RTL |
 | `/{drone}/set_offboard` | Enter offboard mode |
 | `/{drone}/set_position` | Fly to position (NED) |
-| `/{drone}/get_state` | Full telemetry snapshot |
+| `/{drone}/get_state` | Full telemetry snapshot (including `compass_heading_valid` and all `SensorGps` fix types) |
+
+## Capabilities, Companion Probe Input, and Onboard Traffic Avoidance
+
+### `/{drone}/capabilities` (`std_msgs/msg/String`, `RELIABLE` + `TRANSIENT_LOCAL`)
+
+`DroneController` publishes a retained JSON document on `/{drone}/capabilities` consumed by `fleet_api` for the BVLOS pre-flight gate, plugin mode discovery, and flight-time version stamps:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `drone` | `string` | Logical drone name (e.g. `"drone1"`). |
+| `drone_core_git_sha` | `string` | 12-hex git commit SHA computed at build time (`GenerateGitVersion.cmake`). Appends `"-dirty"` when tracked files have uncommitted changes; the BVLOS pre-flight gate rejects `"-dirty"` builds as uncommitted code. |
+| `drone_core_image_digest` | `string \| null` | Container image digest read from `DRONE_CORE_IMAGE_DIGEST`, or `null` when unset. |
+| `drone_core_build` | `string` | Package version and compile timestamp string. |
+| `px4_firmware_version` | `string \| null` | Live PX4 firmware version (e.g. `"1.15.4"`), or `null` when companion link data is missing or stale (> 15 s). |
+| `px4_git_sha` | `string \| null` | 10-hex PX4 firmware git hash from `AUTOPILOT_VERSION`, or `null` when unavailable/stale. |
+| `px4_link_ok` | `bool` | `true` only when companion status is fresh (≤ 15 s) and the companion's MAVLink link to PX4 is active. |
+| `remote_id` | `object` | `{status_ok, error, com_arm_odid, system_present, system_healthy, odid_mav_fresh}` combining PX4 `VehicleStatus` Open Drone ID flags with optional MAVLink `OPEN_DRONE_ID_ARM_STATUS` (#12915). Fails closed (`status_ok: false`) if companion data expires or `px4_link_ok` is `false`. |
+| `onboard_logger_ok` | `bool` | `true` only when a fresh companion update explicitly confirms PX4 logging is enabled (`SDLOG_MODE >= 0`) and companion spool storage is writable with ≥ 64 MiB free; accompanied by `onboard_logger_reason`. |
+| `onboard_disk_free_mb` | `number \| null` | Free companion storage in MiB (from the companion probe or `statvfs` on `DRONEOS_PX4_PARAMS_DIR`). |
+| `modes` | `array` | Registered onboard PX4 external modes (`{name, nav_state, registered, heartbeat_fresh, version}`). |
+| `px4_params` | `object \| null` | Live safety-critical PX4 parameter map serialized as strict JSON, or `null` when missing/stale (with `px4_params_reason`). |
+
+### Companion Status Input & Environment Variables
+
+`drone_core` ingests companion probe telemetry from two sources (expiring any subsystem older than 15 s on `steady_clock`):
+
+- **ROS 2 topic `/{drone}/px4_companion_status`** (`std_msgs/msg/String` JSON, `RELIABLE` + `TRANSIENT_LOCAL`): published every 5 s (and immediately on change) by `flight_spooler`'s `px4_companion_probe`.
+- **File fallback `<DRONEOS_PX4_PARAMS_DIR>/px4_companion_{drone}.json`**: polled when `mtime` and payload `stamp` are at most 15 s old (with legacy `px4_params_{drone}.json` fallback when no companion status has arrived).
+- **`DRONEOS_PX4_PARAMS_DIR`**: directory holding `px4_companion_{drone}.json` and `px4_params_{drone}.json` (defaults to `/var/lib/droneos`).
+- **`DRONE_CORE_IMAGE_DIGEST`**: optional OCI image digest surfaced as `drone_core_image_digest` in `/{drone}/capabilities` (unset or `"unknown"` maps to `null`).
+
+### Onboard Traffic Avoidance (`/{drone}/traffic_conflict` → `/{drone}/traffic_avoidance`)
+
+`drone_core` subscribes to `/{drone}/traffic_conflict` (`std_msgs/msg/String` JSON from `traffic_bridge`). When a conflict arrives while the vehicle is armed, airborne, and in an autonomous/job navigation mode (excluding manual pilot modes and active return/land/descend/termination):
+
+1. `drone_core` stops any active offboard/mission control and commands PX4 `AUTO_RTL` (`VEHICLE_CMD_NAV_RETURN_TO_LAUNCH`) itself without waiting for the cloud link.
+2. If PX4 rejects `AUTO_RTL`, the command times out, or the command service is unavailable, `drone_core` escalates immediately to `VEHICLE_CMD_NAV_LAND`.
+3. `drone_core` publishes a `traffic_avoidance_triggered` JSON event on `/{drone}/traffic_avoidance` (`"action": "AUTO_RTL"` or `"LAND"` with `"result": "accepted"`, or `"action": "NONE"`, `"result": "failed"` with `"reason"`), recorded by both `flight_spooler` and `fleet_api`.
 
 ## Building
 

@@ -27,6 +27,7 @@ You fly DroneOS drones through the **droneos CLI**. It talks to the fleet API, t
 | `droneos me` / `droneos operators [add NAME --role admin\|pilot\|viewer \| role NAME R \| token NAME \| remove NAME]` | Who you are / manage operator accounts (admins; add and token print the token once: give it to the person privately, never in a group) |
 | `droneos plugins install MANIFEST.json` / `droneos plugins remove ID` | Add/update/remove a plugin while everything runs (admins only; install prints the plugin's token once) |
 | `droneos job droneX` / `droneos jobs [--drone droneX]` | The drone's current job / finished jobs and how they ended |
+| `droneos flights [--drone droneX] [-n 20]` / `droneos flights ID [--json\|--csv\|--raw] [-o FILE]` | Recorded FAA post-flight reports (with frozen-version stamp) and telemetry exports |
 | `droneos land droneX` | Land here; waits until disarmed |
 | `droneos home droneX` | Return to launch and land |
 | `droneos control droneX release` | Hand the drone back so others can fly it |

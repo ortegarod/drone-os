@@ -17,6 +17,18 @@ find_package(std_msgs REQUIRED)
 
 include_directories(include)
 
+set(DRONE_CORE_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_include")
+set(DRONE_CORE_VERSION_HEADER "${DRONE_CORE_GENERATED_INCLUDE_DIR}/drone_core_version.hpp")
+add_custom_target(drone_core_git_version ALL
+  COMMAND ${CMAKE_COMMAND}
+    "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+    "-DOUT_FILE=${DRONE_CORE_VERSION_HEADER}"
+    "-DOVERRIDE_SHA=${DRONE_CORE_GIT_SHA}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateGitVersion.cmake"
+  BYPRODUCTS "${DRONE_CORE_VERSION_HEADER}"
+  COMMENT "Checking git build identity for drone_core"
+)
+
 # Core library (drone_core)
 add_library(drone_core_lib
   src/drone_core/drone_controller.cpp
@@ -28,8 +40,10 @@ add_library(drone_core_lib
   src/drone_core/failsafe_monitor.cpp
   src/utils/state_enums.cpp
 )
-target_include_directories(drone_core_lib PUBLIC include)
+add_dependencies(drone_core_lib drone_core_git_version)
+target_include_directories(drone_core_lib PUBLIC include PRIVATE "${DRONE_CORE_GENERATED_INCLUDE_DIR}")
 ament_target_dependencies(drone_core_lib rclcpp px4_msgs yaml-cpp std_srvs drone_interfaces std_msgs)
+target_link_libraries(drone_core_lib yaml-cpp)
 
 # --- New Executable: Drone Core Node (Decentralized Single Drone Runtime) ---
 add_executable(drone_core
@@ -63,5 +77,18 @@ install(TARGETS
 install(DIRECTORY include/
   DESTINATION include
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_drone_state test/test_drone_state.cpp)
+  target_include_directories(test_drone_state PUBLIC include)
+  target_link_libraries(test_drone_state drone_core_lib)
+  ament_target_dependencies(test_drone_state rclcpp px4_msgs drone_interfaces std_msgs)
+
+  ament_add_gtest(test_safety_paths test/test_safety_paths.cpp)
+  target_include_directories(test_safety_paths PUBLIC include)
+  target_link_libraries(test_safety_paths drone_core_lib yaml-cpp)
+  ament_target_dependencies(test_safety_paths rclcpp px4_msgs drone_interfaces std_msgs yaml-cpp)
+endif()
 
 ament_package()

@@ -1,0 +1,11 @@
+# Fetch metadata and a bounded chunk of JSONL telemetry samples for an onboard-recorded flight.
+# Pass flight_id="" to return the full onboard flight index in metadata_json with empty samples_jsonl.
+string flight_id
+int32 offset
+int32 limit
+---
+bool success
+string message
+string metadata_json
+string[] samples_jsonl
+bool has_more

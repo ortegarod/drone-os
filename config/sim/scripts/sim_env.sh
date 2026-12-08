@@ -16,7 +16,10 @@ ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
 SIM_ROS_SETUP=${SIM_ROS_SETUP:-/opt/ros/humble/setup.bash}
 SIM_UNIT_PREFIX=${SIM_UNIT_PREFIX:-droneos} # systemd --user unit prefix (install.sh --prefix)
 SIM_GUI=${SIM_GUI:-0}; SIM_DISPLAY=${SIM_DISPLAY:-:0}; SIM_XAUTHORITY=${SIM_XAUTHORITY:-}
-SIM_GEOFENCE=${SIM_GEOFENCE:-0}             # 1: (re)start the geofence loaders with the sim
+SIM_MAVHUB=${SIM_MAVHUB:-1}                 # 1: (re)start per-drone local MAVLink UDP hubs with the sim
+SIM_GEOFENCE=${SIM_GEOFENCE:-1}             # 1: (re)start the geofence loaders with the sim
+SIM_SPOOLER=${SIM_SPOOLER:-1}               # 1: (re)start the onboard flight spoolers with the sim
+SIM_TRAFFIC=${SIM_TRAFFIC:-1}               # 1: (re)start the onboard ADS-B traffic bridges with the sim
 SIM_POST_UP=${SIM_POST_UP:-}                # shell command run at the end of sim_up (e.g. restart containers)
 if [ -f "$SIM_DIR/worlds/local/$SIM_WORLD.env" ]; then WORLD_ENV=$SIM_DIR/worlds/local/$SIM_WORLD.env
 elif [ -f "$SIM_DIR/worlds/$SIM_WORLD.env" ]; then WORLD_ENV=$SIM_DIR/worlds/$SIM_WORLD.env

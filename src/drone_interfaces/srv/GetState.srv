@@ -8,10 +8,11 @@ string message             # Optional status message
 
 # Position data (NED frame)
 float32 local_x            # Local X position (meters)
-float32 local_y            # Local Y position (meters) 
+float32 local_y            # Local Y position (meters)
 float32 local_z            # Local Z position (meters, positive down)
 float32 local_yaw          # Local yaw angle (radians)
 float32 compass_heading    # Compass heading in degrees (0-360, 0=North)
+bool compass_heading_valid # True when VehicleLocalPosition.heading_good_for_control and fresh (< 1 s)
 bool position_valid        # True if position data is valid
 
 # Velocity data (NED frame)
@@ -27,7 +28,7 @@ string landing_state       # Landing state (AIRBORNE, LANDED, etc.)
 
 # Global position (GPS)
 float64 latitude           # Latitude (degrees)
-float64 longitude          # Longitude (degrees)  
+float64 longitude          # Longitude (degrees)
 float32 altitude           # Altitude (meters, AMSL)
 bool global_position_valid # True if GPS data is valid
 
@@ -41,7 +42,7 @@ string battery_warning           # Battery warning level (NONE/LOW/CRITICAL/EMER
 bool battery_valid               # True if battery data is valid
 
 # GPS detailed info (from sensor_gps topic)
-string gps_fix_type             # GPS fix type (NONE/2D/3D/RTK_FLOAT/RTK_FIXED)
+string gps_fix_type             # GPS fix type (NONE/2D/3D/DGPS/RTK_FLOAT/RTK_FIXED/EXTRAPOLATED/UNKNOWN)
 uint8 gps_satellites_used       # Number of satellites used
 float32 gps_hdop                # Horizontal dilution of precision
 float32 gps_vdop                # Vertical dilution of precision

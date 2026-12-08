@@ -25,6 +25,10 @@ class FakeDrone:
 
     def request(self, method, path, body=None, raw=False, timeout=30):
         self.calls.append((method, path, body))
+        if method == "GET" and path == "/api/v1/geofence":
+            return {"fence": None, "drones": {"drone1": {"applies": False}}}
+        if method == "GET" and path == "/api/v1/config":
+            return {"geofence": {"max_altitude_m": 120.0, "radius_m": 300.0}}
         if method == "GET" and "/sightings" in path:
             return self.sightings
         if method == "GET":
@@ -66,7 +70,7 @@ def test_args(tmp_path):
     assert service.look_points("10,20 -30,5") == [[10.0, 20.0], [-30.0, 5.0]]
     c = setup(tmp_path, FakeDrone())
     for bad, why in (({"points": []}, "points must be 1-10 points"), ({"points": "400,0"}, "within 290 m"),
-                     ({"points": "1,1", "look_altitude": 60}, "look_altitude must be 20-45"),
+                     ({"points": "1,1", "look_altitude": 120}, "look_altitude 120 m must be within"),
                      ({"points": "1,1", "altitude": 45, "look_altitude": 45}, "look_altitude must be below altitude"),
                      ({"points": "1,1", "looks": 0}, "looks must be 1-8"), ({}, "points is required")):
         r = c.post("/jobs", json={"job": {"id": "x", "drone": "drone1"}, "args": bad}, headers=FLEET)
@@ -136,3 +140,32 @@ def test_stopped_search_does_not_end_itself(tmp_path):
     assert c.get("/reports/s2").json()["status"] == "stopped"
     assert not [1 for m, p, b in fd.calls if m == "DELETE" or p.endswith("/return_home")]
 
+
+def test_altitude_defaults_and_bounds_from_fence_band(tmp_path):
+    fd = FakeDrone()
+    orig_req = fd.request
+
+    def fenced_req(method, path, body=None, raw=False, timeout=30):
+        if method == "GET" and path == "/api/v1/geofence":
+            return {
+                "fence": {"min_cruise_altitude_m": 25.0, "max_altitude_m": 50.0},
+                "drones": {"drone1": {"applies": True}},
+            }
+        if method == "GET" and path == "/api/v1/config":
+            return {"geofence": {"max_altitude_m": 50.0, "radius_m": 300.0}}
+        return orig_req(method, path, body=body, raw=raw, timeout=timeout)
+
+    fd.request = fenced_req
+    c = setup(tmp_path, fd)
+    for bad in ({"points": "10,10", "look_altitude": 20},
+                {"points": "10,10", "altitude": 20},
+                {"points": "10,10", "look_altitude": 46},
+                {"points": "10,10", "altitude": 46}):
+        r = c.post("/jobs", json={"job": {"id": "bad", "drone": "drone1"}, "args": bad}, headers=FLEET)
+        assert r.status_code == 422, (bad, r.text)
+
+    r_ok = c.post("/jobs", json={"job": {"id": "s_band", "drone": "drone1"}, "args": {"points": "10,10", "looks": 1}}, headers=FLEET)
+    assert r_ok.status_code == 200, r_ok.text
+    j, th = service.plugin.running["s_band"]
+    th.join(5)
+    assert 25.0 <= j.args["look_altitude"] < j.args["altitude"] <= 45.0

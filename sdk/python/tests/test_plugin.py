@@ -20,6 +20,8 @@ class Fleet:
 
     def request(self, method, path, body=None, timeout=30, raw=False):
         self.calls.append((method, path, body))
+        if method == "GET" and path == "/api/v1/geofence":
+            return {"fence": None, "drones": {"drone1": {"applies": False}}}
         if path.endswith("/sightings?since=" + path.rsplit("=", 1)[-1]):
             return [{"id": "s9", "label": "car", "first_seen": time.time() + 1}]
         if method == "GET":
@@ -95,7 +97,8 @@ def test_completed_job_ends_itself_with_its_report(tmp_path):
     assert f.end() == [{"id": "j1", "result": "completed", "reason": "1 photo", "links": {"report": "j1"}}]
     rep = c.get("/reports/j1").json()
     assert rep["status"] == "completed" and rep["summary"] == "1 photo" and rep["seen"] == ["person"]
-    assert rep["photos"][0] | {"time": 0} == {"n": 1, "time": 0, "north": 3.0, "east": 4.0, "altitude": 50.0, "what": "roof"}
+    assert rep["photos"][0] | {"time": 0} == {"n": 1, "time": 0, "north": 3.0, "east": 4.0, "altitude": 50.0, "what": "roof",
+                                              "heading": None, "lat": None, "lon": None, "alt_msl": None, "hdop": None}
     assert c.get("/reports/j1/photos/1.jpg").content == b"\xff\xd8jpg"
     assert [x["id"] for x in c.get("/reports?drone=drone1").json()] == ["j1"]
     assert c.get("/jobs/j1").json()["running"] is False
@@ -280,3 +283,222 @@ def test_fence_in_the_drones_own_north_east(tmp_path):
     run(c, p, {})
     assert got == [{"inclusion": [[100.0, 0.0], [0.0, 50.0], [-20.0, 0.0]], "exclusions": [], "max_altitude": 60,
                     "radius": 300.0}]
+
+
+
+class GpsFleet(Fleet):
+    """Fleet whose drone reports a GPS position (valid unless told otherwise)."""
+
+    def __init__(self, gps=None, **kw):
+        super().__init__(**kw)
+        self.gps = gps if gps is not None else {"lat": 45.0001, "lon": 10.0004, "alt_msl": 210.5, "valid": True, "hdop": 0.8}
+
+    def request(self, method, path, body=None, timeout=30, raw=False):
+        s = super().request(method, path, body, timeout, raw)
+        if method == "GET" and isinstance(s, dict) and "position" in s:
+            s["gps"] = dict(self.gps)
+            s["position"]["heading"] = 92.0
+        return s
+
+
+def test_photo_is_tagged_with_gps_position(tmp_path):
+    p, c = make(tmp_path, GpsFleet())
+
+    @p.job
+    def demo(job):
+        job.climb(30)
+        job.photo(what="roof, south side")
+
+    run(c, p, {})
+    ph = c.get("/reports/j1").json()["photos"][0]
+    assert (ph["lat"], ph["lon"], ph["alt_msl"], ph["hdop"], ph["heading"]) == (45.0001, 10.0004, 210.5, 0.8, 92.0)
+    assert (ph["north"], ph["east"], ph["what"]) == (3.0, 4.0, "roof, south side")
+
+
+@pytest.mark.parametrize("gps", [{"lat": 45.0, "lon": 10.0, "valid": False},       # no fix: a stale last position
+                                 {"lat": 0.0, "lon": 0.0, "valid": True},           # 0/0: never a real position
+                                 {}])                                               # no gps block at all
+def test_photo_without_a_good_fix_has_no_gps_position(tmp_path, gps):
+    p, c = make(tmp_path, GpsFleet(gps=gps))
+
+    @p.job
+    def demo(job):
+        job.photo()
+
+    run(c, p, {})
+    ph = c.get("/reports/j1").json()["photos"][0]
+    assert ph["lat"] is None and ph["lon"] is None and ph["alt_msl"] is None
+    assert ph["north"] == 3.0   # the local position is still there
+
+
+def test_findings_and_the_customer_report_page(tmp_path):
+    p, c = make(tmp_path, GpsFleet())
+
+    @p.job
+    def demo(job, site: str = "1200 Example Rd <test>"):
+        job.climb(30)
+        a = job.photo(what="NE corner")
+        job.photo()
+        job.finding("Lifted shingles near ridge", severity="major", photo=a["n"])
+        job.finding("Gutter debris")
+        with pytest.raises(ValueError):
+            job.finding("x", severity="catastrophic")
+        return "2 photos, 2 findings"
+
+    run(c, p, {})
+    rep = c.get("/reports/j1").json()
+    assert [(f["n"], f["severity"], f["photo"]) for f in rep["findings"]] == [(1, "major", 1), (2, "note", None)]
+    r = c.get("/reports/j1/report.html")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    page = r.text
+    assert "Demo inspection" in page and "1200 Example Rd &lt;test&gt;" in page and "<test>" not in page
+    assert "Lifted shingles near ridge" in page and page.index("Lifted shingles") < page.index("Gutter debris")
+    assert "45.000100, 10.000400" in page and 'src="photos/1.jpg"' in page and "2/2" in page
+    assert "<svg" in page and 'href="#photo-1"' in page
+    d = c.get("/reports/j1/report.html?download=1")
+    assert "attachment" in d.headers["content-disposition"] and "data:image/jpeg;base64," in d.text
+    assert 'src="photos/' not in d.text
+    assert c.get("/reports/nope/report.html").status_code == 404
+
+
+def test_report_page_renders_an_empty_or_failed_job():
+    from droneos.report import render_html
+    page = render_html({"id": "x", "plugin": "inspect", "status": "failed", "photos": [], "events": []})
+    assert "Inspect inspection" in page and "No photos." in page and "<svg" not in page
+    page = render_html({"photos": [{"n": 1, "north": None, "east": None}], "findings": [{"what": "?", "severity": "odd"}]})
+    assert "no GPS position" in page and "?" in page
+
+
+@pytest.mark.parametrize("bad_state", [
+    {"failsafe": True, "failsafe_reasons": ["gcs_connection_lost"], "mode": "AUTO_LOITER"},
+    {"failsafe": False, "mode": "AUTO_RTL"},
+    {"failsafe": False, "mode": "AUTO_LAND"},
+    {"failsafe": False, "mode": "AUTO_DESCEND"},
+])
+def test_failsafe_state_stops_job_drone_movement_commands(tmp_path, bad_state):
+    class FsFleet(Fleet):
+        def __init__(self):
+            super().__init__(armed=True)
+            self.extra = {}
+
+        def request(self, method, path, body=None, timeout=30, raw=False):
+            if method == "POST" and path.endswith("/goto"):
+                self.north, self.east = body["north"], body["east"]
+            s = super().request(method, path, body, timeout, raw)
+            if method == "GET" and isinstance(s, dict) and "position" in s:
+                s["position"]["north"] = getattr(self, "north", 3.0)
+                s["position"]["east"] = getattr(self, "east", 4.0)
+                s.update(self.extra)
+            return s
+
+    f = FsFleet()
+    p, c = make(tmp_path, f)
+
+    @p.job
+    def demo(job):
+        for step, (n, e) in enumerate([(10.0, 0.0), (20.0, 0.0), (30.0, 0.0)]):
+            job.drone.goto(n, e, wait=True)
+            if step == 0:
+                f.extra = dict(bad_state)
+                job.state()
+        job.drone.orbit(0.0, 0.0, radius=15.0)
+        return "finished"
+
+    run(c, p, {})
+    assert f.posts() == ["goto"]
+    assert not f.end()
+    rep = c.get("/reports/j1").json()
+    assert rep["status"] == "stopped"
+
+
+class _FloorFleet(Fleet):
+    def __init__(self, geofence_resp=None, geofence_exc=None):
+        super().__init__()
+        self.geofence_resp = geofence_resp
+        self.geofence_exc = geofence_exc
+
+    def request(self, method, path, body=None, timeout=30, raw=False):
+        if method == "GET" and path == "/api/v1/geofence":
+            if self.geofence_exc is not None:
+                raise self.geofence_exc
+            return self.geofence_resp
+        return super().request(method, path, body, timeout, raw)
+
+
+def test_floor_gate_refuses_altitude_below_cruise_floor(tmp_path):
+    gf = {"fence": {"min_cruise_altitude_m": 25.0}, "drones": {"drone1": {"applies": True}}}
+    p, c = make(tmp_path, _FloorFleet(geofence_resp=gf))
+
+    @p.job
+    def demo(job, altitude: float = 30.0):
+        return f"flew at {altitude:g} m"
+
+    r = run(c, p, {"altitude": 15.0})
+    assert r.status_code == 422
+    assert "below the site's 25 m minimum safe cruise altitude" in r.json()["detail"]
+
+
+def test_floor_gate_allows_drone_fence_does_not_apply_to(tmp_path):
+    gf = {"fence": {"min_cruise_altitude_m": 25.0}, "drones": {"drone1": {"applies": False}}}
+    p, c = make(tmp_path, _FloorFleet(geofence_resp=gf))
+
+    @p.job
+    def demo(job, altitude: float = 30.0):
+        return f"flew at {altitude:g} m"
+
+    r = run(c, p, {"altitude": 15.0})
+    assert r.status_code == 200
+    assert c.get("/reports/j1").json()["status"] == "completed"
+
+
+def test_floor_gate_refuses_job_when_geofence_fetch_fails(tmp_path):
+    from droneos.client import DroneError
+
+    p, c = make(tmp_path, _FloorFleet(geofence_exc=DroneError("503: fleet API unavailable", 503)))
+
+    @p.job
+    def demo(job, altitude: float = 30.0):
+        return f"flew at {altitude:g} m"
+
+    r = run(c, p, {"altitude": 30.0})
+    assert r.status_code == 422
+    assert "cannot verify cruise floor:" in r.json()["detail"]
+    assert "503: fleet API unavailable" in r.json()["detail"]
+    assert p.running == {}
+
+    # Also fails closed if a site fence exists and the drone is missing from geofence["drones"]
+    p2, c2 = make(tmp_path / "m2", _FloorFleet(geofence_resp={"fence": {"min_cruise_altitude_m": 25.0}, "drones": {}}))
+    p2.job(demo)
+    r2 = run(c2, p2, {"altitude": 30.0})
+    assert r2.status_code == 422 and "cannot verify cruise floor:" in r2.json()["detail"]
+
+
+def test_fence_for_fails_closed_on_missing_gps_or_local_position(tmp_path):
+    gf = {
+        "fence": {
+            "inclusion": [[45.001, 10.0], [45.0, 10.001], [44.999, 10.0]],
+            "exclusions": [],
+            "min_cruise_altitude_m": 25.0,
+            "max_altitude_m": 50.0,
+        },
+        "drones": {"drone1": {"applies": True}},
+    }
+
+    class BadPosFleet(_FloorFleet):
+        def __init__(self, gps, pos):
+            super().__init__(geofence_resp=gf)
+            self._gps, self._pos = gps, pos
+
+        def request(self, method, path, body=None, timeout=30, raw=False):
+            s = super().request(method, path, body, timeout, raw)
+            if method == "GET" and path.endswith("/drones/drone1"):
+                s = {**s, "gps": self._gps, "position": self._pos}
+            return s
+
+    p_bad_gps, _ = make(tmp_path / "g1", BadPosFleet({"lat": 45.0, "lon": 10.0, "valid": False}, {"north": 0.0, "east": 0.0, "altitude": 0.0}))
+    with pytest.raises(ValueError, match="no valid GPS"):
+        p_bad_gps.fence_for("drone1")
+
+    p_bad_local, _ = make(tmp_path / "g2", BadPosFleet({"lat": 45.0, "lon": 10.0, "valid": True}, {"north": None, "east": 0.0, "altitude": 0.0}))
+    with pytest.raises(ValueError, match="no valid local position"):
+        p_bad_local.fence_for("drone1")

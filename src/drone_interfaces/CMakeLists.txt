@@ -27,8 +27,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/Takeoff.srv"
   "srv/GotoLocation.srv"
   "srv/Orbit.srv"
+  "srv/GetOnboardFlight.srv"
   DEPENDENCIES std_msgs builtin_interfaces
   # Add other .msg/.srv files here if needed
 )
 
-ament_package() 
+ament_package()

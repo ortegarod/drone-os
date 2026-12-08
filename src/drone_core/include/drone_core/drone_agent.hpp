@@ -10,11 +10,12 @@
 #include <px4_msgs/msg/vehicle_command.hpp>
 #include <functional>
 #include <deque>
+#include <mutex>
 
 /**
  * @class DroneAgent
  * @brief Handles communication with PX4 autopilot through ROS2 services
- * 
+ *
  * This class provides a simplified interface for sending vehicle commands
  * to the PX4 autopilot. It handles the creation of service clients and
  * provides a callback mechanism for command results.
@@ -24,10 +25,10 @@ public:
     static constexpr uint8_t RESULT_NO_REPLY = 255;
     /**
      * @brief Constructs a new DroneAgent instance
-     * 
+     *
      * Initializes the command relay with a ROS2 node and sets up the
      * vehicle command service client.
-     * 
+     *
      * @param node Pointer to the ROS2 node
      * @param ns PX4 namespace for communication
      * @param name Name of the drone for logging
@@ -45,10 +46,10 @@ public:
 
     /**
      * @brief Sends a command to the PX4 autopilot
-     * 
+     *
      * Creates and sends a vehicle command with the specified parameters.
      * The result is handled asynchronously through the provided callback.
-     * 
+     *
      * @param command The command ID (from px4_msgs::msg::VehicleCommand)
      * @param param1 First parameter for the command
      * @param param2 Second parameter for the command
@@ -77,7 +78,10 @@ public:
     /** Effect checker for commands PX4 did not ack: 1 = vehicle_status shows the requested effect, 0 = it does not,
      *  -1 = the command has no observable effect (stays a failure). Called once when the reply times out. */
     using EffectChecker = std::function<int(const px4_msgs::msg::VehicleCommand& cmd)>;
-    void set_effect_checker(EffectChecker checker) { effect_checker_ = std::move(checker); }
+    void set_effect_checker(EffectChecker checker) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        effect_checker_ = std::move(checker);
+    }
     void sendCommand(uint32_t command, float p1, float p2, float p3, float p4, double p5, double p6, float p7,
                      std::function<void(const Ack&)> callback);
     static std::string command_name(uint32_t command);
@@ -88,7 +92,7 @@ public:
 private:
     /**
      * @brief Logs the result of a command
-     * 
+     *
      * @param result The result code from the PX4 autopilot
      */
     void log_result(uint8_t result);
@@ -109,6 +113,7 @@ private:
     };
 public:
 private:
+    mutable std::mutex mutex_;
     std::function<void(uint8_t)> timeout_callback_;
     std::function<void(uint8_t)> timeout_plain_callback_;   // sendVehicleCommand callback: only called if effect seen
     std::shared_ptr<px4_msgs::srv::VehicleCommand::Request> in_flight_request_;
@@ -116,13 +121,14 @@ private:
     // Ack statistics (logged on every missing ack and every 10 min)
     uint64_t stat_sent_{0}, stat_acked_{0}, stat_no_ack_{0}, stat_no_ack_effect_{0};
     rclcpp::TimerBase::SharedPtr stats_timer_;
+    std::string ack_stats_locked() const;
     std::string ack_stats() const;
     std::function<void(const Ack&)> timeout_ack_callback_;
-    void send_next_command();
-    void finish_command(uint64_t seq);
+    void send_next_command_locked();
+    void finish_command_locked(uint64_t seq);
     std::deque<PendingCommand> command_queue_;
     bool command_in_flight_{false};
     uint64_t command_seq_{0};
     rclcpp::TimerBase::SharedPtr command_timeout_timer_;
     static constexpr std::chrono::milliseconds COMMAND_REPLY_TIMEOUT{1500};
-}; 
+};

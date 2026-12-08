@@ -33,7 +33,7 @@ All endpoints except `/health` need `Authorization: Bearer <token>`.
 | GET | `/api/v1/drones/{name}?raw=true` | | one drone (+ raw drone_core state) |
 | POST | `/api/v1/drones/{name}/takeoff` | `{"altitude": 10}` | arm and climb straight up |
 | POST | `/api/v1/drones/{name}/goto` | `{"north": 20, "east": 0, "altitude"?: 15, "heading"?: 90}` | fly to point (must be flying) |
-| POST | `/api/v1/drones/{name}/land` | | land here |
+| POST | `/api/v1/drones/{name}/land` | `{"force"?: true}` | land here (`force` overrides the landing-zone check) |
 | POST | `/api/v1/drones/{name}/return_home` | | fly home and land |
 | POST | `/api/v1/drones/{name}/arm` / `disarm` | | |
 | POST | `/api/v1/drones/{name}/kill` | | **cuts motors, drone falls** |
@@ -47,6 +47,10 @@ All endpoints except `/health` need `Authorization: Bearer <token>`.
 Patrol is plugin #1 (`plugins/patrol`): routes, reports and photos moved there (`/api/v1/plugins/patrol/routes`, `/drones/{name}/route`, `/reports`, `/reports/{id}/photos/{n}.jpg`, `/drones/{name}/pause|resume`). The `patrol` command above is the low-level drone command the plugin uses.
 | POST | `/api/v1/drones/{name}/control` | `{"force": false}` | take control |
 | DELETE | `/api/v1/drones/{name}/control` | | release control |
+| GET | `/api/v1/flights[?drone=&limit=50]` | | recorded post-flight reports (arm-to-disarm, incl. frozen-version stamp) |
+| GET | `/api/v1/flights/{id}[?download=1]` | | full post-flight report JSON (with time-series + findings) |
+| GET | `/api/v1/flights/{id}/csv` | | FAA-ready telemetry CSV export |
+| GET | `/api/v1/flights/{id}/raw` | | raw `.jsonl` telemetry stream |
 | GET | `/api/v1/log?limit=100&drone=drone1` | | command log, newest first |
 | WS | `/api/v1/telemetry?token=…&hz=5` | | pushes `{"type":"fleet","drones":[…]}` |
 

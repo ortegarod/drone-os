@@ -10,6 +10,22 @@ const num = (v, set, min, max, step) => h('input', { type: 'number', value: v, m
   onChange: e => set(Math.max(min, Math.min(max, Number(e.target.value) || min))) });
 const row = (label, ...kids) => h('div', { className: 'cc-row' }, h('label', null, label), ...kids);
 const clock = t => (t ? t.slice(11, 19) : '');
+const CEILING_MARGIN_M = 5;
+const MIN_NO_FLOOR_ALT_M = 2;
+
+function bandFromGeofence(g, cfg, drone) {
+  const dInfo = g && g.drones && g.drones[drone];
+  const f = g && g.fence;
+  const applies = !!(f && dInfo && dInfo.applies);
+  const floor = applies && Number(f.min_cruise_altitude_m) > 0 ? Number(f.min_cruise_altitude_m) : 0;
+  const min = floor > 0 ? floor : MIN_NO_FLOOR_ALT_M;
+  const cfgMax = cfg && cfg.geofence && Number(cfg.geofence.max_altitude_m) > 0 ? Number(cfg.geofence.max_altitude_m) : 120;
+  const ceil = applies && Number(f.max_altitude_m) > 0 ? Number(f.max_altitude_m) : cfgMax;
+  const max = Math.max(min, ceil - CEILING_MARGIN_M);
+  const defAlt = Math.max(min, Math.min(50, max));
+  const defLook = defAlt - min >= 5 ? Math.max(min, Math.min(30, defAlt - 5)) : Math.round(((min + defAlt) / 2) * 10) / 10;
+  return { min, max, defAlt, defLook };
+}
 
 // Look points per drone, kept while the page is open.
 const plans = {};
@@ -57,10 +73,29 @@ function Planner({ ctx }) {
   const pts = plans[ctx.drone] || [];
   const set = p => { plans[ctx.drone] = p; tick(t => t + 1); };
   const [adding, setAdding] = useState(false);
+  const [band, setBand] = useState({ min: MIN_NO_FLOOR_ALT_M, max: 120 - CEILING_MARGIN_M, defAlt: 50, defLook: 30 });
   const [look, setLook] = useState(30);
   const [alt, setAlt] = useState(50);
+  const [altCustom, setAltCustom] = useState(false);
   const [looks, setLooks] = useState(4);
   const [secs, setSecs] = useState(6);
+  useEffect(() => { setAltCustom(false); }, [ctx.drone]);
+  useEffect(() => {
+    let alive = true;
+    const loadBand = () => Promise.all([
+      api('GET', '/geofence'),
+      api('GET', '/config').catch(() => null),
+    ]).then(([g, cfg]) => {
+      if (!alive) return;
+      const b = bandFromGeofence(g, cfg, ctx.drone);
+      setBand(b);
+      setAlt(prev => altCustom ? Math.max(b.min, Math.min(b.max, prev)) : b.defAlt);
+      setLook(prev => altCustom ? Math.max(b.min, Math.min(b.max, prev)) : b.defLook);
+    }).catch(() => {});
+    loadBand();
+    const t = setInterval(loadBand, 5000);
+    return () => { alive = false; clearInterval(t); };
+  }, [ctx.drone, altCustom]);
   useEffect(() => {
     ctx.map.draw(pts.length ? [{ type: 'route', id: 'search', points: pts, editable: true, kind: 'draft', closed: false }] : [], {
       onShape: (sh, ev) => { if (ev.kind === 'edit') set(ev.points); },
@@ -83,7 +118,9 @@ function Planner({ ctx }) {
       h('button', { onClick: () => set(pts.slice(0, -1)), disabled: !pts.length }, 'Undo'),
       h('button', { onClick: () => { set([]); setAdding(false); }, disabled: !pts.length }, 'Clear')),
     h('div', { className: 'cc-hint' }, 'It flies between points at the safe height, drops straight down at each one, turns to look around, and reports every person or vehicle it confirms.'),
-    row('Look from', num(look, setLook, 20, 45), ' m', h('label', { style: { minWidth: 0, marginLeft: 8 } }, 'fly at'), num(alt, setAlt, 45, 120), ' m'),
+    row('Look from', num(look, v => { setAltCustom(true); setLook(v); }, band.min, band.max), ' m',
+      h('label', { style: { minWidth: 0, marginLeft: 8 } }, 'fly at'), num(alt, v => { setAltCustom(true); setAlt(v); }, band.min, band.max), ' m',
+      h('span', { className: 'cc-sub' }, 'band ' + band.min + '–' + band.max + ' m')),
     row('Turns', num(looks, setLooks, 1, 8), ' × ', num(secs, setSecs, 3, 30), ' s'),
     h('button', { className: 'go wide', onClick: start, disabled: ctx.busy || !pts.length || look >= alt },
       'Start search' + (pts.length ? ' · ~' + min + ' min' : '')));

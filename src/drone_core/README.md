@@ -159,6 +159,22 @@ ros2 topic echo /px4_1/fmu/out/vehicle_status
 ros2 topic echo /px4_1/fmu/out/vehicle_local_position
 ```
 
+### Capabilities and Onboard Traffic Avoidance
+
+`DroneController` publishes `/<drone_name>/capabilities` (`std_msgs/msg/String` JSON, `RELIABLE` + `TRANSIENT_LOCAL`) from live `VehicleStatus` and companion probe updates (`/<drone_name>/px4_companion_status` or `<DRONEOS_PX4_PARAMS_DIR>/px4_companion_<drone_name>.json`):
+
+- **Build identity (`drone_core_git_sha` / `DRONE_CORE_IMAGE_DIGEST`)**: `cmake/GenerateGitVersion.cmake` computes `DRONE_CORE_GIT_SHA` on every incremental build (appending `"-dirty"` when tracked files have uncommitted changes, unless `-DDRONE_CORE_GIT_SHA=...` is passed explicitly during image build). `DRONE_CORE_IMAGE_DIGEST` populates `drone_core_image_digest` (`null` when unset).
+- **Compass validity**: `DroneState` checks `VehicleLocalPosition.heading_good_for_control` and the 1 s `steady_clock` local-position freshness gate, returning `NaN` from `get_latest_compass_heading()` and setting `compass_heading_valid = false` on `DroneState` / `GetState` whenever heading is not valid or stale.
+
+- **Freshness and link health**: Each accepted companion update records a `steady_clock` receive timestamp and expires after 15 s (three 5 s probe periods). Companion files whose `mtime` or payload `stamp` is older than 15 s are ignored. Updates are parsed before validation: text fields may contain any words, non-finite numeric fields used by `drone_core` reject the update (logged at warn, throttled to once per 10 s), and non-finite entries in `px4_params` are dropped during serialization.
+- **`onboard_logger_ok` and `onboard_logger_reason`**: `true` only when a fresh companion update explicitly reports `onboard_logger_ok: true`; otherwise `false` with `onboard_logger_reason` (`"no onboard logger status"`, `"onboard logger status stale (<n> s)"`, or logger readiness reason). `onboard_disk_free_mb` is reported strictly as informational telemetry.
+- **`remote_id` and `px4_params`**: Once companion data is older than 15 s, or when `px4_link_ok` is `false`, `odid_mav_fresh` is treated as `false` and `px4_params` is reported as `null` with `px4_params_reason` and `remote_id.error` populated accordingly.
+- **Traffic avoidance (`/<drone_name>/traffic_conflict` -> `/<drone_name>/traffic_avoidance`)**: On a conflict while armed, airborne, and in an autonomous/job mode (`traffic_abort_mode`), `drone_core` releases external/offboard control and sends `VEHICLE_CMD_NAV_RETURN_TO_LAUNCH`:
+  - If PX4 accepts RTL, `drone_core` latches for the episode and publishes `traffic_avoidance_triggered` with `"action": "AUTO_RTL"` and `"result": "accepted"`.
+  - If RTL is rejected, times out without an ack, or the command service is not ready, `drone_core` escalates to `VEHICLE_CMD_NAV_LAND`; if PX4 accepts `NAV_LAND`, it latches and publishes `"action": "LAND"`, `"result": "accepted"`.
+  - If `NAV_LAND` also fails, `drone_core` logs an error, publishes `"action": "NONE"`, `"result": "failed"` with `"reason"`, and leaves the latch cleared so the next conflict message retries.
+- **Stale GPS**: If `SensorGps` stops arriving for more than 3 s, `DroneState` reports `gps_fix_type: "NONE"`, `gps_satellites_used: 0`, `NaN` for `gps_hdop`, `gps_vdop`, `gps_accuracy_horizontal`, and `gps_accuracy_vertical`, and clears `gps_jamming_detected` and `gps_spoofing_detected`.
+
 ## 🔧 Dependencies
 
 - **ROS 2**: Core communication and node management
