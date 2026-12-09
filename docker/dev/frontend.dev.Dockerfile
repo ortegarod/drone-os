@@ -1,16 +1,15 @@
-# === Frontend Development Dockerfile ===
+# === Frontend Dockerfile ===
 #
-# Runs the React frontend with hot reload for development.
-# Connects to rosbridge_server (port 9090) for ROS2 communication.
+# Builds and serves the DroneOS Command Center React UI.
 #
 
-FROM node:18-slim
+FROM node:24-slim
 
 WORKDIR /app
 
 # Install dependencies first (cached layer)
 COPY web_interface/frontend/package*.json ./
-RUN npm install
+RUN npm ci
 
 # Source is mounted at runtime for hot reload
 # No COPY of source here - that would break hot reload

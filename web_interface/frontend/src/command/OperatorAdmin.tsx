@@ -1,7 +1,8 @@
-// Dev tab (admins): who has access. Accounts are managed here; the tokens file and plugins
+// Admin panel: who has access. Accounts are managed here; the tokens file and plugins
 // are listed read-only. A new account's token (or a reset one) is shown once.
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/fleet';
+import { Badge, Button, Section } from '../components/ui';
 
 interface Op { name: string; role: string; source: 'account' | 'file' | 'plugin'; created?: string; by?: string; plugin?: string }
 const ROLES = ['admin', 'pilot', 'viewer'];
@@ -38,32 +39,64 @@ const OperatorAdmin: React.FC<{ me: string; note: (text: string, ok: boolean) =>
 
   return (
     <div className="mn-block op-admin">
-      <div className="mn-title">Operators <span className="cc-sub">admin: everything · pilot: fly · viewer: watch only</span></div>
+      <div className="mn-title">
+        <Section className="v1-rail-heading">People and roles</Section>
+        <span className="cc-sub">admin: everything · pilot: fly · viewer: watch only</span>
+      </div>
       {ops.map(o => (
         <div key={o.source + o.name} className="pl-row" data-operator={o.name}>
           <span className="pl-name">{o.name}</span>
-          {o.source === 'account' && o.name !== me
-            ? <select className="op-role" value={o.role} disabled={busy} onChange={e => setOpRole(o, e.target.value)}>
-                {ROLES.map(r => <option key={r} value={r}>{r}</option>)}
-              </select>
-            : <span className="cc-sub">{o.role}</span>}
+          {o.source === 'account' && o.name !== me ? (
+            <select className="ui-select op-role" value={o.role} disabled={busy} onChange={e => setOpRole(o, e.target.value)}>
+              {ROLES.map(r => <option key={r} value={r}>{r.toUpperCase()}</option>)}
+            </select>
+          ) : (
+            <Badge tone={o.role === 'admin' ? 'accent' : o.role === 'pilot' ? 'ok' : 'warn'}>{o.role.toUpperCase()}</Badge>
+          )}
           <span className="cc-sub">{o.source === 'account' ? `added by ${o.by}` : o.source === 'plugin' ? `plugin ${o.plugin}` : 'tokens file'}</span>
-          {o.source === 'account' && <button className="op-token" disabled={busy} onClick={() => reset(o)}>New token</button>}
-          {o.source === 'account' && o.name !== me && <button className="op-remove" disabled={busy} onClick={() => remove(o)}>Remove</button>}
+          {o.source === 'account' && (
+            <Button size="sm" className="op-token" disabled={busy} onClick={() => reset(o)}>
+              New token
+            </Button>
+          )}
+          {o.source === 'account' && o.name !== me && (
+            <Button size="sm" variant="danger" className="op-remove" disabled={busy} onClick={() => remove(o)}>
+              Remove
+            </Button>
+          )}
         </div>
       ))}
       {issued && (
         <div className="pl-token">
-          <div>Token for <b>{issued.name}</b>. Shown only now: send it to them privately. They paste it at the login screen
-            (or into ~/.config/droneos/client.json for the CLI).</div>
+          <div>
+            Token for <b>{issued.name}</b>. Shown only now: send it to them privately. They paste it at the login screen
+            (or into ~/.config/droneos/client.json for the CLI).
+          </div>
           <code>{issued.token}</code>
-          <button onClick={() => setIssued(null)}>Done</button>
+          <Button size="sm" onClick={() => setIssued(null)}>Done</Button>
         </div>
       )}
       <div className="op-add">
-        <input className="op-name" placeholder="name" value={name} onChange={e => setName(e.target.value.toLowerCase())} />
-        <select className="op-newrole" value={role} onChange={e => setRole(e.target.value)}>{ROLES.map(r => <option key={r} value={r}>{r}</option>)}</select>
-        <button className="op-do-add" disabled={busy || name.trim().length < 2} onClick={add}>Add operator</button>
+        <input
+          type="text"
+          className="ui-input op-name"
+          placeholder="operator name"
+          value={name}
+          onChange={e => setName(e.target.value.toLowerCase())}
+        />
+        <select className="ui-select op-newrole" value={role} onChange={e => setRole(e.target.value)}>
+          {ROLES.map(r => <option key={r} value={r}>{r}</option>)}
+        </select>
+        <Button
+          size="sm"
+          variant="primary"
+          className="op-do-add"
+          disabled={busy || name.trim().length < 2}
+          disabledReason={name.trim().length < 2 ? 'Enter an operator name (at least 2 characters)' : busy ? 'Adding…' : undefined}
+          onClick={add}
+        >
+          Add operator
+        </Button>
       </div>
     </div>
   );

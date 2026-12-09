@@ -21,7 +21,9 @@ export type Shape = { id?: string; color?: string; label?: string } & (
   | { type: 'line'; points: Array<[number, number]>; closed?: boolean; dashed?: boolean }
   | ({ type: 'marker'; clickable?: boolean } & At)
   | ({ type: 'photo'; n: number } & At)
-  | { type: 'route'; points: Array<[number, number]>; editable?: boolean; kind?: 'draft' | 'active'; closed?: boolean });
+  | { type: 'route'; points: Array<[number, number]>; editable?: boolean; kind?: 'draft' | 'active'; closed?: boolean;
+      /** Text on each point instead of its number (e.g. "R1" for a backup landing spot). */
+      labels?: string[] });
 
 /** What a job hears back from the map: shape clicks/edits, and map clicks while it listens. */
 export interface MapHandlers {

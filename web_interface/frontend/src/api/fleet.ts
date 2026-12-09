@@ -65,23 +65,66 @@ export const onAuthChange = (fn: (ok: boolean) => void) => {
   return () => { authListeners.delete(fn); };
 };
 
-const authFailed = () => {
+const authFailed = (clearCookie = hasKey()) => {
   localStorage.removeItem(KEY_STORAGE);
   stopTelemetry();
+  if (clearCookie) clearSession();
   authListeners.forEach(fn => fn(false));
 };
 
-/** Check a key against the API; on success store it and return the operator name. */
+let activeSessionKey = '';
+let activeSessionPromise: Promise<void> | null = null;
+
+/** Create or refresh the HttpOnly camera session cookie for the active key. */
+export async function createSession(key: string): Promise<void> {
+  if (!key) return;
+  if (activeSessionKey === key && activeSessionPromise) {
+    return activeSessionPromise;
+  }
+  activeSessionKey = key;
+  activeSessionPromise = (async () => {
+    try {
+      const res = await fetch('/api/session', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + key },
+        credentials: 'same-origin',
+      });
+      if (!res.ok && activeSessionKey === key) {
+        activeSessionKey = '';
+        activeSessionPromise = null;
+      }
+    } catch {
+      if (activeSessionKey === key) {
+        activeSessionKey = '';
+        activeSessionPromise = null;
+      }
+    }
+  })();
+  return activeSessionPromise;
+}
+
+function clearSession(): void {
+  activeSessionKey = '';
+  activeSessionPromise = null;
+  fetch('/api/session', {
+    method: 'DELETE',
+    credentials: 'same-origin',
+  }).catch(() => {});
+}
+
+/** Check a key against the API; on success store it, establish the camera session, and return the operator name. */
 export async function login(key: string): Promise<string> {
   const res = await fetch('/api/v1/me', { headers: { Authorization: 'Bearer ' + key } });
   if (!res.ok) throw new FleetError(res.status, res.status === 401 ? 'Invalid key' : res.statusText);
+  const data = await res.json();
   localStorage.setItem(KEY_STORAGE, key);
+  await createSession(key);
   authListeners.forEach(fn => fn(true));
-  return (await res.json()).operator;
+  return data.operator;
 }
 
 export function logout() {
-  authFailed();
+  authFailed(true);
 }
 
 // -- HTTP ---------------------------------------------------------------------

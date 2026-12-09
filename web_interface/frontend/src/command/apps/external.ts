@@ -2,7 +2,7 @@
 //
 // A plugin's UI is one plain ES module (no build step needed) served by the plugin and reached
 // through the fleet API proxy: /api/v1/plugins/<id>/<ui path>. It gets React and the command
-// center's helpers from window.DroneOS (below) and default-exports:
+// center's helpers + shared UI components from window.DroneOS (below) and default-exports:
 //
 //   export default { Planner, Live, Report, overlay, status }
 //   Report gets { ctx, job }: one finished job of this plugin, opened from the Reports tab's jobs list
@@ -12,6 +12,7 @@
 // Built-in UIs ("ui": "builtin:<id>") stay in src/command/apps.
 import React from 'react';
 import { api, command, getKey } from '../../api/fleet';
+import { DroneOSUi } from '../../components/ui';
 import type { AppCtx, JobType } from './registry';
 
 export interface PluginInfo { id: string; name: string; version?: string | null; description?: string; ui?: string | null; operator?: string; source?: 'bundled' | 'installed' }
@@ -29,7 +30,15 @@ const blobUrl = (path: string): Promise<string> => {
   return blobs.get(path)!;
 };
 
-(window as any).DroneOS = { React, h: React.createElement, api, command, blobUrl, version: 1 };
+(window as any).DroneOS = {
+  React,
+  h: React.createElement,
+  api,
+  command,
+  blobUrl,
+  ui: DroneOSUi,
+  version: 2,
+};
 
 const Missing: React.FC<{ ctx: AppCtx }> = () => null;
 
@@ -39,6 +48,7 @@ export async function loadPluginUi(p: PluginInfo): Promise<JobType | null> {
   try {
     const path = p.ui.replace(/^\/+/, '');
     const res = await fetch(`/api/v1/plugins/${p.id}/${path}`, { headers: { Authorization: 'Bearer ' + getKey() } });
+    if (res.status === 502 || res.status === 503) return null;
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     const url = URL.createObjectURL(new Blob([await res.text()], { type: 'text/javascript' }));
     // Native import of the plugin's module (kept out of the bundler on purpose).

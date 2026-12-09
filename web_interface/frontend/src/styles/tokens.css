@@ -1,0 +1,284 @@
+/* ============================================================
+   DroneOS Web Interface v1 — Design Tokens & Bundled Fonts
+   Dark theme default + Light mode. Minimum font size: 12px.
+   Numbers that change in flight use tabular figures; mono only for values.
+   ============================================================ */
+
+@font-face {
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./fonts/geist-latin-ext.woff2") format("woff2");
+  unicode-range:
+    U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+    U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
+    U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./fonts/geist-latin.woff2") format("woff2");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("./fonts/jetbrains-mono-latin-ext.woff2") format("woff2");
+  unicode-range:
+    U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+    U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
+    U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("./fonts/jetbrains-mono-latin.woff2") format("woff2");
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* ---- Surfaces (Dark Default) ----
+     Map-first: the map is the canvas; panels float over it as glass. */
+  --bg-app: #05070a;
+  --bg-panel: rgba(9, 13, 19, 0.78);
+  --bg-panel-solid: #0b1017;
+  --bg-panel-header: transparent;
+  --bg-elevated: rgba(255, 255, 255, 0.04);
+  --bg-hover: rgba(255, 255, 255, 0.07);
+  --bg-active: rgba(255, 255, 255, 0.11);
+  --bg-input: rgba(255, 255, 255, 0.05);
+  --bg-hud: rgba(9, 13, 19, 0.78);
+  --bg-backdrop: rgba(3, 5, 8, 0.72);
+  --glass-blur: blur(16px) saturate(150%);
+
+  /* ---- Borders ---- */
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-default: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  /* ---- Text Hierarchy ---- */
+  --text-primary: #e7eef5;
+  --text-secondary: #b3bfcc;
+  --text-muted: #8a97a6;
+  --text-inverse: #05070a;
+
+  /* ---- Accent: selection, current step, primary action ---- */
+  --accent: #22d3ee;
+  --accent-hover: #67e8f9;
+  --accent-strong: #22d3ee;
+  --accent-subtle: rgba(34, 211, 238, 0.12);
+  --accent-border: rgba(34, 211, 238, 0.5);
+
+  /* ---- Semantic Status Colors (always word + color) ---- */
+  --status-ok: #34d399;
+  --status-ok-solid: #34d399;
+  --status-ok-bg: rgba(52, 211, 153, 0.13);
+  --status-ok-border: rgba(52, 211, 153, 0.4);
+
+  --status-warn: #fbbf24;
+  --status-warn-solid: #fbbf24;
+  --status-warn-bg: rgba(251, 191, 36, 0.12);
+  --status-warn-border: rgba(251, 191, 36, 0.4);
+
+  --status-danger: #f87171;
+  --status-danger-solid: #ef4444;
+  --status-danger-bg: rgba(248, 113, 113, 0.14);
+  --status-danger-border: rgba(248, 113, 113, 0.45);
+
+  --status-info: #22d3ee;
+  --status-info-bg: rgba(34, 211, 238, 0.13);
+  --status-info-border: rgba(34, 211, 238, 0.45);
+
+  --status-stale: #8a97a6;
+  --status-stale-bg: rgba(255, 255, 255, 0.06);
+  --status-stale-border: rgba(255, 255, 255, 0.2);
+
+  --status-ai: #a78bfa;
+  --status-ai-bg: rgba(167, 139, 250, 0.14);
+  --status-ai-border: rgba(167, 139, 250, 0.45);
+
+  --status-offline: #64748b;
+  --status-offline-bg: rgba(100, 116, 139, 0.16);
+  --status-offline-border: rgba(100, 116, 139, 0.45);
+
+  /* ---- Typography (min 12px; product UI, 1.15 scale) ---- */
+  --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --text-2xs: 12px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 18px;
+  --text-xl: 22px;
+
+  --leading-tight: 1.25;
+  --leading-normal: 1.45;
+
+  /* ---- Spacing Scale ---- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --gutter: 16px; /* gap between floating panels and the viewport edge */
+
+  /* ---- Radii: panels 14, cards/controls 10, chips 8, tags 6 ---- */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 9999px;
+
+  /* ---- Elevation: one soft offset shadow, no border+halo stacking ---- */
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.4);
+  --shadow-lg: 0 12px 40px rgba(0, 0, 0, 0.5);
+  --focus-ring: 0 0 0 2px #05070a, 0 0 0 4px var(--accent);
+
+  /* ---- Motion ---- */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 150ms;
+  --dur: 220ms;
+
+  /* Legacy alias mappings */
+  --background: var(--bg-app);
+  --foreground: var(--text-primary);
+  --card: var(--bg-panel);
+  --card-foreground: var(--text-primary);
+  --primary: var(--accent);
+  --primary-foreground: var(--text-inverse);
+  --secondary: var(--bg-elevated);
+  --secondary-foreground: var(--text-primary);
+  --muted: var(--text-muted);
+  --muted-foreground: var(--text-secondary);
+  --border: var(--border-default);
+  --input: var(--bg-input);
+  --ring: var(--accent);
+  --success: var(--status-ok);
+  --warning: var(--status-warn);
+  --danger: var(--status-danger);
+  --radius: var(--radius-md);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg-panel-solid: #ffffff;
+  --glass-blur: blur(14px) saturate(140%);
+  --focus-ring: 0 0 0 2px #ffffff, 0 0 0 4px var(--accent);
+
+  --bg-app: #f1f5f9;
+  --bg-panel: #ffffff;
+  --bg-panel-header: #f8fafc;
+  --bg-elevated: #f1f5f9;
+  --bg-hover: #e2e8f0;
+  --bg-active: #cbd5e1;
+  --bg-input: #ffffff;
+  --bg-hud: rgba(255, 255, 255, 0.92);
+  --bg-backdrop: rgba(15, 23, 42, 0.55);
+
+  --border-subtle: #e2e8f0;
+  --border-default: #cbd5e1;
+  --border-strong: #94a3b8;
+
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --text-inverse: #ffffff;
+
+  --accent: #0284c7;
+  --accent-hover: #0369a1;
+  --accent-strong: #0284c7;
+  --accent-subtle: #e0f2fe;
+  --accent-border: #38bdf8;
+
+  --status-ok: #15803d;
+  --status-ok-solid: #16a34a;
+  --status-ok-bg: #dcfce7;
+  --status-ok-border: #86efac;
+
+  --status-warn: #b45309;
+  --status-warn-solid: #d97706;
+  --status-warn-bg: #fef3c7;
+  --status-warn-border: #fcd34d;
+
+  --status-danger: #b91c1c;
+  --status-danger-solid: #dc2626;
+  --status-danger-bg: #fee2e2;
+  --status-danger-border: #fca5a5;
+
+  --status-info: #0369a1;
+  --status-info-bg: #e0f2fe;
+  --status-info-border: #7dd3fc;
+
+  --status-stale: #475569;
+  --status-stale-bg: #f1f5f9;
+  --status-stale-border: #94a3b8;
+
+  --status-ai: #6d28d9;
+  --status-ai-bg: #ede9fe;
+  --status-ai-border: #c4b5fd;
+
+  --status-offline: #64748b;
+  --status-offline-bg: #f1f5f9;
+  --status-offline-border: #cbd5e1;
+
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.08);
+  --shadow-md: 0 4px 14px rgba(15, 23, 42, 0.12);
+  --shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.18);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: var(--leading-normal);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.tabular-nums,
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+::selection { background: rgba(34, 211, 238, 0.35); color: #fff; }
+html { accent-color: var(--accent); caret-color: var(--accent); }
+* { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }
+body { font-variant-numeric: tabular-nums; }
