@@ -26,8 +26,9 @@ services:
       - /app/node_modules
       - ${HOME}/.config/droneos/fleet_api_tokens.json:/run/secrets/fleet_api_tokens.json:ro
     environment:
-      # No key screen: the browser is logged in as this operator (Tailscale-only dev setup)
+      # Auto-login for peers matching AUTO_LOGIN_ALLOW_CIDRS (empty = loopback only)
       - AUTO_LOGIN_OPERATOR=${AUTO_LOGIN_OPERATOR:-}
+      - AUTO_LOGIN_ALLOW_CIDRS=${AUTO_LOGIN_ALLOW_CIDRS:-}
       - FLEET_API_TOKENS=/run/secrets/fleet_api_tokens.json
     working_dir: /app
     # Build the UI from source on start (dist/ isn't in git), then serve it.

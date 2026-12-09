@@ -1,8 +1,9 @@
-// Dev tab: the plugins the fleet API has, install one while everything runs, remove one.
+// Admin panel: the plugins the fleet API has, install one while everything runs, remove one.
 // Installing returns the plugin's own operator token once; the plugin's service needs it.
 import React, { useState } from 'react';
 import { api } from '../api/fleet';
 import type { PluginInfo } from './apps/external';
+import { Badge, Button, EmptyState, Section } from '../components/ui';
 
 const EXAMPLE = `{
   "id": "spot",
@@ -42,35 +43,49 @@ const PluginAdmin: React.FC<{ plugins: PluginInfo[]; reload: () => void; note: (
 
   return (
     <div className="mn-block pl-admin">
-      <div className="mn-title">Plugins <span className="cc-sub">job types; install or remove without restarting anything</span></div>
+      <div className="mn-title">
+        <Section className="v1-rail-heading">Plugins</Section>
+        <span className="cc-sub">job types; install or remove without restarting</span>
+      </div>
       {plugins.map(p => (
         <div key={p.id} className="pl-row" data-plugin={p.id}>
           <span className="pl-name">{p.name}</span>
-          <span className="cc-sub">{p.id}{p.version ? ' ' + p.version : ''} · {p.source === 'installed' ? 'installed' : 'bundled'}</span>
-          {p.source === 'installed'
-            ? <button className="pl-remove" disabled={busy} onClick={() => remove(p)}>Remove</button>
-            : <span className="cc-sub pl-fixed" title="A folder in the plugins dir: add or delete the folder">folder</span>}
+          <span className="cc-sub mono">{p.id}{p.version ? ' ' + p.version : ''}</span>
+          <Badge tone={p.source === 'installed' ? 'accent' : 'neutral'}>
+            {p.source === 'installed' ? 'INSTALLED' : 'BUNDLED'}
+          </Badge>
+          {p.source === 'installed' ? (
+            <Button size="sm" variant="danger" className="pl-remove" disabled={busy} onClick={() => remove(p)}>
+              Remove
+            </Button>
+          ) : (
+            <span className="cc-sub pl-fixed" title="A folder in the plugins dir: add or delete the folder">folder</span>
+          )}
         </div>
       ))}
-      {!plugins.length && <div className="cc-empty">No plugins</div>}
+      {!plugins.length && <EmptyState title="No plugins registered" />}
       {issued && (
         <div className="pl-token">
-          <div>Token for <b>{issued.id}</b> (flies as <b>{issued.operator}</b>). Shown only now: put it in the plugin's config.</div>
+          <div>Token for <b className="mono">{issued.id}</b> (flies as <b className="mono">{issued.operator}</b>). Shown only now: put it in the plugin&apos;s config.</div>
           <code>{issued.token}</code>
-          <button onClick={() => { navigator.clipboard?.writeText(issued.token).catch(() => {}); }}>Copy</button>
-          <button onClick={() => setIssued(null)}>Done</button>
+          <div className="pl-actions">
+            <Button size="sm" onClick={() => { navigator.clipboard?.writeText(issued.token).catch(() => {}); }}>Copy</Button>
+            <Button size="sm" onClick={() => setIssued(null)}>Done</Button>
+          </div>
         </div>
       )}
       {open ? (
         <div className="pl-install">
-          <div className="cc-hint">Paste the plugin's manifest (droneos-plugin.json). Same id again = update.</div>
+          <div className="cc-hint">Paste the plugin&apos;s manifest (droneos-plugin.json). Same id again = update.</div>
           <textarea className="pl-manifest" value={text} onChange={e => setText(e.target.value)} rows={9} spellCheck={false} />
           <div className="pl-actions">
-            <button className="pl-do-install" disabled={busy} onClick={install}>Install</button>
-            <button disabled={busy} onClick={() => setOpen(false)}>Cancel</button>
+            <Button size="sm" variant="primary" className="pl-do-install" disabled={busy} onClick={install}>Install</Button>
+            <Button size="sm" disabled={busy} onClick={() => setOpen(false)}>Cancel</Button>
           </div>
         </div>
-      ) : <button className="pl-open" onClick={() => setOpen(true)}>Install a plugin…</button>}
+      ) : (
+        <Button size="sm" className="pl-open" onClick={() => setOpen(true)}>Install a plugin…</Button>
+      )}
     </div>
   );
 };

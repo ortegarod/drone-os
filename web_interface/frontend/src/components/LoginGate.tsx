@@ -1,8 +1,10 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { hasKey, login, logout, onAuthChange, startTelemetry, api } from '../api/fleet';
+import { createSession, getKey, hasKey, login, onAuthChange, startTelemetry, api } from '../api/fleet';
+import { Button, StatusDot } from './ui';
 
 const OperatorContext = createContext('');
 const RoleContext = createContext('');
+
 /** Name of the logged-in operator. */
 export const useOperator = () => useContext(OperatorContext);
 /** Their role: admin, pilot or viewer. */
@@ -12,27 +14,45 @@ export const useRole = () => useContext(RoleContext);
 const LoginGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [operator, setOperator] = useState<string | null>(null);
   const [role, setRole] = useState('');
+
   useEffect(() => {
-    if (operator) api<{ role?: string }>('GET', '/me').then(r => setRole(r.role || '')).catch(() => setRole(''));
-    else setRole('');
+    if (operator) {
+      api<{ role?: string }>('GET', '/me')
+        .then(r => setRole(r.role || ''))
+        .catch(() => setRole(''));
+    } else {
+      setRole('');
+    }
   }, [operator]);
+
   const [checking, setChecking] = useState(true);
   const [key, setKey] = useState('');
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    const off = onAuthChange(ok => { if (!ok) setOperator(null); });
+    const off = onAuthChange(ok => {
+      if (!ok) setOperator(null);
+    });
     if (hasKey()) {
-      api<{ operator: string }>('GET', '/me')
-        .then(r => { setOperator(r.operator); startTelemetry(); })
+      const storedKey = getKey();
+      api<{ operator: string; role?: string }>('GET', '/me')
+        .then(async r => {
+          await createSession(storedKey);
+          setOperator(r.operator);
+          if (r.role) setRole(r.role);
+          startTelemetry();
+        })
         .catch(() => setOperator(null))
         .finally(() => setChecking(false));
     } else {
-      // No key yet: the server may log us in by itself (dev setup on Tailscale).
       fetch('/api/auto-login')
         .then(r => (r.ok ? r.json() : Promise.reject()))
         .then(d => login(d.key))
-        .then(name => { setOperator(name); startTelemetry(); })
+        .then(name => {
+          setOperator(name);
+          startTelemetry();
+        })
         .catch(() => setOperator(null))
         .finally(() => setChecking(false));
     }
@@ -42,27 +62,56 @@ const LoginGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setSubmitting(true);
     try {
       setOperator(await login(key.trim()));
       setKey('');
       startTelemetry();
     } catch (err: any) {
       setError(err?.message || 'Login failed');
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  if (checking) return <div className="login-screen"><div className="login-box">Connecting…</div></div>;
+  if (checking) {
+    return (
+      <div className="login-screen">
+        <div className="login-box">
+          <div className="login-title">DRONEOS WEB INTERFACE</div>
+          <div className="cc-hint">
+            <StatusDot tone="busy" pulse /> Authenticating with Fleet API…
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!operator) {
     return (
       <div className="login-screen">
         <form className="login-box" onSubmit={submit}>
-          <div className="login-title">DRONEOS COMMAND CENTER</div>
-          <label htmlFor="operator-key">Operator key</label>
-          <input id="operator-key" type="password" autoComplete="current-password" value={key}
-                 onChange={e => setKey(e.target.value)} autoFocus />
-          <button type="submit" disabled={!key.trim()}>Log in</button>
-          {error && <div className="login-error">{error}</div>}
+          <div className="login-title">DRONEOS WEB INTERFACE</div>
+          <label htmlFor="operator-key">Operator API Key</label>
+          <input
+            id="operator-key"
+            type="password"
+            autoComplete="current-password"
+            placeholder="Paste operator key…"
+            value={key}
+            onChange={e => setKey(e.target.value)}
+            autoFocus
+          />
+          <Button
+            type="submit"
+            variant="primary"
+            wide
+            disabled={!key.trim() || submitting}
+            disabledReason={!key.trim() ? 'Enter your operator API key first' : submitting ? 'Signing in…' : undefined}
+          >
+            {submitting ? 'Signing in…' : 'Log in'}
+          </Button>
+          {error && <div className="login-error" role="alert">{error}</div>}
         </form>
       </div>
     );
@@ -71,9 +120,6 @@ const LoginGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   return (
     <OperatorContext.Provider value={operator}>
       <RoleContext.Provider value={role}>
-        <div className="operator-badge" title={role === 'viewer' ? 'Viewer: you can watch, not fly' : 'Logged in operator'}>
-          {operator}{role ? <span className={`role role-${role}`}>{role}</span> : null} <button onClick={logout}>log out</button>
-        </div>
         {children}
       </RoleContext.Provider>
     </OperatorContext.Provider>
