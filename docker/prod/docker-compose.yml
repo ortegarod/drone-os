@@ -75,6 +75,42 @@ services:
       # "-p", "mav_sys_id:=3"               # Unique MAVLink System ID
     ]
 
+  # --- PX4 External Mode Service ("PATROL") ---
+  # Runs drone_patrol (PX4 external mode + mode executor) so missions fly the same PATROL mode as simulation.
+  # drone_name and px4_namespace must match the drone_core service above.
+  patrol:
+    build:
+      context: ../..
+      dockerfile: docker/prod/drone_core.Dockerfile
+      args:
+        DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
+    container_name: patrol_node
+    network_mode: "host"
+    ipc: "host"
+    restart: unless-stopped
+    environment:
+      # Set the ROS 2 DDS implementation (ensure it matches your setup)
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      # Increase ROS log verbosity
+      - ROS_LOG_SEVERITY_THRESHOLD=debug
+      # DDS Domain ID (must match across all containers)
+      - ROS_DOMAIN_ID=0
+      # DDS Discovery settings - Use ROS_DISCOVERY_SERVER for discovery server
+      - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
+      # Whitelist specific interface for Fast-RTPS
+      - FASTRTPS_WHITELIST_INTERFACES=tailscale0
+    depends_on:
+      - micro_agent
+      - drone_core
+    command: [
+      "ros2", "run", "drone_patrol", "patrol_node",
+      "--ros-args",
+      # NOTE: drone_name and px4_namespace must match the drone_core service.
+      "-r", "__node:=drone1_patrol",
+      "-p", "drone_name:=drone1",
+      "-p", "px4_namespace:=/fmu/"
+    ]
+
   # --- Local MAVLink Router / Hub (/dev/pixhawk-usb) ---
   # Multiplexes Pixhawk USB MAVLink (/dev/pixhawk-usb -> /dev/ttyACM0) onto dedicated
   # localhost UDP ports so geofence_loader (14540), flight_spooler / param helper (14541),
