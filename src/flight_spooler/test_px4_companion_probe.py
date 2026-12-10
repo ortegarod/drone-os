@@ -79,7 +79,7 @@ def test_payload_full_contract(tmp_path):
     assert p["px4_git_sha"] == "99c40407ff"
     assert p["px4_link_ok"] is True
     assert list(p["px4_params"].keys()) == list(pcp.CONTRACT_PARAMS)
-    assert len(p["px4_params"]) == 26
+    assert len(p["px4_params"]) == 32
     assert "UNRELATED" not in p["px4_params"] and "SDLOG_MODE" not in p["px4_params"]
     assert p["com_arm_odid"] == 1
     assert p["onboard_logger_ok"] is True
@@ -207,7 +207,7 @@ def test_stale_link_nulls_params_and_logger_and_reconnect_rereads_params(tmp_pat
     assert fresh["onboard_logger_ok"] is True
     assert fresh["com_arm_odid"] == 1
     assert fresh["px4_sdlog_mode"] == 0
-    assert len(fresh["px4_params"]) == 26
+    assert len(fresh["px4_params"]) == 32
 
     # Advance past LINK_STALE_S -> poll_once immediately emits stale state even before next_pub!
     clk.t += pcp.LINK_STALE_S + 1.0
@@ -256,6 +256,24 @@ def test_contract_params_covers_all_bvlos_release_pinned_params():
     # Guard the assertion itself: an unprobed pinned key would be flagged
     drift_check = sorted(set({**pinned, "UNPROBED_TEST_PARAM": 1}) - set(pcp.CONTRACT_PARAMS))
     assert drift_check == ["UNPROBED_TEST_PARAM"]
+
+
+def test_contract_params_includes_fence_margin_motion_limits(tmp_path):
+    expected = (
+        "MPC_XY_VEL_MAX",
+        "MPC_ACC_HOR",
+        "MPC_JERK_AUTO",
+        "MPC_Z_VEL_MAX_UP",
+        "MPC_ACC_DOWN_MAX",
+        "GF_PREDICT",
+    )
+    assert len(pcp.CONTRACT_PARAMS) == 32
+    for name in expected:
+        assert name in pcp.CONTRACT_PARAMS
+    st = pcp.CompanionState(str(tmp_path), clock=Clock())
+    st.handle(Msg("PARAM_VALUE", param_id="GF_PREDICT", param_value=_int_as_float(0), param_type=6))
+    st.handle(Msg("PARAM_VALUE", param_id="MPC_XY_VEL_MAX", param_value=8.0, param_type=9))
+    assert st.payload()["px4_params"] == {"MPC_XY_VEL_MAX": 8.0, "GF_PREDICT": 0}
 
 
 def test_cmake_git_version_tracks_commits_and_dirty_tree(tmp_path):

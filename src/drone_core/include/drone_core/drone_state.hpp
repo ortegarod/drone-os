@@ -268,7 +268,7 @@ private:
     uint8_t last_mc_result_{255};
     uint64_t last_mc_px4_us_{0};
     int64_t triplet_rx_ns_{0};
-    void update_home();
+    void update_home(double lat, double lon, float alt, bool valid);
 
     // --- State Variables (Atomic for thread safety) ---
     std::atomic<NavState> current_nav_state_{NavState::UNKNOWN};
@@ -278,32 +278,32 @@ private:
     std::atomic<LandingState> current_landing_state_{LandingState::UNKNOWN};
     std::atomic<PositionFixState> current_pos_fix_state_{PositionFixState::UNKNOWN};
     std::atomic<ArmingState> current_arming_state_{ArmingState::UNKNOWN};
-    // Store validity flags from messages atomically as well
-    std::atomic<bool> lat_lon_valid_{false};
-    std::atomic<bool> alt_valid_{false};
-    std::atomic<bool> xy_valid_{false};
-    std::atomic<bool> z_valid_{false};
-    std::atomic<bool> v_xy_valid_{false};
-    std::atomic<bool> v_z_valid_{false};
     std::atomic<bool> heading_good_for_control_{false};
-
-    // --- Latest Data (Protected by mutex for consistent access if needed, though atomic loads might suffice for simple types) ---
-    // Consider using a mutex if returning complex structs or needing transactional reads
-    mutable std::mutex data_mutex_; // Protects access to non-atomic latest data
-    double latest_lat_{0.0};
-    double latest_lon_{0.0};
-    float latest_alt_{0.0f};
     std::atomic<float> latest_eph_{0.0f};
     std::atomic<float> latest_epv_{0.0f};
     std::atomic<bool> latest_dead_reckoning_{false};
+    std::atomic<float> latest_compass_heading_{NAN}; // Compass heading in degrees (0-360, 0=North)
+
+    // Guards global position (latest_lat_/lon_/alt_), local position and velocity
+    // (latest_local_x_..vz_), local heading (latest_local_yaw_), and their validity flags
+    // (lat_lon_valid_, alt_valid_, xy_valid_, z_valid_, v_xy_valid_, v_z_valid_).
+    mutable std::mutex data_mutex_;
+    double latest_lat_{0.0};
+    double latest_lon_{0.0};
+    float latest_alt_{0.0f};
+    bool lat_lon_valid_{false};
+    bool alt_valid_{false};
     float latest_local_x_{0.0f};
     float latest_local_y_{0.0f};
     float latest_local_z_{0.0f};
     float latest_local_vx_{0.0f};
     float latest_local_vy_{0.0f};
     float latest_local_vz_{0.0f};
-    float latest_local_yaw_{NAN}; // Added member for yaw (heading)
-    std::atomic<float> latest_compass_heading_{NAN}; // Compass heading in degrees (0-360, 0=North)
+    float latest_local_yaw_{NAN};
+    bool xy_valid_{false};
+    bool z_valid_{false};
+    bool v_xy_valid_{false};
+    bool v_z_valid_{false};
 
     // --- Telemetry Data ---
     mutable std::mutex battery_mutex_;

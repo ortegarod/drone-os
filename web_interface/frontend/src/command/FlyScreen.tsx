@@ -73,6 +73,7 @@ interface FlyScreenProps {
   appCtx: AppCtx;
   busy: boolean;
   run: (label: string, fn: () => Promise<{ message?: string }>) => Promise<boolean>;
+  killPending?: boolean;
   onKill: (drone: string) => void;
   onNotify: (msg: string, ok: boolean) => void;
 }
@@ -133,6 +134,7 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
   appCtx,
   busy,
   run,
+  killPending = false,
   onKill,
   onNotify,
 }) => {
@@ -432,6 +434,15 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
     (!activeJob && !patrol?.running && !patrol?.paused ? 'No active mission running' : undefined);
   const rtlReason = commonGuard || (!d?.armed ? `${selected} is on the ground` : undefined);
   const landReason = commonGuard || (!d?.armed ? `${selected} is disarmed` : undefined);
+
+  // Emergency stop availability: independent of control ownership and busy state
+  const killReason = !selected
+    ? 'Select a drone first'
+    : !d?.online
+    ? `${selected} is offline: no telemetry, the fleet API won't send commands`
+    : !d.armed
+    ? `${selected} is disarmed: motors are already stopped`
+    : undefined;
 
   const segTotal =
     patrol && (patrol.running || patrol.paused)
@@ -940,15 +951,19 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
 
             <div className="v1-emergency-zone">
               <span className="v1-kill-hint">
-                Press and hold <span className="mono">2 s</span>
+                {killPending
+                  ? 'Waiting for PX4…'
+                  : killReason ?? 'Cuts all motors now. If flying, the drone falls. Hold 2 s'}
               </span>
               <HoldKillButton
                 drone={selected}
                 holdMs={2000}
                 label="EMERGENCY STOP"
-                disabled={!selected}
-                disabledReason={!selected ? 'Select a drone first' : undefined}
-                onConfirm={() => selected && onKill(selected)}
+                disabled={!!killReason}
+                disabledReason={killReason}
+                onConfirm={() => {
+                  if (!killReason && selected) onKill(selected);
+                }}
               />
             </div>
           </>

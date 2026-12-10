@@ -371,6 +371,12 @@ export interface RecordedSessionCall {
   authorization: string;
 }
 
+export interface CommandResponseOverride {
+  status: number;
+  body: unknown;
+  delayMs?: number;
+}
+
 export interface MockFleetController {
   requests: RecordedRequest[];
   commands: RecordedCommand[];
@@ -382,6 +388,7 @@ export interface MockFleetController {
   pushTelemetry: () => void;
   updateDrone: (name: string, patch: DronePatch) => void;
   setTelemetryFrozen: (name: string, frozen: boolean) => void;
+  setCommandResponse: (cmd: string, response: CommandResponseOverride | null) => void;
   queuePreflightOnce: (name: string, response: PreflightData | 'error') => void;
   pushAlert: (opts?: { drone?: string; kind?: 'geofence' | 'battery' | 'link_lost'; message?: string }) => void;
   /** Add an entry to GET /log (newest first), stamped now unless time is given. */
@@ -448,6 +455,7 @@ export async function installMockFleet(
   const wsClients = new Set<WebSocketRoute>();
   const frozenTelemetry = new Set<string>();
   const preflightQueue: Record<string, Array<PreflightData | 'error'>> = {};
+  const commandResponses: Record<string, CommandResponseOverride> = {};
 
   const bumpStamps = () => {
     stampSec += 1;
@@ -859,6 +867,25 @@ export async function installMockFleet(
       // Direct flight command: POST /drones/{name}/{cmd}
       if (method === 'POST' && sub) {
         commands.push({ drone: droneName, command: sub, args: body, method, path: apiPath });
+        const override = commandResponses[sub];
+        if (override) {
+          if (override.delayMs && override.delayMs > 0) {
+            await new Promise(resolve => setTimeout(resolve, override.delayMs));
+          }
+          if (override.status >= 200 && override.status < 300) {
+            const resBody = override.body as Record<string, any> | null | undefined;
+            log.unshift({
+              time: new Date().toISOString(),
+              operator,
+              drone: droneName,
+              command: sub,
+              args: body,
+              ok: Boolean(resBody?.ok),
+              message: typeof resBody?.message === 'string' ? resBody.message : `${sub} accepted`,
+            });
+          }
+          return json(override.status, override.body);
+        }
         log.unshift({
           time: new Date().toISOString(),
           operator,
@@ -910,6 +937,10 @@ export async function installMockFleet(
     setTelemetryFrozen: (name: string, frozen: boolean) => {
       if (frozen) frozenTelemetry.add(name);
       else frozenTelemetry.delete(name);
+    },
+    setCommandResponse: (cmd: string, response: CommandResponseOverride | null) => {
+      if (response == null) delete commandResponses[cmd];
+      else commandResponses[cmd] = response;
     },
     queuePreflightOnce: (name: string, response: PreflightData | 'error') => {
       if (!preflightQueue[name]) preflightQueue[name] = [];

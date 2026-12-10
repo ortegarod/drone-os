@@ -920,6 +920,587 @@ TEST(CapabilitiesTruthTest, SerializeParamsMapQuotesNonJsonNumbersAndEscapesStri
     EXPECT_NE(out.find("\"VALID_BOOL\":true"), std::string::npos) << out;
 }
 
+// T1: Armed vehicle -> /kill sends 400 (param1=0, param2=21196), PX4 ACCEPTED + DISARMED -> "Motors stopped".
+TEST(EmergencyStopTruthTest, ArmedKillAcceptedAndDisarmedStopsMotors) {
+    ScopedTempDir tmp;
+    ::setenv("DRONEOS_PX4_PARAMS_DIR", tmp.path().c_str(), 1);
+
+    auto node = std::make_shared<rclcpp::Node>("test_kill_t1_node");
+    auto px4_node = std::make_shared<rclcpp::Node>("test_kill_t1_px4");
+
+    std::mutex mu;
+    std::vector<px4_msgs::msg::VehicleCommand> cmds;
+    auto cmd_srv = px4_node->create_service<px4_msgs::srv::VehicleCommand>(
+        "/d_kill_t1_px4/fmu/vehicle_command",
+        [&](const std::shared_ptr<px4_msgs::srv::VehicleCommand::Request> req,
+            std::shared_ptr<px4_msgs::srv::VehicleCommand::Response> res) {
+            std::lock_guard<std::mutex> lock(mu);
+            cmds.push_back(req->request);
+            res->reply.command = req->request.command;
+            res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+        });
+    auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
+        "/d_kill_t1_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+    auto kill_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t1/kill");
+
+    DroneController ctrl(node.get(), "d_kill_t1", "/d_kill_t1_px4/fmu/", 1);
+
+    px4_msgs::msg::VehicleStatus vs{};
+    vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+    vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+    status_pub->publish(vs);
+
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return ctrl.get_arming_state() == ArmingState::ARMED && kill_cli->service_is_ready();
+    }, 800ms));
+    spin_nodes_until({node, px4_node}, [&]() { return false; }, 100ms);
+
+    auto fut = kill_cli->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        std::lock_guard<std::mutex> lock(mu);
+        return cmds.size() >= 1u;
+    }));
+
+    // Publish DISARMED after the command arrives at PX4.
+    vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+    status_pub->publish(vs);
+
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return fut.wait_for(0s) == std::future_status::ready;
+    }));
+
+    const auto resp = fut.get();
+    EXPECT_TRUE(resp->success) << resp->message;
+    EXPECT_EQ(resp->message.rfind("Motors stopped", 0), 0u) << resp->message;
+
+    std::lock_guard<std::mutex> lock(mu);
+    ASSERT_EQ(cmds.size(), 1u);
+    EXPECT_EQ(cmds[0].command, 400u);
+    EXPECT_FLOAT_EQ(cmds[0].param1, 0.0f);
+    EXPECT_FLOAT_EQ(cmds[0].param2, 21196.0f);
+    EXPECT_TRUE(std::isnan(cmds[0].param3));
+    EXPECT_TRUE(std::isnan(cmds[0].param4));
+    EXPECT_TRUE(std::isnan(cmds[0].param5));
+    EXPECT_TRUE(std::isnan(cmds[0].param6));
+    EXPECT_TRUE(std::isnan(cmds[0].param7));
+}
+
+// T2: PX4 TEMPORARILY_REJECTED -> success=false, starts "Emergency stop NOT confirmed", contains "TEMPORARILY_REJECTED".
+TEST(EmergencyStopTruthTest, KillTemporarilyRejectedReportsNotConfirmed) {
+    ScopedTempDir tmp;
+    ::setenv("DRONEOS_PX4_PARAMS_DIR", tmp.path().c_str(), 1);
+
+    auto node = std::make_shared<rclcpp::Node>("test_kill_t2_node");
+    auto px4_node = std::make_shared<rclcpp::Node>("test_kill_t2_px4");
+
+    std::mutex mu;
+    std::vector<px4_msgs::msg::VehicleCommand> cmds;
+    auto cmd_srv = px4_node->create_service<px4_msgs::srv::VehicleCommand>(
+        "/d_kill_t2_px4/fmu/vehicle_command",
+        [&](const std::shared_ptr<px4_msgs::srv::VehicleCommand::Request> req,
+            std::shared_ptr<px4_msgs::srv::VehicleCommand::Response> res) {
+            std::lock_guard<std::mutex> lock(mu);
+            cmds.push_back(req->request);
+            res->reply.command = req->request.command;
+            res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_TEMPORARILY_REJECTED;
+        });
+    auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
+        "/d_kill_t2_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+    auto kill_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t2/kill");
+
+    DroneController ctrl(node.get(), "d_kill_t2", "/d_kill_t2_px4/fmu/", 1);
+
+    px4_msgs::msg::VehicleStatus vs{};
+    vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+    vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+    status_pub->publish(vs);
+
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return ctrl.get_arming_state() == ArmingState::ARMED && kill_cli->service_is_ready();
+    }, 800ms));
+    spin_nodes_until({node, px4_node}, [&]() { return false; }, 100ms);
+
+    auto fut = kill_cli->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return fut.wait_for(0s) == std::future_status::ready;
+    }));
+
+    const auto resp = fut.get();
+    EXPECT_FALSE(resp->success) << resp->message;
+    EXPECT_EQ(resp->message.rfind("Emergency stop NOT confirmed", 0), 0u) << resp->message;
+    EXPECT_NE(resp->message.find("TEMPORARILY_REJECTED"), std::string::npos) << resp->message;
+}
+
+// T3: PX4 ACCEPTED but vehicle_status stays ARMED -> success=false after ~1.0 s (between 0.9 s and 2.0 s after ack).
+TEST(EmergencyStopTruthTest, KillAcceptedButStaysArmedTimesOutAfterOneSecond) {
+    ScopedTempDir tmp;
+    ::setenv("DRONEOS_PX4_PARAMS_DIR", tmp.path().c_str(), 1);
+
+    auto node = std::make_shared<rclcpp::Node>("test_kill_t3_node");
+    auto px4_node = std::make_shared<rclcpp::Node>("test_kill_t3_px4");
+
+    std::mutex mu;
+    std::chrono::steady_clock::time_point ack_time{};
+    bool ack_sent = false;
+    auto cmd_srv = px4_node->create_service<px4_msgs::srv::VehicleCommand>(
+        "/d_kill_t3_px4/fmu/vehicle_command",
+        [&](const std::shared_ptr<px4_msgs::srv::VehicleCommand::Request> req,
+            std::shared_ptr<px4_msgs::srv::VehicleCommand::Response> res) {
+            std::lock_guard<std::mutex> lock(mu);
+            res->reply.command = req->request.command;
+            res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+            ack_time = std::chrono::steady_clock::now();
+            ack_sent = true;
+        });
+    auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
+        "/d_kill_t3_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+    auto kill_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t3/kill");
+
+    DroneController ctrl(node.get(), "d_kill_t3", "/d_kill_t3_px4/fmu/", 1);
+
+    px4_msgs::msg::VehicleStatus vs{};
+    vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+    vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+    status_pub->publish(vs);
+
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return ctrl.get_arming_state() == ArmingState::ARMED && kill_cli->service_is_ready();
+    }, 800ms));
+    spin_nodes_until({node, px4_node}, [&]() { return false; }, 100ms);
+
+    std::chrono::steady_clock::time_point reply_time{};
+    bool got_reply = false;
+    std_srvs::srv::Trigger::Response resp_copy;
+    kill_cli->async_send_request(
+        std::make_shared<std_srvs::srv::Trigger::Request>(),
+        [&](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture future) {
+            const auto r = future.get();
+            std::lock_guard<std::mutex> lock(mu);
+            reply_time = std::chrono::steady_clock::now();
+            resp_copy = *r;
+            got_reply = true;
+        });
+
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        std::lock_guard<std::mutex> lock(mu);
+        return got_reply;
+    }, 3000ms));
+
+    std::lock_guard<std::mutex> lock(mu);
+    ASSERT_TRUE(ack_sent);
+    const double dt_s = std::chrono::duration<double>(reply_time - ack_time).count();
+    EXPECT_FALSE(resp_copy.success) << resp_copy.message;
+    EXPECT_EQ(resp_copy.message.rfind("Emergency stop NOT confirmed", 0), 0u) << resp_copy.message;
+    EXPECT_NE(resp_copy.message.find("ARMED"), std::string::npos) << resp_copy.message;
+    EXPECT_NE(resp_copy.message.find("after 1.0 s"), std::string::npos) << resp_copy.message;
+    EXPECT_GE(dt_s, 0.9);
+    EXPECT_LE(dt_s, 2.0);
+}
+
+// T4: No PX4 vehicle_command service -> success=false, starts "Emergency stop NOT sent", 0 commands.
+TEST(EmergencyStopTruthTest, KillWithoutPx4ServiceReportsNotSent) {
+    ScopedTempDir tmp;
+    ::setenv("DRONEOS_PX4_PARAMS_DIR", tmp.path().c_str(), 1);
+
+    auto node = std::make_shared<rclcpp::Node>("test_kill_t4_node");
+    auto caller_node = std::make_shared<rclcpp::Node>("test_kill_t4_caller");
+    auto kill_cli = caller_node->create_client<std_srvs::srv::Trigger>("/d_kill_t4/kill");
+
+    DroneController ctrl(node.get(), "d_kill_t4", "/d_kill_t4_px4/fmu/", 1);
+
+    ASSERT_TRUE(spin_nodes_until({node, caller_node}, [&]() {
+        return kill_cli->service_is_ready();
+    }, 800ms));
+
+    auto fut = kill_cli->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+    ASSERT_TRUE(spin_nodes_until({node, caller_node}, [&]() {
+        return fut.wait_for(0s) == std::future_status::ready;
+    }));
+
+    const auto resp = fut.get();
+    EXPECT_FALSE(resp->success) << resp->message;
+    EXPECT_EQ(resp->message.rfind("Emergency stop NOT sent", 0), 0u) << resp->message;
+}
+
+// T5: Already DISARMED before /kill, PX4 ACCEPTED -> success=true, starts "Already disarmed".
+TEST(EmergencyStopTruthTest, KillWhenAlreadyDisarmedReportsAlreadyDisarmed) {
+    ScopedTempDir tmp;
+    ::setenv("DRONEOS_PX4_PARAMS_DIR", tmp.path().c_str(), 1);
+
+    auto node = std::make_shared<rclcpp::Node>("test_kill_t5_node");
+    auto px4_node = std::make_shared<rclcpp::Node>("test_kill_t5_px4");
+
+    std::mutex mu;
+    std::vector<px4_msgs::msg::VehicleCommand> cmds;
+    auto cmd_srv = px4_node->create_service<px4_msgs::srv::VehicleCommand>(
+        "/d_kill_t5_px4/fmu/vehicle_command",
+        [&](const std::shared_ptr<px4_msgs::srv::VehicleCommand::Request> req,
+            std::shared_ptr<px4_msgs::srv::VehicleCommand::Response> res) {
+            std::lock_guard<std::mutex> lock(mu);
+            cmds.push_back(req->request);
+            res->reply.command = req->request.command;
+            res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+        });
+    auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
+        "/d_kill_t5_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+    auto kill_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t5/kill");
+
+    DroneController ctrl(node.get(), "d_kill_t5", "/d_kill_t5_px4/fmu/", 1);
+
+    px4_msgs::msg::VehicleStatus vs{};
+    vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+    vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+    status_pub->publish(vs);
+
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return ctrl.get_arming_state() == ArmingState::DISARMED && kill_cli->service_is_ready();
+    }, 800ms));
+    spin_nodes_until({node, px4_node}, [&]() { return false; }, 100ms);
+
+    auto fut = kill_cli->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return fut.wait_for(0s) == std::future_status::ready;
+    }));
+
+    const auto resp = fut.get();
+    EXPECT_TRUE(resp->success) << resp->message;
+    EXPECT_EQ(resp->message.rfind("Already disarmed", 0), 0u) << resp->message;
+
+    std::lock_guard<std::mutex> lock(mu);
+    ASSERT_EQ(cmds.size(), 1u);
+    EXPECT_EQ(cmds[0].command, 400u);
+    EXPECT_FLOAT_EQ(cmds[0].param1, 0.0f);
+    EXPECT_FLOAT_EQ(cmds[0].param2, 21196.0f);
+}
+
+// T6: First command in flight (deferred reply), /arm queued behind it, then /kill called ->
+// /arm is cancelled and never sent to PX4, /kill goes out right after the first command, normal sends work after.
+TEST(EmergencyStopTruthTest, KillJumpsQueueAndCancelsQueuedCommands) {
+    ScopedTempDir tmp;
+    ::setenv("DRONEOS_PX4_PARAMS_DIR", tmp.path().c_str(), 1);
+
+    auto node = std::make_shared<rclcpp::Node>("test_kill_t6_node");
+    auto px4_node = std::make_shared<rclcpp::Node>("test_kill_t6_px4");
+
+    std::mutex mu;
+    std::vector<px4_msgs::msg::VehicleCommand> cmds;
+    std::shared_ptr<rclcpp::Service<px4_msgs::srv::VehicleCommand>> deferred_srv;
+    std::shared_ptr<rmw_request_id_t> deferred_hdr;
+    uint32_t deferred_cmd = 0;
+    bool hold_first = true;
+
+    auto cmd_srv = px4_node->create_service<px4_msgs::srv::VehicleCommand>(
+        "/d_kill_t6_px4/fmu/vehicle_command",
+        [&](std::shared_ptr<rclcpp::Service<px4_msgs::srv::VehicleCommand>> srv,
+            const std::shared_ptr<rmw_request_id_t> header,
+            const std::shared_ptr<px4_msgs::srv::VehicleCommand::Request> req) {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                cmds.push_back(req->request);
+                if (hold_first) {
+                    hold_first = false;
+                    deferred_srv = srv;
+                    deferred_hdr = header;
+                    deferred_cmd = req->request.command;
+                    return;
+                }
+            }
+            px4_msgs::srv::VehicleCommand::Response res;
+            res.reply.command = req->request.command;
+            res.reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+            srv->send_response(*header, res);
+        });
+    auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
+        "/d_kill_t6_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+    auto land_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t6/land");
+    auto arm_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t6/arm");
+    auto kill_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t6/kill");
+    auto disarm_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t6/disarm");
+
+    DroneController ctrl(node.get(), "d_kill_t6", "/d_kill_t6_px4/fmu/", 1);
+
+    px4_msgs::msg::VehicleStatus vs{};
+    vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+    vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+    status_pub->publish(vs);
+
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return ctrl.get_arming_state() == ArmingState::ARMED &&
+               land_cli->service_is_ready() && arm_cli->service_is_ready() &&
+               kill_cli->service_is_ready() && disarm_cli->service_is_ready();
+    }, 800ms));
+    spin_nodes_until({node, px4_node}, [&]() { return false; }, 100ms);
+
+    LogCapture logs;
+
+    // 1. Send /land -> in flight at fake PX4 (reply deferred).
+    auto land_fut = land_cli->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        std::lock_guard<std::mutex> lock(mu);
+        return cmds.size() == 1u;
+    }));
+
+    // 2. Send /arm -> queued behind /land in DroneAgent.
+    auto arm_fut = arm_cli->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+    spin_nodes_until({node, px4_node}, [&]() {
+        for (const auto& e : logs.snapshot()) {
+            if (e.message.find("queued behind pending command") != std::string::npos ||
+                e.message.find("Command 400") != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }, 150ms);
+    spin_nodes_until({node, px4_node}, [&]() { return false; }, 50ms);
+
+    // 3. Send /kill -> cancels queued /arm and places force-disarm at queue head.
+    auto kill_fut = kill_cli->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return arm_fut.wait_for(0s) == std::future_status::ready;
+    }));
+
+    const auto arm_resp = arm_fut.get();
+    EXPECT_FALSE(arm_resp->success) << arm_resp->message;
+    EXPECT_NE(arm_resp->message.find("cancelled"), std::string::npos) << arm_resp->message;
+
+    // 4. Release the deferred first reply -> /kill goes next, /arm never arrives.
+    {
+        std::shared_ptr<rclcpp::Service<px4_msgs::srv::VehicleCommand>> srv;
+        std::shared_ptr<rmw_request_id_t> hdr;
+        uint32_t c = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            srv = deferred_srv;
+            hdr = deferred_hdr;
+            c = deferred_cmd;
+        }
+        ASSERT_NE(srv, nullptr);
+        px4_msgs::srv::VehicleCommand::Response res;
+        res.reply.command = c;
+        res.reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+        srv->send_response(*hdr, res);
+    }
+
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        std::lock_guard<std::mutex> lock(mu);
+        return cmds.size() >= 2u;
+    }));
+
+    vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+    status_pub->publish(vs);
+
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return land_fut.wait_for(0s) == std::future_status::ready &&
+               kill_fut.wait_for(0s) == std::future_status::ready;
+    }));
+
+    const auto land_resp = land_fut.get();
+    const auto kill_resp = kill_fut.get();
+    EXPECT_TRUE(land_resp->success) << land_resp->message;
+    EXPECT_TRUE(kill_resp->success) << kill_resp->message;
+    EXPECT_EQ(kill_resp->message.rfind("Motors stopped", 0), 0u) << kill_resp->message;
+
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        ASSERT_EQ(cmds.size(), 2u);
+        EXPECT_EQ(cmds[0].command, px4_msgs::msg::VehicleCommand::VEHICLE_CMD_NAV_LAND);
+        EXPECT_EQ(cmds[1].command, 400u);
+        EXPECT_FLOAT_EQ(cmds[1].param1, 0.0f);
+        EXPECT_FLOAT_EQ(cmds[1].param2, 21196.0f);
+    }
+
+    int cancel_warns = 0;
+    for (const auto& e : logs.snapshot()) {
+        if (e.severity >= RCUTILS_LOG_SEVERITY_WARN && e.message.find("cancelled") != std::string::npos) {
+            ++cancel_warns;
+        }
+    }
+    EXPECT_EQ(cancel_warns, 1);
+
+    // 5. Normal sends after /kill behave as before.
+    auto disarm_fut = disarm_cli->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return disarm_fut.wait_for(0s) == std::future_status::ready;
+    }));
+    const auto disarm_resp = disarm_fut.get();
+    EXPECT_TRUE(disarm_resp->success) << disarm_resp->message;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        ASSERT_EQ(cmds.size(), 3u);
+        EXPECT_EQ(cmds[2].command, 400u);
+        EXPECT_FLOAT_EQ(cmds[2].param1, 0.0f);
+        EXPECT_FLOAT_EQ(cmds[2].param2, 0.0f);
+    }
+}
+
+// Direct DroneAgent + /kill edge cases: sendVehicleCommand / sendVehicleCommandFull get result 6 (CANCELLED),
+// cancel callbacks run outside mutex_ (re-entrant enqueue succeeds behind emergency cmd), and /kill confirms
+// "no ack; effect confirmed from vehicle_status" when PX4 drops the ack but disarms.
+TEST(EmergencyStopTruthTest, PlainCallbacksGetCancelledAndNoAckDisarmEffectConfirmed) {
+    // Part A: DroneAgent cancel callbacks for sendVehicleCommand / sendVehicleCommandFull + re-entrancy.
+    {
+        auto agent_node = std::make_shared<rclcpp::Node>("test_agent_emerg_node");
+        auto px4_node = std::make_shared<rclcpp::Node>("test_agent_emerg_px4");
+
+        std::mutex mu;
+        std::vector<uint32_t> rx_cmds;
+        std::shared_ptr<rclcpp::Service<px4_msgs::srv::VehicleCommand>> deferred_srv;
+        std::shared_ptr<rmw_request_id_t> deferred_hdr;
+        uint32_t deferred_cmd = 0;
+        bool hold_first = true;
+
+        auto cmd_srv = px4_node->create_service<px4_msgs::srv::VehicleCommand>(
+            "/d_ag_px4/fmu/vehicle_command",
+            [&](std::shared_ptr<rclcpp::Service<px4_msgs::srv::VehicleCommand>> srv,
+                const std::shared_ptr<rmw_request_id_t> header,
+                const std::shared_ptr<px4_msgs::srv::VehicleCommand::Request> req) {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    rx_cmds.push_back(req->request.command);
+                    if (hold_first) {
+                        hold_first = false;
+                        deferred_srv = srv;
+                        deferred_hdr = header;
+                        deferred_cmd = req->request.command;
+                        return;
+                    }
+                }
+                px4_msgs::srv::VehicleCommand::Response res;
+                res.reply.command = req->request.command;
+                res.reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+                srv->send_response(*header, res);
+            });
+
+        DroneAgent agent(agent_node.get(), "/d_ag_px4/fmu/", "d_ag", 1);
+        ASSERT_TRUE(spin_nodes_until({agent_node, px4_node}, [&]() { return agent.is_service_ready(); }, 800ms));
+
+        uint8_t in_flight_res = 255;
+        agent.sendVehicleCommand(px4_msgs::msg::VehicleCommand::VEHICLE_CMD_NAV_LAND, 0.0f, 0.0f,
+                                 [&](uint8_t r) {
+                                     std::lock_guard<std::mutex> lock(mu);
+                                     in_flight_res = r;
+                                 });
+        ASSERT_TRUE(spin_nodes_until({agent_node, px4_node}, [&]() {
+            std::lock_guard<std::mutex> lock(mu);
+            return rx_cmds.size() == 1u;
+        }));
+
+        uint8_t plain_res = 255;
+        uint8_t full_res = 255;
+        uint8_t after_res = 255;
+        DroneAgent::Ack cmd_ack{};
+        bool got_cmd_ack = false;
+
+        // Queued plain command whose cancel callback re-entrantly enqueues a normal follow-up command.
+        agent.sendVehicleCommand(px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE, 1.0f, 3.0f,
+                                 [&](uint8_t r) {
+                                     plain_res = r;
+                                     agent.sendVehicleCommand(
+                                         px4_msgs::msg::VehicleCommand::VEHICLE_CMD_NAV_RETURN_TO_LAUNCH, 0.0f, 0.0f,
+                                         [&](uint8_t r2) {
+                                             std::lock_guard<std::mutex> lock(mu);
+                                             after_res = r2;
+                                         });
+                                 });
+        agent.sendVehicleCommandFull(px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_ORBIT, 10.0f, 2.0f, 0.0f, NAN,
+                                     0.0, 0.0, 10.0f, [&](uint8_t r) { full_res = r; });
+        agent.sendCommand(px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0f, 0.0f, NAN, NAN,
+                          NAN, NAN, NAN, [&](const DroneAgent::Ack& a) {
+                              cmd_ack = a;
+                              got_cmd_ack = true;
+                          });
+
+        DroneAgent::Ack emerg_ack{};
+        bool got_emerg = false;
+        agent.sendCommand(px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 0.0f, 21196.0f, NAN, NAN,
+                          NAN, NAN, NAN,
+                          [&](const DroneAgent::Ack& a) {
+                              std::lock_guard<std::mutex> lock(mu);
+                              emerg_ack = a;
+                              got_emerg = true;
+                          },
+                          /*emergency=*/true);
+
+        EXPECT_EQ(plain_res, 6u);
+        EXPECT_EQ(full_res, 6u);
+        ASSERT_TRUE(got_cmd_ack);
+        EXPECT_FALSE(cmd_ack.replied);
+        EXPECT_FALSE(cmd_ack.accepted());
+        EXPECT_EQ(DroneAgent::describe(cmd_ack), "ARM_DISARM cancelled: emergency stop sent first (never sent to PX4)");
+
+        {
+            px4_msgs::srv::VehicleCommand::Response res;
+            res.reply.command = deferred_cmd;
+            res.reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+            deferred_srv->send_response(*deferred_hdr, res);
+        }
+
+        ASSERT_TRUE(spin_nodes_until({agent_node, px4_node}, [&]() {
+            std::lock_guard<std::mutex> lock(mu);
+            return got_emerg && after_res == 0u;
+        }));
+
+        std::lock_guard<std::mutex> lock(mu);
+        EXPECT_EQ(in_flight_res, 0u);
+        EXPECT_TRUE(emerg_ack.accepted());
+        ASSERT_EQ(rx_cmds.size(), 3u);
+        EXPECT_EQ(rx_cmds[0], px4_msgs::msg::VehicleCommand::VEHICLE_CMD_NAV_LAND);
+        EXPECT_EQ(rx_cmds[1], px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM);
+        EXPECT_EQ(rx_cmds[2], px4_msgs::msg::VehicleCommand::VEHICLE_CMD_NAV_RETURN_TO_LAUNCH);
+    }
+
+    // Part B: /kill when PX4 drops the ack but vehicle_status becomes DISARMED -> effect_seen confirms disarm.
+    {
+        ScopedTempDir tmp;
+        ::setenv("DRONEOS_PX4_PARAMS_DIR", tmp.path().c_str(), 1);
+
+        auto node = std::make_shared<rclcpp::Node>("test_kill_noack_node");
+        auto px4_node = std::make_shared<rclcpp::Node>("test_kill_noack_px4");
+
+        std::mutex mu;
+        bool got_req = false;
+        auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
+            "/d_kill_noack_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        auto cmd_srv = px4_node->create_service<px4_msgs::srv::VehicleCommand>(
+            "/d_kill_noack_px4/fmu/vehicle_command",
+            [&](std::shared_ptr<rclcpp::Service<px4_msgs::srv::VehicleCommand>> /*srv*/,
+                const std::shared_ptr<rmw_request_id_t> /*header*/,
+                const std::shared_ptr<px4_msgs::srv::VehicleCommand::Request> /*req*/) {
+                px4_msgs::msg::VehicleStatus disarmed{};
+                disarmed.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+                disarmed.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+                status_pub->publish(disarmed);
+                std::lock_guard<std::mutex> lock(mu);
+                got_req = true;
+                // Intentionally drop reply to trigger DroneAgent's 1.5 s timeout + effect_checker.
+            });
+        auto kill_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_noack/kill");
+
+        DroneController ctrl(node.get(), "d_kill_noack", "/d_kill_noack_px4/fmu/", 1);
+
+        px4_msgs::msg::VehicleStatus vs{};
+        vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+        vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+        status_pub->publish(vs);
+
+        ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+            return ctrl.get_arming_state() == ArmingState::ARMED && kill_cli->service_is_ready();
+        }, 800ms));
+        spin_nodes_until({node, px4_node}, [&]() { return false; }, 100ms);
+
+        auto fut = kill_cli->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+        ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+            return fut.wait_for(0s) == std::future_status::ready;
+        }, 3000ms));
+
+        const auto resp = fut.get();
+        EXPECT_TRUE(got_req);
+        EXPECT_TRUE(resp->success) << resp->message;
+        EXPECT_EQ(resp->message,
+                  "Motors stopped: PX4 disarmed d_kill_noack (no ack; effect confirmed from vehicle_status)");
+    }
+}
+
 int main(int argc, char** argv) {
     rclcpp::init(argc, argv);
     ::testing::InitGoogleTest(&argc, argv);

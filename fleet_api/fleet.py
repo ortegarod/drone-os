@@ -14,6 +14,7 @@ import time
 
 import roslibpy
 import flights as flightsmod
+import preflight as preflightmod
 
 log = logging.getLogger("fleet")
 
@@ -961,9 +962,10 @@ def cmd_return_home(fleet, name, args):
 
 
 def cmd_kill(fleet, name, args):
+    """Emergency stop: PX4 force-disarm via drone_core; the result is drone_core's PX4-confirmed reply."""
     _need(fleet, name)
     fleet.target_alt.pop(name, None)
-    return fleet.trigger(name, "flight_termination")
+    return fleet.trigger(name, "kill")
 
 
 def _alt_arg(args, default=None):
@@ -984,9 +986,23 @@ def cmd_takeoff(fleet, name, args):
     return f"taking off to {altitude:g} m"
 
 
+def _check_speed(speed, min_speed):
+    max_speed = preflightmod.max_speed_mps()
+    max_s = f"{max_speed:g}"
+    if speed < min_speed:
+        raise CommandError(f"speed must be {min_speed:g}-{max_s} m/s")
+    if speed > max_speed:
+        speed_s = f"{speed:g}"
+        if speed_s == max_s:
+            speed_s = repr(speed)
+        raise CommandError(
+            f"speed {speed_s} m/s is above the {max_s} m/s limit the fence margin is built for (MPC_XY_VEL_MAX)"
+        )
+
+
 def cmd_goto(fleet, name, args):
     """Fly to `north`/`east` m from home (PX4 reposition; holds there).
-    Optional: `altitude` m above home (default: keep), `speed` m/s (1-10), `heading` degrees."""
+    Optional: `altitude` m above home (default: keep), `speed` m/s (1 to release `MPC_XY_VEL_MAX`), `heading` degrees."""
     try:
         north, east = float(args["north"]), float(args["east"])
     except (KeyError, TypeError, ValueError):
@@ -995,9 +1011,17 @@ def cmd_goto(fleet, name, args):
     if state.get("arming_state") != "ARMED":
         raise CommandError(f"{name} is not flying; take off first")
     altitude = _alt_arg(args, fleet.target_alt.get(name))
-    speed = float(args.get("speed") or 0.0)
-    if speed and not 1.0 <= speed <= 10.0:
-        raise CommandError("speed must be 1-10 m/s")
+    raw_speed = args.get("speed")
+    try:
+        if isinstance(raw_speed, bool):
+            raise TypeError("bool speed")
+        speed = float(raw_speed) if raw_speed is not None else 0.0
+    except (TypeError, ValueError):
+        raise CommandError("goto needs numeric speed")
+    if not math.isfinite(speed):
+        raise CommandError("goto needs numeric speed")
+    if speed:
+        _check_speed(speed, 1.0)
     heading = float(args["heading"]) % 360 if args.get("heading") is not None else -1.0
     r = fleet.call(name, "goto_location", "drone_interfaces/srv/GotoLocation",
                    {"frame": 1, "latitude": 0.0, "longitude": 0.0, "north": north, "east": east,
@@ -1016,18 +1040,21 @@ def cmd_hold(fleet, name, args):
 
 
 def cmd_orbit(fleet, name, args):
-    """Circle `north`/`east` (m from home) at `radius` m and `speed` m/s, nose to the centre.
+    """Circle `north`/`east` (m from home) at `radius` m and `speed` m/s (0.5 to release `MPC_XY_VEL_MAX`), nose to the centre.
     Optional: `altitude`, `clockwise` (default true), `face_center` (default true). Stop with hold/home/land."""
     try:
+        if any(isinstance(args.get(k), bool) for k in ("north", "east", "radius", "speed")):
+            raise TypeError("bool")
         north, east = float(args["north"]), float(args["east"])
         radius = float(args.get("radius", 20.0))
         speed = float(args.get("speed", 3.0))
     except (KeyError, TypeError, ValueError):
         raise CommandError("orbit needs numeric north, east, radius and speed")
+    if not all(math.isfinite(x) for x in (north, east, radius, speed)):
+        raise CommandError("orbit needs numeric north, east, radius and speed")
     if not 2.0 <= radius <= 300.0:
         raise CommandError("radius must be 2-300 m")
-    if not 0.5 <= speed <= 10.0:
-        raise CommandError("speed must be 0.5-10 m/s")
+    _check_speed(speed, 0.5)
     state, _ = _need(fleet, name)
     if state.get("arming_state") != "ARMED":
         raise CommandError(f"{name} is not flying; take off first")
@@ -1052,7 +1079,7 @@ def _wait_for(fleet, name, done, timeout, what):
 
 
 def cmd_patrol(fleet, name, args):
-    """Fly `route` ([[north, east], ...]) `loops` times at `altitude`, then return home and land.
+    """Fly `route` ([[north, east], ...]) `loops` times at `altitude` (optional `speed` m/s, 1 to release `MPC_XY_VEL_MAX`), then return home and land.
 
     Runs ONBOARD in drone_core: once started it finishes even if this API, the VPS or the
     link goes away. Takes off first if needed. Abort with land or return_home.
@@ -1065,6 +1092,8 @@ def cmd_patrol(fleet, name, args):
     if not 1 <= len(route) <= 100:
         raise CommandError("route needs 1 to 100 points")
     try:
+        if isinstance(args.get("speed"), bool):
+            raise TypeError("bool")
         altitude = float(args.get("altitude", 15.0))
         loops = int(args.get("loops", 1))
         hold = float(args.get("hold", 0.0))
@@ -1072,9 +1101,11 @@ def cmd_patrol(fleet, name, args):
         speed = float(args["speed"]) if args.get("speed") is not None else None
     except (TypeError, ValueError):
         raise CommandError("altitude, loops, hold, radius and speed must be numbers")
-    # PX4 caps Goto at MPC_XY_CRUISE (10 on our drones), which is also the RTL speed.
-    if speed is not None and not 1.0 <= speed <= 10.0:
-        raise CommandError("speed must be 1-10 m/s")
+    if speed is not None and not math.isfinite(speed):
+        raise CommandError("altitude, loops, hold, radius and speed must be numbers")
+    # Top speed comes from MPC_XY_VEL_MAX in the release manifest (PX4 truncates MPC_XY_CRUISE above it).
+    if speed is not None:
+        _check_speed(speed, 1.0)
     if not 2.0 <= altitude <= 120.0:
         raise CommandError("altitude must be between 2 and 120 m")
     if not 1 <= loops <= 50 or len(route) * loops > 500:

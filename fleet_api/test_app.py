@@ -27,6 +27,8 @@ class FakeFleet:
         }
         self.online = {"drone1": True, "drone2": True}
         self.fail = set()
+        self.fail_messages = {}
+        self.trigger_messages = {}
         self.target_alt = {}
 
     def names(self):
@@ -38,8 +40,8 @@ class FakeFleet:
         return dict(self.states[name]), self.online[name], 0.0
 
     def trigger(self, name, service):
-        if service in self.fail:
-            raise fleetmod.CommandError(f"{service}: rejected")
+        if service in self.fail or service in self.fail_messages:
+            raise fleetmod.CommandError(f"{service}: {self.fail_messages.get(service, 'rejected')}")
         self.calls.append((name, service))
         if service == "set_offboard":
             self.states[name]["nav_state"] = "OFFBOARD"
@@ -52,7 +54,7 @@ class FakeFleet:
             self.states[name].update(nav_state="AUTO_LAND", target_type="LAND")
         elif service == "return_to_launch":
             self.states[name]["nav_state"] = "AUTO_RTL"
-        return "ok"
+        return self.trigger_messages.get(service, "ok")
 
     def call(self, name, service, service_type, args=None):
         if service in self.fail:
@@ -980,16 +982,17 @@ def _square(half, cn=0.0, ce=0.0):
 
 def test_geofence_checks_points_paths_and_height(tmp_path):
     g = geomod.Geofence(tmp_path / "f.json")
-    g.set({"inclusion": _square(50), "exclusions": [_square(5, 20, 0)], "max_altitude_m": 40}, "alice")
+    # 130 m half-width boundary -> 98 m flight area; exclusion at N=42 grows by ~32.7 m to N~4.3..79.7 (clear of Home and N=88)
+    g.set({"inclusion": _square(130), "exclusions": [_square(5, 42, 0)], "max_altitude_m": 48}, "alice")
     assert (tmp_path / "f.json").stat().st_mode & 0o777 == 0o600
     home = SITE
-    g.check(home, [(30, 30)], [((0, 0), (30, 30))], 30)                       # fine
+    g.check(home, [(0, 45)], [((0, 0), (0, 45))], 30)                         # fine
     for pts, legs, alt, why in [
-            ([(60, 0)], [], None, "outside the geofence"),
-            ([(48.5, 0)], [], None, "edge"),
-            ([(20, 0)], [], None, "no-fly"),
-            ([(40, 0)], [((0, 0), (40, 0))], None, "no-fly area of the geofence (on the way"),
-            ([], [], 45, "above the geofence"),
+            ([(110, 0)], [], None, "outside the flight area"),
+            ([(96.5, 0)], [], None, "edge"),
+            ([(42, 0)], [], None, "no-fly"),
+            ([(88, 0)], [((0, 0), (88, 0))], None, "no-fly area of the geofence (on the way"),
+            ([], [], 45, "above the flight area"),
     ]:
         try:
             g.check(home, pts, legs, alt)
@@ -997,10 +1000,10 @@ def test_geofence_checks_points_paths_and_height(tmp_path):
         except geomod.FenceError as e:
             assert why in str(e), (why, str(e))
     # a drone elsewhere (another site) isn't bound by it
-    g.check((48.0, 9.0), [(60, 0)], [], 100)
+    g.check((48.0, 9.0), [(110, 0)], [], 100)
     assert g.applies(SITE) and not g.applies((48.0, 9.0))
     # survives a restart
-    assert geomod.Geofence(tmp_path / "f.json").get()["max_altitude_m"] == 40
+    assert geomod.Geofence(tmp_path / "f.json").get()["max_altitude_m"] == 48
 
 
 def test_geofence_validation():
@@ -1033,7 +1036,7 @@ def test_api_geofence_refuses_commands_outside(env):
     pushed = []
     f.publish_geofence = lambda n, m: pushed.append((n, m))
     f.geofence_status = lambda n: None
-    body = {"inclusion": _square(50), "max_altitude_m": 40}
+    body = {"inclusion": _square(80), "max_altitude_m": 48}
     assert c.put("/api/v1/geofence", json=body, headers=R).status_code == 403     # pilots can't
     # alice is a pilot in this fixture; the rest runs on an app where she's an admin
     import app as appmod2
@@ -1050,7 +1053,7 @@ def test_api_geofence_refuses_commands_outside(env):
     # drone2 is flying at home: inside is fine, outside / too high / takeoff too high are refused
     assert c.post("/api/v1/drones/drone2/goto", json={"north": 20, "east": 10}, headers=R).status_code == 200
     r = c.post("/api/v1/drones/drone2/goto", json={"north": 80, "east": 0}, headers=R)
-    assert r.status_code == 422 and "outside the geofence" in r.json()["detail"]
+    assert r.status_code == 422 and "outside the flight area" in r.json()["detail"]
     assert "above" in c.post("/api/v1/drones/drone2/goto", json={"north": 1, "east": 1, "altitude": 60}, headers=R).json()["detail"]
     assert c.post("/api/v1/drones/drone1/takeoff", json={"altitude": 60}, headers=R).status_code == 422
     assert c.post("/api/v1/drones/drone2/orbit", json={"north": 40, "east": 0, "radius": 20}, headers=R).status_code == 422
@@ -1208,29 +1211,29 @@ def test_get_drone_reports_full_sensor_gps_health(env):
 
 
 def test_geofence_rally_points_and_cruise_floor_validation(tmp_path):
-    r_ok = _ll(-10.0, 25.0)
+    r_ok = _ll(-20.0, 40.0)
     f = geomod.validate(
         {
-            "inclusion": _square(50),
-            "exclusions": [_square(6, 20, 0)],
+            "inclusion": _square(100),
+            "exclusions": [_square(6, 42, 0)],
             "max_altitude_m": 50,
             "min_cruise_altitude_m": 25,
             "rally_points": [{"name": "R1", "lat": r_ok[0], "lon": r_ok[1], "alt_m": 0.0}],
         }
     )
     assert f["min_cruise_altitude_m"] == 25.0
-    assert f["rtl_return_alt_m"] == 30.0  # defaults to max(30, min_cruise_altitude_m) <= max_altitude_m
+    assert f["rtl_return_alt_m"] == 30.0  # defaults to max(30, min_cruise_altitude_m) <= flight-area ceiling - 5
     assert len(f["rally_points"]) == 1
     assert f["rally_points"][0]["name"] == "R1"
 
     # When min_cruise_altitude_m > 30, default rtl_return_alt_m rises to match it
-    f_high = geomod.validate({"inclusion": _square(50), "max_altitude_m": 50, "min_cruise_altitude_m": 35})
+    f_high = geomod.validate({"inclusion": _square(100), "max_altitude_m": 50, "min_cruise_altitude_m": 35})
     assert f_high["rtl_return_alt_m"] == 35.0
 
     # Legacy saved fence JSON without min_cruise_altitude_m / rally_points loads normalized defaults
     legacy_path = tmp_path / "legacy_fence.json"
     import json as _json
-    legacy_path.write_text(_json.dumps({"inclusion": _square(50), "exclusions": [], "max_altitude_m": 60, "by": "alice"}))
+    legacy_path.write_text(_json.dumps({"inclusion": _square(100), "exclusions": [], "max_altitude_m": 60, "by": "alice"}))
     gf = geomod.Geofence(legacy_path)
     loaded = gf.get()
     assert loaded["min_cruise_altitude_m"] == 0.0
@@ -1238,38 +1241,38 @@ def test_geofence_rally_points_and_cruise_floor_validation(tmp_path):
     assert loaded["rally_points"] == []
     assert loaded["by"] == "alice"
 
-    r_out = _ll(65.0, 0.0)
-    r_edge = _ll(48.5, 0.0)      # 1.5 m from 50 m edge (< MARGIN_M = 3 m)
-    r_in_exc = _ll(20.0, 0.0)    # inside exclusion centered at (20, 0)
-    r_near_exc = _ll(12.5, 0.0)  # 1.5 m from exclusion South edge at N=14 (< MARGIN_M = 3 m)
+    r_out = _ll(80.0, 0.0)
+    r_edge = _ll(-66.5, 0.0)     # ~1.5 m from -68 m flight-area edge (< MARGIN_M = 3 m)
+    r_in_exc = _ll(42.0, 0.0)    # inside exclusion centered at (42, 0)
+    r_near_exc = _ll(2.0, 0.0)   # ~1.3 m from grown exclusion South edge at N~3.3 (< MARGIN_M = 3 m)
 
     for bad, why in [
-        ({"inclusion": _square(50), "max_altitude_m": 50, "min_cruise_altitude_m": -5}, ">= 0"),
-        ({"inclusion": _square(50), "max_altitude_m": 50, "min_cruise_altitude_m": 50}, "below max_altitude_m"),
-        ({"inclusion": _square(50), "max_altitude_m": 50, "min_cruise_altitude_m": 25, "rtl_return_alt_m": 20}, ">= min_cruise_altitude_m"),
-        ({"inclusion": _square(50), "max_altitude_m": 50, "rtl_return_alt_m": 55}, "max_altitude_m"),
+        ({"inclusion": _square(100), "max_altitude_m": 50, "min_cruise_altitude_m": -5}, ">= 0"),
+        ({"inclusion": _square(100), "max_altitude_m": 50, "min_cruise_altitude_m": 50}, "below max_altitude_m"),
+        ({"inclusion": _square(100), "max_altitude_m": 50, "min_cruise_altitude_m": 25, "rtl_return_alt_m": 20}, ">= min_cruise_altitude_m"),
+        ({"inclusion": _square(100), "max_altitude_m": 50, "rtl_return_alt_m": 55}, "max_altitude_m"),
         (
-            {"inclusion": _square(50), "exclusions": [_square(6, 20, 0)], "rally_points": [{"name": "Out", "lat": r_out[0], "lon": r_out[1]}]},
-            "outside the geofence",
+            {"inclusion": _square(100), "exclusions": [_square(6, 42, 0)], "rally_points": [{"name": "Out", "lat": r_out[0], "lon": r_out[1]}]},
+            "outside the flight area",
         ),
         (
-            {"inclusion": _square(50), "exclusions": [_square(6, 20, 0)], "rally_points": [{"name": "Edge", "lat": r_edge[0], "lon": r_edge[1]}]},
-            "3 m of the geofence edge",
+            {"inclusion": _square(100), "exclusions": [_square(6, 42, 0)], "rally_points": [{"name": "Edge", "lat": r_edge[0], "lon": r_edge[1]}]},
+            "3 m of the flight area edge",
         ),
         (
-            {"inclusion": _square(50), "exclusions": [_square(6, 20, 0)], "rally_points": [{"name": "House", "lat": r_in_exc[0], "lon": r_in_exc[1]}]},
+            {"inclusion": _square(100), "exclusions": [_square(6, 42, 0)], "rally_points": [{"name": "House", "lat": r_in_exc[0], "lon": r_in_exc[1]}]},
             "inside exclusion 1",
         ),
         (
-            {"inclusion": _square(50), "exclusions": [_square(6, 20, 0)], "rally_points": [{"name": "Porch", "lat": r_near_exc[0], "lon": r_near_exc[1]}]},
+            {"inclusion": _square(100), "exclusions": [_square(6, 42, 0)], "rally_points": [{"name": "Porch", "lat": r_near_exc[0], "lon": r_near_exc[1]}]},
             "3 m of exclusion 1",
         ),
         (
             {
-                "inclusion": _square(50),
+                "inclusion": _square(100),
                 "rally_points": [
                     {"name": "R1", "lat": r_ok[0], "lon": r_ok[1]},
-                    {"name": "R1", "lat": _ll(-10.0, -25.0)[0], "lon": _ll(-10.0, -25.0)[1]},
+                    {"name": "R1", "lat": _ll(-20.0, -40.0)[0], "lon": _ll(-20.0, -40.0)[1]},
                 ],
             },
             "duplicate rally point name",
@@ -1285,14 +1288,14 @@ def test_geofence_validate_requires_rtl_climb_margin_below_ceiling():
     r_low = _ll(-30.0, 0.0)
 
     with pytest.raises(geomod.FenceError) as exc_direct:
-        geomod.validate({"inclusion": _square(50), "max_altitude_m": 50, "rtl_return_alt_m": 48})
+        geomod.validate({"inclusion": _square(90), "max_altitude_m": 58, "rtl_return_alt_m": 48})
     msg_direct = str(exc_direct.value)
     assert "48" in msg_direct and "50" in msg_direct and ("45" in msg_direct or "5" in msg_direct)
 
     with pytest.raises(geomod.FenceError) as exc_rally:
         geomod.validate({
-            "inclusion": _square(50),
-            "max_altitude_m": 50,
+            "inclusion": _square(90),
+            "max_altitude_m": 58,
             "rtl_return_alt_m": 40,
             "rally_points": [{"name": "HighSpot", "lat": r_spot[0], "lon": r_spot[1], "alt_m": 8.0}],
         })
@@ -1300,8 +1303,8 @@ def test_geofence_validate_requires_rtl_climb_margin_below_ceiling():
     assert "40" in msg_rally and "8" in msg_rally and "50" in msg_rally
 
     accepted = geomod.validate({
-        "inclusion": _square(50),
-        "max_altitude_m": 50,
+        "inclusion": _square(90),
+        "max_altitude_m": 58,
         "rtl_return_alt_m": 40,
         "rally_points": [
             {"name": "LevelSpot", "lat": r_spot[0], "lon": r_spot[1], "alt_m": 0.0},
@@ -1309,7 +1312,8 @@ def test_geofence_validate_requires_rtl_climb_margin_below_ceiling():
         ],
     })
     assert accepted["rtl_return_alt_m"] == 40.0
-    assert accepted["max_altitude_m"] == 50.0
+    assert accepted["max_altitude_m"] == 58.0
+    assert accepted["flight_area"]["max_altitude_m"] == 50.0
 
 
 def test_api_geofence_publishes_rally_points_enforces_cruise_floor_and_tracks_onboard_hash(env):
@@ -1353,10 +1357,10 @@ def test_api_geofence_publishes_rally_points_enforces_cruise_floor_and_tracks_on
     )
     c2 = TestClient(a)
 
-    r1_ll = _ll(5.0, -28.0)
+    r1_ll = _ll(-15.0, -30.0)
     body = {
-        "inclusion": _square(50),
-        "exclusions": [_square(5, 25, 20)],
+        "inclusion": _square(120),
+        "exclusions": [_square(5, 42, 35)],
         "max_altitude_m": 50,
         "min_cruise_altitude_m": 25,
         "rtl_return_alt_m": 30,
@@ -1370,6 +1374,7 @@ def test_api_geofence_publishes_rally_points_enforces_cruise_floor_and_tracks_on
     assert out["fence"]["min_cruise_altitude_m"] == 25.0
     assert out["fence"]["rtl_return_alt_m"] == 30.0
     assert len(out["fence"]["rally_points"]) == 1
+    expected_pts = len(out["fence"]["flight_area"]["inclusion"]) + sum(len(x) for x in out["fence"]["flight_area"]["exclusions"])
     for n in ("drone1", "drone2"):
         assert pushed[n]["fence"]["rally_points"][0]["name"] == "R1"
         assert pushed[n]["fence"]["rtl_return_alt_m"] == 30.0
@@ -1378,7 +1383,7 @@ def test_api_geofence_publishes_rally_points_enforces_cruise_floor_and_tracks_on
         assert d_st["applies"] is True
         assert d_st["onboard"] is True
         assert d_st["hash"] == d_st["configured_hash"]
-        assert d_st["points"] == 8
+        assert d_st["points"] == expected_pts
         assert d_st["rally_points"] == 1
         assert d_st["rtl_return_alt_m"] == 30.0
 
@@ -1417,7 +1422,7 @@ def test_geofence_change_refused_while_flying_or_home_in_no_fly(env):
                            control_path=c.app.state.log.path.parent / "c9.json", jobs_path=c.app.state.log.path.parent / "j9.json",
                            plugins=FakePlugins.manifests, plugin_call=f.plugins, geofence_path=c.app.state.log.path.parent / "fence9.json")
     c2 = TestClient(a)
-    body = {"inclusion": _square(50), "max_altitude_m": 40}
+    body = {"inclusion": _square(90), "max_altitude_m": 40}
     r = c2.put("/api/v1/geofence", json=body, headers=R)           # drone2 is ARMED in the fixture
     assert r.status_code == 409 and "drone2 is flying" in r.json()["detail"]
     f.states["drone2"]["arming_state"] = "DISARMED"
@@ -1693,6 +1698,8 @@ def test_live_flight_snapshots_takeoff_manifest_and_rally_points_into_bundle(tmp
                 "EKF2_HGT_REF": 1, "EKF2_BARO_CTRL": 1, "EKF2_BARO_NOISE": 15.0,
                 "EKF2_NOAID_TOUT": 5000000, "COM_ARM_WO_GPS": 0, "COM_POSCTL_NAVL": 1,
                 "COM_POS_FS_EPH": 5.0, "COM_POS_FS_DELAY": 1, "MPC_LAND_SPEED": 0.7,
+                "MPC_XY_VEL_MAX": 8.0, "MPC_ACC_HOR": 3.0, "MPC_JERK_AUTO": 4.0,
+                "MPC_Z_VEL_MAX_UP": 3.0, "MPC_ACC_DOWN_MAX": 3.0, "GF_PREDICT": 0,
                 "NAV_TRAFF_AVOID": 2,
             },
             "onboard_logger_ok": True,
@@ -1779,3 +1786,82 @@ def test_summarize_heading_unavailable_when_compass_heading_invalid():
     assert nan_hdg["position"]["heading"] is None
     valid_north = fleetmod.summarize("drone1", {"compass_heading": 0.0, "compass_heading_valid": True}, True, 0.0)
     assert valid_north["position"]["heading"] == 0.0
+
+
+def test_kill_calls_force_disarm_service(env):
+    f, c = env
+    f.target_alt["drone1"] = 15.0
+    r = c.post("/api/v1/drones/drone1/kill", headers=R)
+    assert r.status_code == 200, r.text
+    assert f.calls == [("drone1", "kill")]
+    assert "drone1" not in f.target_alt
+    f.online["drone1"] = False
+    assert c.post("/api/v1/drones/drone1/kill", headers=R).status_code == 422
+    with pytest.raises(fleetmod.CommandError, match="unknown drone"):
+        fleetmod.cmd_kill(f, "nope", {})
+
+
+def test_kill_failure_passes_px4_reason_and_keeps_active_job(env):
+    f, c = env
+    job = c.post("/api/v1/drones/drone1/job", json={"plugin": "patrol"}, headers=R).json()
+    msg = "Emergency stop NOT confirmed: PX4 TEMPORARILY_REJECTED VEHICLE_CMD_COMPONENT_ARM_DISARM"
+    f.fail_messages["kill"] = msg
+    r = c.post("/api/v1/drones/drone1/kill", headers=A)
+    assert r.status_code == 422
+    assert r.json()["detail"] == f"kill: {msg}"
+    entry = c.get("/api/v1/log?drone=drone1", headers=R).json()[0]
+    assert entry["command"] == "kill" and entry["ok"] is False and entry["message"] == f"kill: {msg}"
+    assert c.get("/api/v1/drones/drone1/job", headers=R).json()["id"] == job["id"]
+    assert c.get("/api/v1/drones/drone1", headers=R).json()["controller"] == "patrol"
+    assert not any(path.endswith("/stopped") for _, _, path, *_ in f.plugins.calls)
+
+
+def test_kill_success_returns_confirmed_message_and_ends_active_job(env):
+    f, c = env
+    job = c.post("/api/v1/drones/drone1/job", json={"plugin": "patrol"}, headers=R).json()
+    msg = "Motors stopped: PX4 disarmed drone1 (ACCEPTED)"
+    f.trigger_messages["kill"] = msg
+    r = c.post("/api/v1/drones/drone1/kill", headers=A)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True and body["message"] == msg
+    kill_entry = next(e for e in c.get("/api/v1/log?drone=drone1", headers=R).json() if e["command"] == "kill")
+    assert kill_entry["ok"] is True and kill_entry["message"] == msg
+    assert c.get("/api/v1/drones/drone1/job", headers=R).json() is None
+    ended = c.get("/api/v1/jobs?drone=drone1", headers=R).json()[0]
+    assert ended["id"] == job["id"] and ended["result"] == "stopped"
+
+
+def test_config_reports_manifest_max_speed(env):
+    _, c = env
+    cfg = c.get("/api/v1/config", headers=R)
+    assert cfg.status_code == 200
+    assert cfg.json()["max_speed_mps"] == 8
+
+
+def test_commands_enforce_manifest_max_speed(env):
+    f, c = env
+    expected_reason = "speed 9 m/s is above the 8 m/s limit the fence margin is built for (MPC_XY_VEL_MAX)"
+    for cmd, body in (
+        ("goto", {"north": 10, "east": 5, "speed": 9}),
+        ("orbit", {"north": 10, "east": 5, "radius": 20, "speed": 9}),
+        ("patrol", {"route": [[10, 0], [10, 10]], "altitude": 15, "speed": 9}),
+    ):
+        r_bad = c.post(f"/api/v1/drones/drone2/{cmd}", json=body, headers=R)
+        assert r_bad.status_code == 422, (cmd, r_bad.status_code, r_bad.text)
+        assert r_bad.json()["detail"] == expected_reason
+    r_eps = c.post("/api/v1/drones/drone2/goto", json={"north": 10, "east": 5, "speed": 8.0000004}, headers=R)
+    assert r_eps.status_code == 422
+    assert r_eps.json()["detail"] == "speed 8.0000004 m/s is above the 8 m/s limit the fence margin is built for (MPC_XY_VEL_MAX)"
+    assert f.calls == []
+
+    # Lower bounds stay unchanged
+    assert c.post("/api/v1/drones/drone2/goto", json={"north": 10, "east": 5, "speed": 0.5}, headers=R).status_code == 422
+    assert c.post("/api/v1/drones/drone2/orbit", json={"north": 10, "east": 5, "radius": 20, "speed": 0.4}, headers=R).status_code == 422
+    assert c.post("/api/v1/drones/drone2/orbit", json={"north": 10, "east": 5, "radius": 20, "speed": 0.5}, headers=R).status_code == 200
+    assert c.post("/api/v1/drones/drone2/patrol", json={"route": [[10, 0], [10, 10]], "altitude": 15, "speed": 0.5}, headers=R).status_code == 422
+
+    # Speed 8 m/s is accepted for goto, orbit and patrol
+    assert c.post("/api/v1/drones/drone2/goto", json={"north": 10, "east": 5, "speed": 8}, headers=R).status_code == 200
+    assert c.post("/api/v1/drones/drone2/orbit", json={"north": 10, "east": 5, "radius": 20, "speed": 8}, headers=R).status_code == 200
+    assert c.post("/api/v1/drones/drone2/patrol", json={"route": [[10, 0], [10, 10]], "altitude": 15, "speed": 8}, headers=R).status_code == 200

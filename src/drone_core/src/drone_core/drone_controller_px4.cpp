@@ -10,6 +10,7 @@
 #include "drone_core/drone_controller.hpp"
 #include <px4_msgs/msg/vehicle_command.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 using px4_msgs::msg::VehicleCommand;
@@ -24,6 +25,9 @@ constexpr float kOrbitSpeedDefault = 3.0f, kOrbitSpeedMax = 10.0f;              
 constexpr float kOrbitAccMax = 2.0f;                                                 // FlightTaskOrbit.hpp:74
 constexpr uint8_t kOrbitYawFaceCenter = 0, kOrbitYawTangent = 3;                     // msg/OrbitStatus.msg:2,5
 constexpr float kPx4MainModeAuto = 4.0f, kPx4SubModeLoiter = 3.0f;                   // commander/px4_custom_mode.h:48,60
+constexpr float kForceDisarmMagic = 21196.0f;                                        // MAVLink MAV_CMD_COMPONENT_ARM_DISARM param2 force value
+constexpr std::chrono::milliseconds kKillConfirmTimeout{1000};                       // Commander.cpp:1896-1898 vehicle_status publish interval (500 ms) x2
+constexpr std::chrono::milliseconds kKillPollInterval{25};                           // <= 50 ms vehicle_status arming_state poll
 
 double distance_m(double lat1, double lon1, double lat2, double lon2) {
     constexpr double R = 6371000.0;
@@ -51,10 +55,16 @@ std::string DroneController::ack_to_string(uint8_t result) {
 
 void DroneController::run_after(std::chrono::milliseconds delay, std::function<void()> fn) {
     auto holder = std::make_shared<rclcpp::TimerBase::SharedPtr>();
+    std::lock_guard<std::mutex> lock(timers_mutex_);
     *holder = node_->create_wall_timer(delay, [this, holder, fn]() {
-        (*holder)->cancel();
-        auto self = *holder;
-        oneshot_timers_.erase(std::remove(oneshot_timers_.begin(), oneshot_timers_.end(), self), oneshot_timers_.end());
+        {
+            std::lock_guard<std::mutex> tlock(timers_mutex_);
+            if (*holder) {
+                (*holder)->cancel();
+                auto self = *holder;
+                oneshot_timers_.erase(std::remove(oneshot_timers_.begin(), oneshot_timers_.end(), self), oneshot_timers_.end());
+            }
+        }
         fn();
     });
     oneshot_timers_.push_back(*holder);
@@ -373,5 +383,84 @@ void DroneController::create_ack_trigger_services() {
                     reply(false, DroneAgent::describe(ack));
                 });
         });
+    });
+    // Emergency stop: PX4 force-disarm (Commander.cpp:921-958, disarm() 625-651), confirmed from vehicle_status.
+    kill_service_ = make("kill", [this](auto reply) {
+        if (!drone_agent_->is_service_ready()) {
+            RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Emergency stop NOT sent: PX4 command service not ready",
+                         name_.c_str());
+            return reply(false, "Emergency stop NOT sent: PX4 command service not ready");
+        }
+        const ArmingState before = get_arming_state();
+        const bool was_disarmed = (before == ArmingState::DISARMED);
+        RCLCPP_WARN(node_->get_logger(),
+                    "[%s][Controller] Emergency stop: sending ARM_DISARM force-disarm (param2=%.0f, state=%s)",
+                    name_.c_str(), kForceDisarmMagic, arming_state_enum_to_string(before).c_str());
+        drone_agent_->sendCommand(
+            VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 0.0f, kForceDisarmMagic, NAN, NAN, NAN, NAN, NAN,
+            [this, reply, was_disarmed](const DroneAgent::Ack& ack) {
+                if (!ack.accepted()) {
+                    const std::string msg = "Emergency stop NOT confirmed: " + DroneAgent::describe(ack);
+                    RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] %s", name_.c_str(), msg.c_str());
+                    return reply(false, msg);
+                }
+                auto finish_disarmed = [this, reply, was_disarmed, ack]() {
+                    const std::string verdict = ack.replied
+                        ? DroneAgent::result_name(ack.result)
+                        : "no ack; effect confirmed from vehicle_status";
+                    std::string msg;
+                    if (!was_disarmed) {
+                        msg = "Motors stopped: PX4 disarmed " + name_ + " (" + verdict + ")";
+                    } else {
+                        const std::string tag = ack.replied ? ("PX4 " + verdict) : verdict;
+                        msg = "Already disarmed: motors were not running (" + tag + ")";
+                    }
+                    RCLCPP_WARN(node_->get_logger(), "[%s][Controller] %s", name_.c_str(), msg.c_str());
+                    reply(true, msg);
+                };
+                if (get_arming_state() == ArmingState::DISARMED) {
+                    return finish_disarmed();
+                }
+                auto holder = std::make_shared<rclcpp::TimerBase::SharedPtr>();
+                auto done = std::make_shared<std::atomic<bool>>(false);
+                const auto start = std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lock(timers_mutex_);
+                *holder = node_->create_wall_timer(
+                    kKillPollInterval, [this, holder, done, start, reply, finish_disarmed, ack]() {
+                        const ArmingState cur = get_arming_state();
+                        const bool disarmed = (cur == ArmingState::DISARMED);
+                        const bool expired =
+                            !disarmed && (std::chrono::steady_clock::now() - start >= kKillConfirmTimeout);
+                        if (!disarmed && !expired) {
+                            return;
+                        }
+                        if (done->exchange(true)) {
+                            return;
+                        }
+                        {
+                            std::lock_guard<std::mutex> tlock(timers_mutex_);
+                            if (*holder) {
+                                (*holder)->cancel();
+                                auto self = *holder;
+                                oneshot_timers_.erase(
+                                    std::remove(oneshot_timers_.begin(), oneshot_timers_.end(), self),
+                                    oneshot_timers_.end());
+                            }
+                        }
+                        if (disarmed) {
+                            finish_disarmed();
+                        } else {
+                            const std::string verdict = ack.replied
+                                ? ("PX4 " + DroneAgent::result_name(ack.result))
+                                : "PX4 no ack; effect confirmed from vehicle_status";
+                            const std::string msg = "Emergency stop NOT confirmed: " + verdict +
+                                " but vehicle_status still shows " + arming_state_enum_to_string(cur) + " after 1.0 s";
+                            RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] %s", name_.c_str(), msg.c_str());
+                            reply(false, msg);
+                        }
+                    });
+                oneshot_timers_.push_back(*holder);
+            },
+            /*emergency=*/true);
     });
 }

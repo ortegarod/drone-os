@@ -169,3 +169,42 @@ def test_altitude_defaults_and_bounds_from_fence_band(tmp_path):
     j, th = service.plugin.running["s_band"]
     th.join(5)
     assert 25.0 <= j.args["look_altitude"] < j.args["altitude"] <= 45.0
+
+
+def test_speed_max_matches_bvlos_release_pin(tmp_path):
+    import json
+    from pathlib import Path
+
+    c = setup(tmp_path, FakeDrone())
+    speed_max = c.get("/args").json()["speed"]["max"]
+    assert speed_max == 8
+    r_bad = c.post("/jobs", json={"job": {"id": "sp9", "drone": "drone1"}, "args": {"points": "10,10", "speed": 9}}, headers=FLEET)
+    assert r_bad.status_code == 422 and "speed must be 1-8" in r_bad.json()["detail"]
+
+    release = json.loads((Path(__file__).resolve().parents[2] / "config" / "bvlos_release.json").read_text(encoding="utf-8"))
+    pin = release["px4_params"]["MPC_XY_VEL_MAX"]
+    want = pin["max"] if isinstance(pin, dict) else pin
+    assert speed_max == want
+
+
+def test_search_and_ui_use_flight_area_ceiling_when_present(tmp_path):
+    fd = FakeDrone()
+    orig_req = fd.request
+
+    def fa_req(method, path, body=None, raw=False, timeout=30):
+        if method == "GET" and path == "/api/v1/geofence":
+            return {
+                "fence": {
+                    "min_cruise_altitude_m": 25.0,
+                    "max_altitude_m": 50.0,
+                    "flight_area": {"inclusion": [], "exclusions": [], "max_altitude_m": 42.0},
+                },
+                "drones": {"drone1": {"applies": True}},
+            }
+        return orig_req(method, path, body=body, raw=raw, timeout=timeout)
+
+    fd.request = fa_req
+    c = setup(tmp_path, fd)
+    r_ceil = c.post("/jobs", json={"job": {"id": "s_ceil", "drone": "drone1"}, "args": {"points": "10,10", "altitude": 40}}, headers=FLEET)
+    assert r_ceil.status_code == 422 and "37" in r_ceil.json()["detail"]
+    assert "f.flight_area" in c.get("/ui/job.js").text

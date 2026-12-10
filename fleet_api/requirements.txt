@@ -1,3 +1,4 @@
 fastapi>=0.110
 uvicorn[standard]>=0.29
 roslibpy>=2.0
+shapely>=2.0

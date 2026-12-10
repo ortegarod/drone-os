@@ -137,9 +137,14 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
   });
   if (res.status === 401) authFailed();
   if (!res.ok) {
-    let detail: unknown = res.statusText;
-    try { detail = (await res.json()).detail; } catch { /* not JSON */ }
-    throw new FleetError(res.status, typeof detail === 'string' ? detail : JSON.stringify(detail));
+    let detail: unknown = res.statusText || `HTTP ${res.status}`;
+    try {
+      const errBody = await res.json();
+      if (errBody && errBody.detail !== undefined) detail = errBody.detail;
+      else if (errBody && typeof errBody.message === 'string' && errBody.message) detail = errBody.message;
+    } catch { /* not JSON */ }
+    const msg = typeof detail === 'string' ? detail : JSON.stringify(detail);
+    throw new FleetError(res.status, msg || `HTTP ${res.status}`);
   }
   return res.json();
 }

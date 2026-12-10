@@ -466,10 +466,10 @@ def test_engage_flies_to_standoff_vantage_point_and_skips_blocked_bearing(tmp_pa
     a.state.traffic.enabled = False
     c = TestClient(a)
 
-    # Exclusion at N-32 E0 blocks the South standoff point (~32.2 m South for 27 m AGL and 40 deg camera pitch)
+    # Exclusion at N-45 E0 grows by ~32.7 m to N~-7.3 (clear of Home) and blocks the South standoff (~-32.2, 0)
     body = {
         "inclusion": _square(100),
-        "exclusions": [_square(8, -32.0, 0.0)],
+        "exclusions": [_square(5, -45.0, 0.0)],
         "max_altitude_m": 50,
         "min_cruise_altitude_m": 25,
         "rtl_return_alt_m": 30,
@@ -495,8 +495,8 @@ def test_engage_flies_to_standoff_vantage_point_and_skips_blocked_bearing(tmp_pa
     expected_hdg = math.degrees(math.atan2(0.0 - se, 0.0 - sn)) % 360.0
     diff_hdg = abs((g["heading_deg"] - expected_hdg + 180.0) % 360.0 - 180.0)
     assert diff_hdg <= 1.0
-    # South exclusion [-40..-24, -8..8] with 3 m margin was skipped; chosen point is valid inside the fence
-    exc_poly = [(-40.0, -8.0), (-40.0, 8.0), (-24.0, 8.0), (-24.0, -8.0)]
+    # South exclusion [-50..-40, -5..5] with stopping margin was skipped; chosen point is valid inside the flight area
+    exc_poly = [(-50.0, -5.0), (-50.0, 5.0), (-40.0, 5.0), (-40.0, -5.0)]
     assert not geomod.inside((sn, se), exc_poly)
     assert geomod.edge_distance((sn, se), exc_poly) >= geomod.MARGIN_M
     inc_poly = [(-100.0, -100.0), (-100.0, 100.0), (100.0, 100.0), (100.0, -100.0)]
@@ -642,8 +642,8 @@ def test_no_vantage_point_inside_fence_logs_not_checked_and_lands(tmp_path):
     a.state.traffic.enabled = False
     c = TestClient(a)
 
-    # 16 m half-width fence: at >= 25 m AGL with 45 deg pitch, standoff is >= 25 m away -> outside fence on every bearing
-    tight = {"inclusion": _square(16), "max_altitude_m": 50, "min_cruise_altitude_m": 25, "rtl_return_alt_m": 30}
+    # 16 m flight-area half-width (48 m boundary - 32 m margin): at >= 25 m AGL with 45 deg pitch, standoff is >= 25 m -> outside
+    tight = {"inclusion": _square(48), "max_altitude_m": 50, "min_cruise_altitude_m": 25, "rtl_return_alt_m": 30}
     assert c.put("/api/v1/geofence", json=tight, headers=ADMIN).status_code == 200
     tick = a.state.landing_guard_tick
 

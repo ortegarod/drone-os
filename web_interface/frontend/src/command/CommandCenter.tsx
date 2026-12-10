@@ -60,6 +60,7 @@ const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
   const [plannedMission, setPlannedMission] = useState<PlannedMission | null>(null);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [killPendingByDrone, setKillPendingByDrone] = useState<Record<string, number>>({});
   const [note, setNote] = useState<{ text: string; ok: boolean } | null>(null);
   const noteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -276,10 +277,41 @@ const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
   const handleKill = useCallback(
     (droneName: string) => {
       if (!droneName || isViewer) return;
+      setKillPendingByDrone(prev => ({ ...prev, [droneName]: (prev[droneName] || 0) + 1 }));
       command(droneName, 'kill')
-        .then(r => say(`Emergency stop (${droneName}): ${r?.message || 'motors killed'}`, true))
-        .catch((e: any) => say(`Emergency stop failed: ${e?.message || e}`, false))
-        .finally(loadLog);
+        .then((r: any) => {
+          if (r && r.ok === true) {
+            const msg =
+              typeof r.message === 'string' && r.message.trim() !== ''
+                ? r.message
+                : 'fleet API reported success without detail';
+            say(`Emergency stop (${droneName}): ${msg}`, true);
+          } else {
+            const detail =
+              (typeof r?.detail === 'string' && r.detail.trim() !== '' && r.detail) ||
+              (typeof r?.message === 'string' && r.message.trim() !== '' && r.message) ||
+              'fleet API did not confirm emergency stop';
+            say(`Emergency stop FAILED (${droneName}): ${detail}`, false);
+          }
+        })
+        .catch((e: any) => {
+          const detail =
+            typeof e?.message === 'string' && e.message.trim() !== ''
+              ? e.message
+              : String(e || 'request failed');
+          say(`Emergency stop FAILED (${droneName}): ${detail}`, false);
+        })
+        .finally(() => {
+          setKillPendingByDrone(prev => {
+            const nextCount = (prev[droneName] || 1) - 1;
+            if (nextCount <= 0) {
+              const { [droneName]: _, ...rest } = prev;
+              return rest;
+            }
+            return { ...prev, [droneName]: nextCount };
+          });
+          loadLog();
+        });
     },
     [isViewer, say, loadLog]
   );
@@ -466,6 +498,7 @@ const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
             appCtx={appCtx}
             busy={busy}
             run={run}
+            killPending={Boolean(selected && killPendingByDrone[selected])}
             onKill={handleKill}
             onNotify={say}
           />

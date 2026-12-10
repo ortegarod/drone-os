@@ -30,7 +30,14 @@ EKF2_NOAID_TOUT 5000000
 GF_ACTION 3
 GF_MAX_HOR_DIST 300
 GF_MAX_VER_DIST 50
-MPC_XY_CRUISE 10
+# Inputs of the fence stopping margin (pinned in config/bvlos_release.json; speeds may be lower, accelerations and jerk are exact; MPC_XY_CRUISE matches MPC_XY_VEL_MAX):
+GF_PREDICT 0
+MPC_XY_VEL_MAX 8
+MPC_XY_CRUISE 8
+MPC_ACC_HOR 3
+MPC_JERK_AUTO 4
+MPC_Z_VEL_MAX_UP 3
+MPC_ACC_DOWN_MAX 3
 # Detect-and-avoid: PX4 navigator returns home on an ADS-B conflict in AUTO modes
 # (navigator_main.cpp:1216-1229); drone_core covers EXTERNAL/OFFBOARD. 0 disabled, 1 warn only, 2 RTL, 3 land, 4 hold.
 NAV_TRAFF_AVOID 2

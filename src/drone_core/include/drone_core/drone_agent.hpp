@@ -8,6 +8,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <px4_msgs/srv/vehicle_command.hpp>
 #include <px4_msgs/msg/vehicle_command.hpp>
+#include <px4_msgs/msg/vehicle_command_ack.hpp>
 #include <functional>
 #include <deque>
 #include <mutex>
@@ -73,7 +74,8 @@ public:
         uint8_t result_param1{0};
         int32_t result_param2{0};
         bool effect_seen{false};   // no ack, but vehicle_status shows the requested effect (see set_effect_checker)
-        bool accepted() const { return (replied && (result == 0 || result == 5)) || effect_seen; }  // ACCEPTED / IN_PROGRESS
+        bool cancelled{false};     // removed from queue before sending because an emergency command jumped ahead
+        bool accepted() const { return !cancelled && ((replied && (result == 0 || result == 5)) || effect_seen); }  // ACCEPTED / IN_PROGRESS
     };
     /** Effect checker for commands PX4 did not ack: 1 = vehicle_status shows the requested effect, 0 = it does not,
      *  -1 = the command has no observable effect (stays a failure). Called once when the reply times out. */
@@ -83,7 +85,7 @@ public:
         effect_checker_ = std::move(checker);
     }
     void sendCommand(uint32_t command, float p1, float p2, float p3, float p4, double p5, double p6, float p7,
-                     std::function<void(const Ack&)> callback);
+                     std::function<void(const Ack&)> callback, bool emergency = false);
     static std::string command_name(uint32_t command);
     static std::string result_name(uint8_t result);
     /** "PX4 DENIED VEHICLE_CMD_DO_ORBIT (result_param1=0, result_param2=0)" / "no ack from PX4 within 1.5 s ..." */

@@ -164,7 +164,7 @@ def follow(job, north: float, east: float,
            distance: float = arg(None, min=10, max=80, help="default = altitude"),
            minutes: float = arg(5.0, min=0.5, max=30),
            lost_seconds: float = arg(30.0, min=5, max=120),
-           speed: float = arg(6.0, min=2, max=10),
+           speed: float = arg(6.0, min=2, max=8),
            slack: float = arg(5.0, min=2, max=30)):
     distance = distance or altitude
     job.report.update(path=[], followed_s=0.0, lost_count=0, walked_m=0.0)

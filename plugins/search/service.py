@@ -83,7 +83,7 @@ def search(job, points: look_points,
            altitude: float = arg(None, help="m above home; defaults to min(50, ceiling - 5) within fence band"),
            looks: int = arg(4, min=1, max=8),
            look_seconds: float = arg(6.0, min=3, max=30),
-           speed: float = arg(5.0, min=1, max=10)):
+           speed: float = arg(5.0, min=1, max=8)):
     found, at, lock = job.report.setdefault("found", []), [None], threading.Lock()
     job.report.update(points=points, visited=0)
 

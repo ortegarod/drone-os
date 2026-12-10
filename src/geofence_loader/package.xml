@@ -11,7 +11,7 @@
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>std_srvs</exec_depend>
   <!-- pymavlink has no Ubuntu Jammy / ROS 2 Humble rosdep key; install via:
-       pip3 install --no-cache-dir pymavlink (see docker/prod/drone_core.Dockerfile). -->
+       pip3 install pymavlink without cache (see docker/prod/drone_core.Dockerfile). -->
 
   <test_depend>python3-pytest</test_depend>
 

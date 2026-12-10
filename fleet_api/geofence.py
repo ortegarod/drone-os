@@ -1,17 +1,20 @@
-"""Property geofence: polygons, above-tree cruise floor, and backup landing spots (Rally Points).
+"""Property geofence and SORA 2.5 flight geography: polygons, cruise floor, and backup landing spots.
 
-One fence for the site: an inclusion polygon (stay inside), optional exclusion polygons (stay out:
-the house, a neighbour's yard), a height ceiling (`max_altitude_m`), an optional above-tree cruise
+One fence for the site: an inclusion polygon (property boundary), optional exclusion polygons (stay out:
+the house, a neighbour's yard), a property ceiling (`max_altitude_m`), an optional above-tree cruise
 floor (`min_cruise_altitude_m`), a return-home ceiling (`rtl_return_alt_m`), and optional backup
 landing spots (`rally_points` -> PX4 `MAV_MISSION_TYPE_RALLY` with `RTL_TYPE = 0`).
 
-It applies to any drone whose home is inside the inclusion polygon (PX4 likewise refuses a fence
-that doesn't contain home); other drones (another site, the Baylands sim) keep the plain PX4
-cylinder. Flat-earth maths: fine at property scale.
+The operator's boundary is the outer edge of the JARUS SORA 2.5 contingency volume; the fence PX4
+enforces is the flight geography inside it (boundary inset by `horizontal_m`, exclusions grown by
+`horizontal_m`, ceiling lowered by `vertical_m`), computed deterministically from the active release
+manifest. Everything DroneOS plans is checked against the flight geography.
 
 PX4 v1.15.4 references:
   - Fence polygons & ceiling: `src/modules/mavlink/mavlink_mission.cpp:940-969, 1174-1200, 1498-1501`,
     `src/modules/dataman/dataman.h:85` (`DM_KEY_FENCE_POINTS_MAX = 64`), `GF_MAX_VER_DIST`, `GF_ACTION = 3`.
+  - Hold braking-stop point: `src/modules/navigator/navigator_main.cpp:1476-1490`,
+    `src/lib/mathlib/math/TrajMath.hpp:107-111` (`HOLD_STOP_DELAY_S = 0.6`).
   - Rally points (`MAV_MISSION_TYPE_RALLY`, `MAV_CMD_NAV_RALLY_POINT = 5100`, `frame = 3`):
     `src/modules/mavlink/mavlink_mission.cpp:972-975, 1204-1208, 1510-1521`, `dataman.h:83`
     (`DM_KEY_SAFE_POINTS_MAX = 32`), `src/modules/navigator/rtl.cpp:54-55, 452-550` (`alt_m` is ground
@@ -30,11 +33,25 @@ from pathlib import Path
 log = logging.getLogger("geofence")
 
 M_PER_DEG = 111320.0
-MARGIN_M = 3.0               # targets and rally spots this close to a fence/exclusion edge are refused
+MARGIN_M = 3.0               # targets and rally spots this close to a flight-area/exclusion edge are refused
 PAD_RADIUS_M = 10.0          # vertical pad cylinder around Home & Rally Points; must match RTL_MIN_DIST in config/bvlos_release.json
-RTL_CEILING_MARGIN_M = 5.0   # headroom below max_altitude_m so PX4's strict/predicted fence never trips on RTL climb
+RTL_CEILING_MARGIN_M = 5.0   # headroom below flight-area ceiling so PX4's strict fence never trips on RTL climb
 MAX_FENCE_ITEMS = 64         # PX4 dataman DM_KEY_FENCE_POINTS_MAX
 MAX_RALLY_POINTS = 32        # PX4 dataman DM_KEY_SAFE_POINTS_MAX
+HOLD_STOP_DELAY_S = 0.6      # PX4 navigator braking-stop delay (navigator_main.cpp:1476-1490, TrajMath.hpp:107-111)
+G = 9.80665                  # standard gravity (m/s^2) for SORA multirotor kinetic-energy altitude term V0^2/(2g)
+EXCL_CORNER_SEGMENTS = 4     # quarter-circle segments (<= 8 per corner; chord-safe via 1/cos(pi/(4*N)))
+_QUANT_PAD_M = 0.05          # keeps rounded 7-decimal lat/lon vertices strictly >= whole-metre margin
+
+FENCE_MARGIN_KEYS = (
+    "reaction_time_s",
+    "gnss_error_m",
+    "position_hold_error_m",
+    "map_error_m",
+    "altitude_error_m",
+    "overspeed_mps",
+    "climb_overspeed_mps",
+)
 
 
 class FenceError(ValueError):
@@ -103,8 +120,310 @@ def _poly(v, what):
     return [[round(a, 7), round(b, 7)] for a, b in pts]
 
 
-def validate(body):
-    """The fence as sent by an operator -> the stored form; FenceError if it's no good."""
+def _clean_num(v):
+    iv = int(round(v))
+    return iv if abs(v - iv) <= 1e-9 else round(v, 4)
+
+
+def _ceil_int(v):
+    iv = int(round(v))
+    if abs(v - iv) <= 1e-9:
+        return iv
+    return int(math.ceil(v))
+
+
+def _pin_missing(param):
+    raise FenceError(f"release manifest does not pin {param}: cannot size the fence margin")
+
+
+def _speed_pin(pins, param):
+    spec = pins.get(param) if isinstance(pins, dict) else None
+    if isinstance(spec, dict):
+        hi = spec.get("max")
+        lo = spec.get("min")
+        if hi is None or isinstance(hi, bool):
+            _pin_missing(param)
+        try:
+            val = float(hi)
+        except (TypeError, ValueError):
+            _pin_missing(param)
+        if not math.isfinite(val) or val <= 0:
+            _pin_missing(param)
+        if lo is not None:
+            if isinstance(lo, bool):
+                _pin_missing(param)
+            try:
+                lo_f = float(lo)
+            except (TypeError, ValueError):
+                _pin_missing(param)
+            if not math.isfinite(lo_f) or lo_f > val:
+                _pin_missing(param)
+        return val
+    if spec is None or isinstance(spec, bool):
+        _pin_missing(param)
+    try:
+        val = float(spec)
+    except (TypeError, ValueError):
+        _pin_missing(param)
+    if not math.isfinite(val) or val <= 0:
+        _pin_missing(param)
+    return val
+
+
+def _exact_pin(pins, param):
+    spec = pins.get(param) if isinstance(pins, dict) else None
+    if spec is None or isinstance(spec, (bool, dict)):
+        _pin_missing(param)
+    try:
+        val = float(spec)
+    except (TypeError, ValueError):
+        _pin_missing(param)
+    if not math.isfinite(val) or val <= 0:
+        _pin_missing(param)
+    return val
+
+
+def contingency_margins(px4_pins, fence_margin):
+    """Pure SORA 2.5 + PX4 contingency-volume margins (whole metres, rounded up) from manifest pins and terms."""
+    v_pin = _speed_pin(px4_pins, "MPC_XY_VEL_MAX")
+    a = _exact_pin(px4_pins, "MPC_ACC_HOR")
+    j = _exact_pin(px4_pins, "MPC_JERK_AUTO")
+    w_pin = _speed_pin(px4_pins, "MPC_Z_VEL_MAX_UP")
+    b = _exact_pin(px4_pins, "MPC_ACC_DOWN_MAX")
+
+    if not isinstance(fence_margin, dict):
+        raise FenceError("release manifest missing/unreadable: invalid fence_margin")
+    fm = {}
+    for k in FENCE_MARGIN_KEYS:
+        raw = fence_margin.get(k)
+        if raw is None or isinstance(raw, bool):
+            raise FenceError(f"release manifest missing/unreadable: invalid fence_margin.{k}")
+        try:
+            vf = float(raw)
+        except (TypeError, ValueError):
+            raise FenceError(f"release manifest missing/unreadable: invalid fence_margin.{k}")
+        if not math.isfinite(vf) or (vf <= 0 if k == "reaction_time_s" else vf < 0):
+            raise FenceError(f"release manifest missing/unreadable: invalid fence_margin.{k}")
+        fm[k] = vf
+    for k, raw in fence_margin.items():
+        if k in FENCE_MARGIN_KEYS:
+            continue
+        if raw is None or isinstance(raw, bool):
+            raise FenceError(f"release manifest missing/unreadable: invalid fence_margin.{k}")
+        try:
+            vf = float(raw)
+        except (TypeError, ValueError):
+            raise FenceError(f"release manifest missing/unreadable: invalid fence_margin.{k}")
+        if not math.isfinite(vf) or vf < 0:
+            raise FenceError(f"release manifest missing/unreadable: invalid fence_margin.{k}")
+
+    t_r = fm["reaction_time_s"]
+    s_gnss = fm["gnss_error_m"]
+    s_pos = fm["position_hold_error_m"]
+    s_k = fm["map_error_m"]
+    h_am = fm["altitude_error_m"]
+    dv = fm["overspeed_mps"]
+    dw = fm["climb_overspeed_mps"]
+
+    v0 = v_pin + dv
+    w = w_pin + dw
+
+    reaction_m = v0 * t_r
+    stop_m = (v0 * v0) / (2.0 * a) + v0 * max(HOLD_STOP_DELAY_S, a / (2.0 * j))
+    h_raw = s_gnss + s_pos + s_k + reaction_m + stop_m
+
+    climb_m = w * t_r + (w * w) / (2.0 * b) + (w * b) / (2.0 * j)
+    energy_m = (v0 * v0) / (2.0 * G)
+    v_raw = h_am + max(climb_m, energy_m)
+
+    horizontal_m = _ceil_int(h_raw)
+    vertical_m = _ceil_int(v_raw)
+
+    terms = {
+        "gnss_m": _clean_num(s_gnss),
+        "position_hold_m": _clean_num(s_pos),
+        "map_m": _clean_num(s_k),
+        "reaction_m": round(reaction_m, 3),
+        "stop_m": round(stop_m, 3),
+        "altitude_error_m": _clean_num(h_am),
+        "climb_m": round(climb_m, 3),
+        "energy_m": round(energy_m, 3),
+    }
+    basis = {
+        "v0_mps": _clean_num(v0),
+        "MPC_XY_VEL_MAX": _clean_num(v_pin),
+        "MPC_ACC_HOR": _clean_num(a),
+        "MPC_JERK_AUTO": _clean_num(j),
+        "w_mps": _clean_num(w),
+        "MPC_Z_VEL_MAX_UP": _clean_num(w_pin),
+        "MPC_ACC_DOWN_MAX": _clean_num(b),
+        "reaction_time_s": _clean_num(t_r),
+        "gnss_error_m": _clean_num(s_gnss),
+        "position_hold_error_m": _clean_num(s_pos),
+        "map_error_m": _clean_num(s_k),
+        "altitude_error_m": _clean_num(h_am),
+        "overspeed_mps": _clean_num(dv),
+        "climb_overspeed_mps": _clean_num(dw),
+    }
+    return {
+        "horizontal_m": horizontal_m,
+        "vertical_m": vertical_m,
+        "terms": terms,
+        "basis": basis,
+    }
+
+
+def _default_manifest():
+    import preflight as preflightmod
+
+    return preflightmod._load_manifest_file(preflightmod.BUNDLED, "config/bvlos_release.json")
+
+
+def _margins_from_manifest(manifest):
+    m = _default_manifest() if manifest is None else manifest
+    if not isinstance(m, dict) or not m:
+        raise FenceError("release manifest missing/unreadable")
+    if m.get("_error"):
+        raise FenceError(str(m["_error"]))
+    return contingency_margins(m.get("px4_params"), m.get("fence_margin"))
+
+
+def _fmt_shortfall(dist_m, required_m):
+    if abs(dist_m - round(dist_m)) < 0.05 and round(dist_m) < required_m:
+        return f"{int(round(dist_m))}"
+    floored = math.floor(max(0.0, dist_m) * 10.0) / 10.0
+    if floored >= required_m:
+        floored = round(required_m - 0.1, 1)
+    return f"{floored:g}"
+
+
+def _ring_to_latlon(origin, coords):
+    raw_pts = list(coords)[:-1]
+    cleaned_xy = []
+    for x, y in raw_pts:
+        if not cleaned_xy or math.hypot(x - cleaned_xy[-1][0], y - cleaned_xy[-1][1]) >= 1e-3:
+            cleaned_xy.append((x, y))
+    if len(cleaned_xy) >= 2 and math.hypot(cleaned_xy[0][0] - cleaned_xy[-1][0], cleaned_xy[0][1] - cleaned_xy[-1][1]) < 1e-3:
+        cleaned_xy.pop()
+    out = []
+    for e, n in cleaned_xy:
+        lat, lon = to_latlon(origin, n, e)
+        pt = [round(lat, 7), round(lon, 7)]
+        if not out or pt != out[-1]:
+            out.append(pt)
+    if len(out) >= 2 and out[0] == out[-1]:
+        out.pop()
+    return out
+
+
+def _poly_parts(geom):
+    from shapely.geometry import Polygon
+
+    if geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [geom] if geom.area > 1e-4 else []
+    return [g for g in getattr(geom, "geoms", ()) if isinstance(g, Polygon) and g.area > 1e-4]
+
+
+def _build_flight_area(inc, exc, alt_r, h_margin, v_margin):
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+
+    origin = (sum(p[0] for p in inc) / len(inc), sum(p[1] for p in inc) / len(inc))
+
+    def to_xy(lat, lon):
+        n, e = to_ne(origin, lat, lon)
+        return (e, n)
+
+    inc_poly = Polygon([to_xy(a, b) for a, b in inc])
+    if not inc_poly.is_valid or inc_poly.is_empty or inc_poly.area <= 0:
+        raise FenceError("inclusion polygon is self-intersecting or degenerate")
+
+    fa_poly = inc_poly.buffer(-(h_margin + _QUANT_PAD_M), join_style="mitre", mitre_limit=50.0)
+    if fa_poly.is_empty or fa_poly.area < 1.0:
+        raise FenceError(f"property is too small for the {h_margin} m stopping margin (flight area is empty)")
+    if not isinstance(fa_poly, Polygon) or len(fa_poly.interiors) > 0:
+        raise FenceError(f"flight area is not a single polygon after {h_margin} m inset")
+
+    # Scale rounded exclusion buffer by 1/cos(pi/(4*N)) so chords between arc vertices also stay >= h_margin out.
+    exc_grow = (h_margin + _QUANT_PAD_M) / math.cos(math.pi / (4.0 * EXCL_CORNER_SEGMENTS))
+    raw_exc_polys = []
+    grown_polys = []
+    clipped_with_idx = []
+    for idx, x in enumerate(exc):
+        x_poly = Polygon([to_xy(a, b) for a, b in x])
+        if not x_poly.is_valid or x_poly.is_empty or x_poly.area <= 0:
+            raise FenceError(f"exclusion {idx + 1} polygon is self-intersecting or degenerate")
+        raw_exc_polys.append(x_poly)
+        x_grown = x_poly.buffer(exc_grow, quad_segs=EXCL_CORNER_SEGMENTS, join_style="round")
+        grown_polys.append(x_grown)
+        x_clip = x_grown.intersection(fa_poly)
+        for part in _poly_parts(x_clip):
+            if len(part.interiors) > 0:
+                raise FenceError(f"exclusion {idx + 1} encloses an island inside the flight area")
+            clipped_with_idx.append((idx, part))
+
+    if grown_polys:
+        flyable = fa_poly.difference(unary_union(grown_polys))
+        if flyable.is_empty or flyable.area < 1.0:
+            raise FenceError(f"flight area is empty after growing exclusions by {h_margin} m")
+        if not isinstance(flyable, Polygon):
+            raise FenceError(f"flight area splits into multiple polygons after growing exclusions by {h_margin} m")
+
+    fa_inc_ll = _ring_to_latlon(origin, fa_poly.exterior.coords)
+    if len(fa_inc_ll) < 3:
+        raise FenceError(f"property is too small for the {h_margin} m stopping margin (flight area collapsed)")
+
+    fa_check_poly = Polygon([to_xy(a, b) for a, b in fa_inc_ll])
+    if (not fa_check_poly.is_valid or not inc_poly.contains(fa_check_poly)
+            or inc_poly.exterior.distance(fa_check_poly) < h_margin):
+        raise FenceError(f"flight area could not maintain the {h_margin} m margin from the boundary")
+
+    fa_exc_ll = []
+    fa_exc_idx = []
+    fa_exc_check_polys = []
+    for idx, part in clipped_with_idx:
+        ring_ll = _ring_to_latlon(origin, part.exterior.coords)
+        if len(ring_ll) >= 3:
+            rp_poly = Polygon([to_xy(a, b) for a, b in ring_ll])
+            if not rp_poly.is_valid:
+                raise FenceError(f"exclusion {idx + 1} became invalid after rounding")
+            fa_exc_ll.append(ring_ll)
+            fa_exc_idx.append(idx)
+            fa_exc_check_polys.append(rp_poly)
+
+    if raw_exc_polys:
+        flyable_check = (
+            fa_check_poly.difference(unary_union(fa_exc_check_polys)) if fa_exc_check_polys else fa_check_poly
+        )
+        if flyable_check.is_empty or flyable_check.area < 1.0:
+            raise FenceError(f"flight area is empty after growing exclusions by {h_margin} m")
+        if not isinstance(flyable_check, Polygon):
+            raise FenceError(f"flight area splits into multiple polygons after growing exclusions by {h_margin} m")
+        for idx, x_poly in enumerate(raw_exc_polys):
+            if flyable_check.distance(x_poly) < h_margin:
+                raise FenceError(f"flight area could not maintain the {h_margin} m margin from exclusion {idx + 1}")
+
+    fa_total = len(fa_inc_ll) + sum(len(x) for x in fa_exc_ll)
+    if fa_total > MAX_FENCE_ITEMS:
+        raise FenceError(f"flight area fence vertices ({fa_total}) exceeds PX4 limit of {MAX_FENCE_ITEMS}")
+
+    fa_alt = round(alt_r - v_margin, 2)
+    if fa_alt < 2.0:
+        raise FenceError(
+            f"max_altitude_m ({alt_r:g} m) minus {v_margin} m vertical margin leaves {fa_alt:g} m (needs >= 2 m)"
+        )
+
+    return {
+        "inclusion": fa_inc_ll,
+        "exclusions": fa_exc_ll,
+        "max_altitude_m": fa_alt,
+    }, fa_exc_idx, origin
+
+
+def validate(body, *, manifest=None, homes=None):
+    """The fence as sent by an operator -> the validated form with flight_area and margin; FenceError if invalid."""
     if not isinstance(body, dict):
         raise FenceError("geofence: expected a JSON object")
     inc = _poly(body.get("inclusion"), "inclusion")
@@ -139,7 +458,64 @@ def validate(body):
     if span > 2000:
         raise FenceError("inclusion polygon spans more than 2 km: is a point misplaced?")
 
-    exc_ne = [[to_ne(c, a, b) for a, b in p] for p in exc]
+    margin = _margins_from_manifest(manifest)
+    h_margin = margin["horizontal_m"]
+    v_margin = margin["vertical_m"]
+
+    alt_r = round(alt, 2)
+    min_alt_r = round(min_alt, 2)
+    flight_area, fa_exc_idx, origin = _build_flight_area(inc, exc, alt_r, h_margin, v_margin)
+    fa_alt = flight_area["max_altitude_m"]
+    if min_alt_r >= fa_alt:
+        raise FenceError(
+            f"min_cruise_altitude_m ({min_alt_r:g} m) must be below flight area ceiling "
+            f"({fa_alt:g} m = max_altitude_m {alt_r:g} m - {v_margin} m margin)"
+        )
+
+    for dname, home in (homes or ()):
+        if home is None:
+            continue
+        b_inc_h = [to_ne(home, a, b) for a, b in inc]
+        if not inside((0.0, 0.0), b_inc_h):
+            continue
+        for x_idx, x in enumerate(exc):
+            x_h = [to_ne(home, a, b) for a, b in x]
+            if inside((0.0, 0.0), x_h):
+                raise FenceError(
+                    f"{dname}'s Home is inside a no-fly area (exclusion {x_idx + 1}); "
+                    "PX4 rejects a fence with Home in an exclusion"
+                )
+        for part_i, fa_x in enumerate(flight_area["exclusions"]):
+            orig_idx = fa_exc_idx[part_i]
+            if inside((0.0, 0.0), [to_ne(home, a, b) for a, b in fa_x]):
+                raw_x_h = [to_ne(home, a, b) for a, b in exc[orig_idx]]
+                d_exc = _fmt_shortfall(edge_distance((0.0, 0.0), raw_x_h), h_margin)
+                raise FenceError(
+                    f"{dname}'s Home is {d_exc} m from exclusion {orig_idx + 1} "
+                    f"(inside a no-fly area's {h_margin} m margin); it must be at least {h_margin} m clear "
+                    "(PX4 rejects a fence with Home in an exclusion)"
+                )
+        for x_idx, x in enumerate(exc):
+            x_h = [to_ne(home, a, b) for a, b in x]
+            dist_x = edge_distance((0.0, 0.0), x_h)
+            if dist_x < h_margin:
+                d_exc = _fmt_shortfall(dist_x, h_margin)
+                raise FenceError(
+                    f"{dname}'s Home is {d_exc} m from exclusion {x_idx + 1} "
+                    f"(inside a no-fly area's {h_margin} m margin); it must be at least {h_margin} m clear "
+                    "(PX4 rejects a fence with Home in an exclusion)"
+                )
+        fa_inc_h = [to_ne(home, a, b) for a, b in flight_area["inclusion"]]
+        if not inside((0.0, 0.0), fa_inc_h):
+            d_bnd = _fmt_shortfall(edge_distance((0.0, 0.0), b_inc_h), h_margin)
+            raise FenceError(
+                f"{dname}'s Home is {d_bnd} m from the property boundary; "
+                f"it must be at least {h_margin} m inside (PX4 rejects a fence without Home)"
+            )
+
+    fa_inc_ne = [to_ne(origin, a, b) for a, b in flight_area["inclusion"]]
+    exc_ne = [[to_ne(origin, a, b) for a, b in p] for p in exc]
+    fa_exc_ne = [[to_ne(origin, a, b) for a, b in p] for p in flight_area["exclusions"]]
     raw_rallies = body.get("rally_points")
     if raw_rallies is None:
         raw_rallies = []
@@ -169,31 +545,37 @@ def validate(body):
             raise FenceError(f"rally point '{name}': alt_m must be between -100 m and 120 m")
 
         lat_r, lon_r = round(lat, 7), round(lon, 7)
-        rp_ne = to_ne(c, lat_r, lon_r)
-        if not inside(rp_ne, inc_ne):
-            raise FenceError(f"rally point '{name}' is outside the geofence")
-        if edge_distance(rp_ne, inc_ne) < MARGIN_M:
-            raise FenceError(f"rally point '{name}' is within {MARGIN_M:g} m of the geofence edge")
+        rp_ne = to_ne(origin, lat_r, lon_r)
+        if not inside(rp_ne, fa_inc_ne):
+            raise FenceError(f"rally point '{name}' is outside the flight area")
+        if edge_distance(rp_ne, fa_inc_ne) < MARGIN_M:
+            raise FenceError(f"rally point '{name}' is within {MARGIN_M:g} m of the flight area edge")
         for x_idx, x_ne in enumerate(exc_ne):
             if inside(rp_ne, x_ne):
                 raise FenceError(f"rally point '{name}' is inside exclusion {x_idx + 1} (no-fly area)")
+        for part_i, x_ne in enumerate(fa_exc_ne):
+            orig_idx = fa_exc_idx[part_i]
+            if inside(rp_ne, x_ne):
+                raise FenceError(f"rally point '{name}' is inside exclusion {orig_idx + 1} (no-fly area, flight area)")
             if edge_distance(rp_ne, x_ne) < MARGIN_M:
-                raise FenceError(f"rally point '{name}' is within {MARGIN_M:g} m of exclusion {x_idx + 1} (no-fly area)")
+                raise FenceError(
+                    f"rally point '{name}' is within {MARGIN_M:g} m of exclusion {orig_idx + 1} (no-fly area, flight area)"
+                )
 
         rallies.append({"name": name, "lat": lat_r, "lon": lon_r, "alt_m": round(alt_m, 2)})
 
-    alt_r = round(alt, 2)
-    min_alt_r = round(min_alt, 2)
     max_rally_alt = max((0.0, *(r["alt_m"] for r in rallies)))
-    rtl_limit = round(alt_r - RTL_CEILING_MARGIN_M, 2)
+    rtl_limit = round(fa_alt - RTL_CEILING_MARGIN_M, 2)
     if rtl_explicit is None:
         rtl_alt = round(max(min_alt_r, min(rtl_limit - max_rally_alt, 30.0)), 2)
-        if rtl_alt < 2.0 and alt_r >= 2.0:
+        if rtl_alt < 2.0 and fa_alt >= 2.0:
             rtl_alt = 2.0
     else:
         rtl_alt = round(rtl_explicit, 2)
-    if rtl_alt < 2.0 or rtl_alt > alt_r:
-        raise FenceError(f"rtl_return_alt_m: must be between 2 m and max_altitude_m ({alt_r:g} m)")
+    if rtl_alt < 2.0 or rtl_alt > fa_alt:
+        raise FenceError(
+            f"rtl_return_alt_m: must be between 2 m and flight area ceiling ({fa_alt:g} m, max_altitude_m {alt_r:g} m)"
+        )
     if min_alt_r > 0 and rtl_alt < min_alt_r:
         raise FenceError(f"rtl_return_alt_m ({rtl_alt:g} m) must be >= min_cruise_altitude_m ({min_alt_r:g} m)")
     rtl_climb = round(rtl_alt + max_rally_alt, 2)
@@ -201,10 +583,12 @@ def validate(body):
         if max_rally_alt > 0:
             raise FenceError(
                 f"return climb {rtl_climb:g} m (rtl_return_alt_m {rtl_alt:g} m + highest rally alt_m "
-                f"{max_rally_alt:g} m) exceeds max_altitude_m {alt_r:g} m - {RTL_CEILING_MARGIN_M:g} m ({rtl_limit:g} m)"
+                f"{max_rally_alt:g} m) exceeds flight area ceiling {fa_alt:g} m - {RTL_CEILING_MARGIN_M:g} m "
+                f"({rtl_limit:g} m, max_altitude_m {alt_r:g} m)"
             )
         raise FenceError(
-            f"rtl_return_alt_m ({rtl_alt:g} m) exceeds max_altitude_m {alt_r:g} m - {RTL_CEILING_MARGIN_M:g} m ({rtl_limit:g} m)"
+            f"rtl_return_alt_m ({rtl_alt:g} m) exceeds flight area ceiling {fa_alt:g} m - {RTL_CEILING_MARGIN_M:g} m "
+            f"({rtl_limit:g} m, max_altitude_m {alt_r:g} m)"
         )
 
     return {
@@ -214,6 +598,8 @@ def validate(body):
         "min_cruise_altitude_m": min_alt_r,
         "rtl_return_alt_m": rtl_alt,
         "rally_points": rallies,
+        "flight_area": flight_area,
+        "margin": margin,
     }
 
 
@@ -224,47 +610,99 @@ def _copy_fence(f):
 
 
 class Geofence:
-    def __init__(self, path):
+    def __init__(self, path, manifest_fn=None):
         self.path = Path(path).expanduser()
-        self._lock = threading.Lock()
-        self.fence = None
+        self._manifest_fn = manifest_fn or _default_manifest
+        self._lock = threading.RLock()
+        self._stored_boundary = None
+        self._file_error = None
         self.raw = None
-        self.error = None
+        self._cache_key = None
+        self._cached_fence = None
+        self._cached_error = None
         try:
             text = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             if self.path.is_symlink():
-                self.error = f"broken symlink {self.path}"
-                log.error("stored geofence %s invalid: %s", self.path, self.error)
+                self._file_error = f"broken symlink {self.path}"
+                log.error("stored geofence %s invalid: %s", self.path, self._file_error)
         except (OSError, UnicodeDecodeError) as e:
-            self.error = str(e)
-            log.error("stored geofence %s invalid: %s", self.path, self.error)
+            self._file_error = str(e)
+            log.error("stored geofence %s invalid: %s", self.path, self._file_error)
         else:
             try:
                 raw = json.loads(text)
             except ValueError as e:
                 self.raw = text
-                self.error = str(e)
-                log.error("stored geofence %s invalid: %s", self.path, self.error)
+                self._file_error = str(e)
+                log.error("stored geofence %s invalid: %s", self.path, self._file_error)
             else:
-                try:
-                    norm = validate(raw)
-                except FenceError as e:
+                if not isinstance(raw, dict):
                     self.raw = raw
-                    self.error = str(e)
-                    log.error("stored geofence %s invalid: %s", self.path, self.error)
+                    self._file_error = "geofence: expected a JSON object"
+                    log.error("stored geofence %s invalid: %s", self.path, self._file_error)
                 else:
-                    for meta_k in ("updated", "by"):
-                        if meta_k in raw:
-                            norm[meta_k] = raw[meta_k]
-                    self.fence = norm
+                    # Never trust flight_area or margin from disk; always recompute from the active manifest.
+                    self._stored_boundary = {k: v for k, v in raw.items() if k not in ("flight_area", "margin")}
+                    _, err = self._resolve()
+                    if err and self._cache_key is None:
+                        log.error("stored geofence %s invalid: %s", self.path, err)
+
+    def _resolve(self):
+        """Return (fence_dict_or_None, error_str_or_None), recomputing when the active manifest's basis changes."""
+        if self._file_error is not None:
+            return None, self._file_error
+        if self._stored_boundary is None:
+            return None, None
+        m = self._manifest_fn()
+        try:
+            margins = _margins_from_manifest(m)
+        except FenceError as e:
+            self.raw = self._stored_boundary
+            return None, str(e)
+        bkey = json.dumps(margins["basis"], sort_keys=True)
+        if self._cache_key == bkey:
+            self.raw = self._stored_boundary if self._cached_error else None
+            return self._cached_fence, self._cached_error
+        try:
+            norm = validate(self._stored_boundary, manifest=m)
+            for meta_k in ("updated", "by"):
+                if meta_k in self._stored_boundary:
+                    norm[meta_k] = self._stored_boundary[meta_k]
+        except FenceError as e:
+            err_s = str(e)
+            log.error("stored geofence %s invalid: %s", self.path, err_s)
+            self._cache_key = bkey
+            self._cached_fence = None
+            self._cached_error = err_s
+            self.raw = self._stored_boundary
+            return None, err_s
+        self._cache_key = bkey
+        self._cached_fence = norm
+        self._cached_error = None
+        self.raw = None
+        return norm, None
+
+    @property
+    def error(self):
+        with self._lock:
+            return self._resolve()[1]
+
+    @property
+    def fence(self):
+        with self._lock:
+            return _copy_fence(self._resolve()[0])
 
     def get(self):
         with self._lock:
-            return _copy_fence(self.fence)
+            return _copy_fence(self._resolve()[0])
 
-    def set(self, body, by):
-        f = {**validate(body), "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "by": by}
+    def set(self, body, by, *, manifest=None, homes=None):
+        m = self._manifest_fn() if manifest is None else manifest
+        validated = validate(body, manifest=m, homes=homes)
+        full = {**validated, "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "by": by}
+        # Store the drawn boundary plus margin (audit only); flight_area is always recomputed, never stored as truth.
+        disk_obj = {k: v for k, v in full.items() if k != "flight_area"}
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp_name = None
@@ -273,7 +711,7 @@ class Geofence:
                     "w", dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp", delete=False, encoding="utf-8"
                 ) as fp:
                     tmp_name = fp.name
-                    fp.write(json.dumps(f, indent=1))
+                    fp.write(json.dumps(disk_obj, indent=1))
                 os.chmod(tmp_name, 0o600)   # it's someone's property: not world-readable
                 os.replace(tmp_name, self.path)
             except BaseException:
@@ -283,16 +721,22 @@ class Geofence:
                     except OSError:
                         pass
                 raise
-            self.fence = f
+            self._stored_boundary = {k: v for k, v in disk_obj.items() if k != "margin"}
+            self._file_error = None
             self.raw = None
-            self.error = None
-        return _copy_fence(f)
+            self._cache_key = json.dumps(validated["margin"]["basis"], sort_keys=True)
+            self._cached_fence = full
+            self._cached_error = None
+        return _copy_fence(full)
 
     def clear(self):
         with self._lock:
-            self.fence = None
+            self._stored_boundary = None
+            self._file_error = None
             self.raw = None
-            self.error = None
+            self._cache_key = None
+            self._cached_fence = None
+            self._cached_error = None
             if self.path.exists() or self.path.is_symlink():
                 self.path.unlink()
 
@@ -301,10 +745,12 @@ class Geofence:
         f = self.get()
         if not f or home is None:
             return None
-        inc = [to_ne(home, a, b) for a, b in f["inclusion"]]
-        if not inside((0.0, 0.0), inc):
-            return None   # this drone's home isn't in the fence: not its site
-        exc = [[to_ne(home, a, b) for a, b in p] for p in f["exclusions"]]
+        boundary_inc = [to_ne(home, a, b) for a, b in f["inclusion"]]
+        if not inside((0.0, 0.0), boundary_inc):
+            return None   # this drone's home isn't in the property: not its site
+        fa = f["flight_area"]
+        inc = [to_ne(home, a, b) for a, b in fa["inclusion"]]
+        exc = [[to_ne(home, a, b) for a, b in p] for p in fa["exclusions"]]
         rallies = [to_ne(home, rp["lat"], rp["lon"]) for rp in (f.get("rally_points") or [])]
         return f, inc, exc, rallies
 
@@ -315,7 +761,8 @@ class Geofence:
         """Whether an invalid stored fence would apply to `home`. Fails closed (True) unless `home` is known
         and the raw stored fence has a valid inclusion polygon that does not contain `home`."""
         with self._lock:
-            err, raw = self.error, self.raw
+            _, err = self._resolve()
+            raw = self.raw
         if not err:
             return self.applies(home)
         if home is not None and isinstance(raw, dict):
@@ -332,24 +779,38 @@ class Geofence:
 
     def check(self, home, points=(), path=(), altitude=None, current_alt=None):
         """Refuse (FenceError with a reason) if the stored fence is invalid for this drone, if any point
-        (north, east from home) or path segment is outside the fence or inside an exclusion, if the altitude
-        is over `max_altitude_m`, or if horizontal motion leaves the Home/Rally vertical pad cylinder below
+        (north, east from home) or path segment is outside the flight area or inside an exclusion, if the altitude
+        is over the flight-area ceiling, or if horizontal motion leaves the Home/Rally vertical pad cylinder below
         (or with unknown altitude for) `min_cruise_altitude_m`. No-op when the fence doesn't apply."""
         with self._lock:
-            err = self.error
+            f_resolved, err = self._resolve()
         if err:
             if self.would_apply(home):
                 raise FenceError(f"stored fence invalid: {err}")
             return
-        loc = self._local(home)
-        if loc is None:
+        if not f_resolved or home is None:
             return
-        f, inc, exc, rallies = loc
+        boundary_inc = [to_ne(home, a, b) for a, b in f_resolved["inclusion"]]
+        if not inside((0.0, 0.0), boundary_inc):
+            return
+        fa = f_resolved["flight_area"]
+        inc = [to_ne(home, a, b) for a, b in fa["inclusion"]]
+        exc = [[to_ne(home, a, b) for a, b in p] for p in fa["exclusions"]]
+        rallies = [to_ne(home, rp["lat"], rp["lon"]) for rp in (f_resolved.get("rally_points") or [])]
+
+        h_margin = f_resolved["margin"]["horizontal_m"]
+        v_margin = f_resolved["margin"]["vertical_m"]
+        fa_alt = fa["max_altitude_m"]
         if altitude is not None:
             if isinstance(altitude, bool) or not math.isfinite(float(altitude)):
                 raise FenceError("altitude must be a finite number")
-            if altitude > f["max_altitude_m"]:
-                raise FenceError(f"{altitude:g} m is above the geofence's {f['max_altitude_m']:g} m limit")
+            if altitude > fa_alt:
+                raise FenceError(
+                    f"{altitude:g} m is above the flight area's {fa_alt:g} m ceiling "
+                    f"(property ceiling {f_resolved['max_altitude_m']:g} m - {v_margin} m stopping margin)"
+                )
+
+        outside_msg = f"is outside the flight area ({h_margin} m inside the property boundary so the drone can stop in time)"
         samples = [(p, True) for p in points]
         for a, b in path:   # every 2 m along each leg
             n = max(1, int(math.hypot(b[0] - a[0], b[1] - a[1]) // 2))
@@ -357,14 +818,36 @@ class Geofence:
         for p, is_target in samples:
             where = f"N{p[0]:.0f} E{p[1]:.0f}"
             if not inside(p, inc):
-                raise FenceError(f"{where} is outside the geofence" + ("" if is_target else " (on the way there)"))
+                raise FenceError(f"{where} {outside_msg}" + ("" if is_target else " (on the way there)"))
             if is_target and edge_distance(p, inc) < MARGIN_M:
-                raise FenceError(f"{where} is within {MARGIN_M:g} m of the geofence edge")
+                raise FenceError(f"{where} is within {MARGIN_M:g} m of the flight area edge")
             for x in exc:
                 if inside(p, x):
                     raise FenceError(f"{where} is inside a no-fly area of the geofence" + ("" if is_target else " (on the way there)"))
+                if is_target and edge_distance(p, x) < MARGIN_M:
+                    raise FenceError(f"{where} is within {MARGIN_M:g} m of a no-fly area edge")
 
-        min_floor = float(f.get("min_cruise_altitude_m") or 0.0)
+        if path:
+            from shapely.geometry import LineString, Polygon
+            from shapely.ops import unary_union
+
+            fa_poly = Polygon(inc)
+            exc_polys = [Polygon(x) for x in exc]
+            flyable_poly = fa_poly.difference(unary_union(exc_polys)) if exc_polys else fa_poly
+            for a, b in path:
+                if a == b:
+                    continue
+                seg = LineString([a, b])
+                if not fa_poly.covers(seg):
+                    outside = seg.difference(fa_poly)
+                    pt = outside.representative_point()
+                    raise FenceError(f"N{pt.x:.0f} E{pt.y:.0f} {outside_msg} (on the way there)")
+                if exc_polys and not flyable_poly.covers(seg):
+                    hit = seg.difference(flyable_poly)
+                    pt = hit.representative_point()
+                    raise FenceError(f"N{pt.x:.0f} E{pt.y:.0f} is inside a no-fly area of the geofence (on the way there)")
+
+        min_floor = float(f_resolved.get("min_cruise_altitude_m") or 0.0)
         if min_floor > 0 and samples:
             pads = [(0.0, 0.0), *rallies]
             in_single_pad = any(
