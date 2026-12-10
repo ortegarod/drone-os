@@ -15,6 +15,7 @@
 #include <optional>
 #include <algorithm>
 #include <cmath>
+#include <string>
 
 // Forward declaration (OffboardControl is in global namespace)
 class OffboardControl;
@@ -23,6 +24,8 @@ class OffboardControl;
 class DroneState;
 
 namespace drone_core {
+
+bool validate_mission(const std::vector<drone_interfaces::msg::Waypoint>& waypoints, std::string& why);
 
 struct MissionStatus {
     bool mission_valid = false;
@@ -52,10 +55,17 @@ public:
     // The handler hands control back to PX4, which flies the rest on its own.
     void set_mode_command_handler(std::function<void(uint16_t command)> handler);
 
+    // Supported MAVLink frame and mission commands
+    static constexpr uint8_t MAV_FRAME_LOCAL_NED = 1;
+    static constexpr uint16_t VEHICLE_CMD_NAV_WAYPOINT = 16;
+    static constexpr uint16_t VEHICLE_CMD_NAV_RETURN_TO_LAUNCH = 20;
+    static constexpr uint16_t VEHICLE_CMD_NAV_LAND = 21;
+
     // Core mission operations
-    bool upload_mission(const std::vector<drone_interfaces::msg::Waypoint>& waypoints, uint32_t& mission_id, float cruise_speed = 0.0f);
+    bool upload_mission(const std::vector<drone_interfaces::msg::Waypoint>& waypoints, uint32_t& mission_id,
+                        float cruise_speed, std::string& why);
     /** Cruise speed applied to the current mission (m/s). */
-    float get_cruise_speed() const { return cruise_speed_; }
+    float get_cruise_speed() const { std::lock_guard<std::mutex> l(status_mutex_); return cruise_speed_; }
     bool start_mission();
     bool pause_mission();
     bool resume_mission();
@@ -122,11 +132,6 @@ private:
     void update_mission_progress();
     void execute_current_waypoint();
     void check_waypoint_completion();  // Event-driven waypoint checking
-
-    // Mission command constants
-    static constexpr uint16_t VEHICLE_CMD_NAV_WAYPOINT = 16;
-    static constexpr uint16_t VEHICLE_CMD_NAV_LAND = 21;
-    static constexpr uint16_t VEHICLE_CMD_NAV_RETURN_TO_LAUNCH = 20;
 };
 
 } // namespace drone_core

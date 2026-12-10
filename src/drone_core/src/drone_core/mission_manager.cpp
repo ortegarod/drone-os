@@ -4,10 +4,70 @@
 #include <chrono>
 #include <thread>
 #include <cmath>
+#include <limits>
 
 using namespace std::chrono_literals;
 
 namespace drone_core {
+
+bool validate_mission(const std::vector<drone_interfaces::msg::Waypoint>& waypoints, std::string& why) {
+    if (waypoints.empty()) {
+        why = "Cannot upload empty mission";
+        return false;
+    }
+
+    const size_t n = waypoints.size();
+    const double max_flt = static_cast<double>(std::numeric_limits<float>::max());
+
+    for (size_t i = 0; i < n; ++i) {
+        const auto& wp = waypoints[i];
+        const std::string prefix = "item " + std::to_string(i) + ": ";
+
+        if (wp.frame != MissionManager::MAV_FRAME_LOCAL_NED) {
+            why = prefix + "frame " + std::to_string(static_cast<unsigned>(wp.frame)) +
+                  " not supported (only 1 = MAV_FRAME_LOCAL_NED)";
+            return false;
+        }
+
+        const bool is_waypoint = (wp.command == MissionManager::VEHICLE_CMD_NAV_WAYPOINT);
+        const bool is_terminal = (wp.command == MissionManager::VEHICLE_CMD_NAV_RETURN_TO_LAUNCH ||
+                                  wp.command == MissionManager::VEHICLE_CMD_NAV_LAND);
+        if (!is_waypoint && !is_terminal) {
+            why = prefix + "command " + std::to_string(wp.command) + " not supported";
+            return false;
+        }
+        if (is_terminal && i + 1 != n) {
+            why = prefix + "command " + std::to_string(wp.command) + " must be the last item";
+            return false;
+        }
+
+        if (is_waypoint) {
+            if (!std::isfinite(wp.latitude) || !std::isfinite(wp.longitude) || !std::isfinite(wp.altitude) ||
+                std::abs(wp.latitude) > max_flt || std::abs(wp.longitude) > max_flt) {
+                why = prefix + "position not finite";
+                return false;
+            }
+        }
+
+        if (!std::isfinite(wp.acceptance_radius)) {
+            why = prefix + "acceptance_radius not finite";
+            return false;
+        }
+
+        if (!std::isfinite(wp.hold_time) || wp.hold_time < 0.0f) {
+            why = prefix + "hold_time must be finite and >= 0";
+            return false;
+        }
+
+        if (!wp.autocontinue) {
+            why = prefix + "autocontinue=false not supported";
+            return false;
+        }
+    }
+
+    why.clear();
+    return true;
+}
 
 MissionManager::MissionManager(rclcpp::Node* node, const std::string& drone_namespace)
     : node_(node), namespace_(drone_namespace), next_mission_id_(1), offboard_control_(nullptr), drone_state_(nullptr) {
@@ -37,11 +97,15 @@ void MissionManager::set_mode_command_handler(std::function<void(uint16_t comman
     mode_command_handler_ = std::move(handler);
 }
 
-bool MissionManager::upload_mission(const std::vector<drone_interfaces::msg::Waypoint>& waypoints, uint32_t& mission_id, float cruise_speed) {
+bool MissionManager::upload_mission(const std::vector<drone_interfaces::msg::Waypoint>& waypoints,
+                                    uint32_t& mission_id,
+                                    float cruise_speed,
+                                    std::string& why) {
     std::lock_guard<std::mutex> lock(status_mutex_);
+    mission_id = mission_status_.mission_id;
 
-    if (waypoints.empty()) {
-        RCLCPP_ERROR(node_->get_logger(), "Cannot upload empty mission");
+    if (!validate_mission(waypoints, why)) {
+        RCLCPP_ERROR(node_->get_logger(), "[%s][Mission] Upload refused: %s", namespace_.c_str(), why.c_str());
         return false;
     }
 
