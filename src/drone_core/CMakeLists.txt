@@ -89,6 +89,11 @@ if(BUILD_TESTING)
   target_include_directories(test_safety_paths PUBLIC include)
   target_link_libraries(test_safety_paths drone_core_lib yaml-cpp)
   ament_target_dependencies(test_safety_paths rclcpp px4_msgs drone_interfaces std_msgs yaml-cpp)
+
+  ament_add_gtest(test_mission_control test/test_mission_control.cpp)
+  target_include_directories(test_mission_control PUBLIC include)
+  target_link_libraries(test_mission_control drone_core_lib)
+  ament_target_dependencies(test_mission_control rclcpp px4_msgs drone_interfaces std_msgs)
 endif()
 
 ament_package()

@@ -54,13 +54,6 @@ DroneController::DroneController(rclcpp::Node* node, const std::string& name, co
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] DroneState created.", name_.c_str());
 
     mission_manager_ = std::make_unique<drone_core::MissionManager>(node_, name_);
-    mission_manager_->subscribe_px4_topics(ns_);
-    mission_manager_->set_command_sender([this](uint16_t command, float p1, float p2, float p3) {
-        drone_agent_->sendVehicleCommand(command, p1, p2,
-            [this, command](uint8_t result) {
-                RCLCPP_INFO(node_->get_logger(), "[%s][Mission] Vehicle command %u ack result %u", name_.c_str(), command, result);
-            }, NAN, p3);
-    });
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] MissionManager created.", name_.c_str());
 
     failsafe_monitor_ = std::make_unique<drone_core::FailsafeMonitor>(node_, ns_);
@@ -1079,8 +1072,8 @@ void DroneController::mission_control_callback(const std::shared_ptr<rmw_request
             success = mission_manager_->clear_mission();
             message = success ? "Mission cleared" : "Failed to clear mission";
         } else if (request->command == "GOTO_ITEM") {
-            success = mission_manager_->goto_mission_item(request->item_index);
-            message = success ? "Going to mission item" : "Failed to go to mission item";
+            success = false;
+            message = "GOTO_ITEM is not supported: missions run from START/RESUME in PATROL";
         } else {
             message = "Unknown mission command: " + request->command;
         }
