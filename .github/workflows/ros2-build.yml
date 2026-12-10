@@ -1,0 +1,42 @@
+name: ROS 2 Workspace Build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - '.gitmodules'
+      - 'config/bvlos_release.json'
+      - 'scripts/ci/**'
+      - '.github/workflows/ros2-build.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - '.gitmodules'
+      - 'config/bvlos_release.json'
+      - 'scripts/ci/**'
+      - '.github/workflows/ros2-build.yml'
+
+jobs:
+  ros2-build:
+    name: ROS 2 Humble Build & Tests
+    runs-on: ubuntu-22.04
+    container: ros:humble
+    timeout-minutes: 30
+    defaults:
+      run:
+        # ros:humble's default sh can't source setup.bash
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Check PX4 message compatibility
+        run: ./scripts/ci/check_px4_msgs.sh
+
+      - name: Build and test ROS 2 workspace
+        run: |
+          . /opt/ros/humble/setup.bash
+          ./scripts/ci/build_ros2_ws.sh

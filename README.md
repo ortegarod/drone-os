@@ -21,12 +21,14 @@ This gets you from zero to a drone flying in simulation on a single machine. One
 ### 1. Clone
 
 ```bash
-# Clone PX4 Autopilot (in your workspace)
-git clone https://github.com/PX4/PX4-Autopilot.git
+# Clone PX4 Autopilot v1.15.4 (in your workspace)
+git clone --recursive --branch v1.15.4 https://github.com/PX4/PX4-Autopilot.git
 
 # Clone DroneOS (with px4-ros2-interface-lib, a submodule)
 git clone --recurse-submodules https://github.com/ortegarod/drone-os.git
 ```
+
+`main` is tested with PX4 `v1.15.4`, the vendored `px4_msgs` matching it, and `px4-ros2-interface-lib` `1.4.0` (submodule), checked by CI.
 
 ### 2. Start PX4 Simulation
 
