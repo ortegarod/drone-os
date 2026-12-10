@@ -141,7 +141,7 @@ public:
 private:
   void startLeg(const Eigen::Vector3f & pos, const Eigen::Vector3f & target, const rclcpp::Time & now)
   {
-    // Same rule as drone_core's OFFBOARD path (mission_manager.cpp:413, 545-548):
+    // Leg-timeout rule (computed once at leg start from full 3D leg length and cruise speed):
     // expected = min(leg / cruise + 10, 300) s; timeout = max(expected, 5) * multiplier.
     const float cruise = _p.plan.cruise_speed > 0.1f ? _p.plan.cruise_speed : 5.0f;
     const float expected = std::min((target - pos).norm() / cruise + 10.0f, 300.0f);
