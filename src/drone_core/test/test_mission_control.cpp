@@ -15,11 +15,17 @@
 #include <vector>
 
 #include "drone_core/drone_controller.hpp"
+#include <drone_interfaces/msg/patrol_plan.hpp>
+#include <drone_interfaces/msg/patrol_status.hpp>
 #include <drone_interfaces/msg/waypoint.hpp>
 #include <drone_interfaces/srv/get_mission_status.hpp>
+#include <drone_interfaces/srv/get_state.hpp>
 #include <drone_interfaces/srv/mission_control.hpp>
 #include <drone_interfaces/srv/upload_mission.hpp>
+#include <px4_msgs/msg/offboard_control_mode.hpp>
+#include <px4_msgs/msg/vehicle_command.hpp>
 #include <px4_msgs/msg/vehicle_command_ack.hpp>
+#include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 #include <px4_msgs/srv/vehicle_command.hpp>
 
@@ -416,6 +422,417 @@ TEST_P(MissionUploadRefusalTest, RefusesInvalidItemAndPreservesPriorMission) {
 INSTANTIATE_TEST_SUITE_P(RefusedUploads, MissionUploadRefusalTest,
                          ::testing::ValuesIn(make_refusal_cases()),
                          [](const ::testing::TestParamInfo<RefusalCase>& info) { return info.param.name; });
+
+namespace {
+
+struct RecordedPx4Command {
+    px4_msgs::msg::VehicleCommand cmd;
+    std::chrono::steady_clock::time_point rx_time;
+};
+
+struct AirbornePatrolHarness {
+    ScopedTempDir tmp;
+    std::string drone_name;
+    rclcpp::Node::SharedPtr ctrl_node;
+    rclcpp::Node::SharedPtr px4_node;
+    rclcpp::Node::SharedPtr client_node;
+    std::vector<rclcpp::Node::SharedPtr> nodes;
+
+    std::mutex mu;
+    std::vector<RecordedPx4Command> commands;
+    std::atomic<int> offboard_mode_msgs{0};
+    std::atomic<uint8_t> sim_nav_state{px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER};
+    std::atomic<bool> publish_patrol_hb{false};
+    uint8_t patrol_nav_state{23};
+
+    rclcpp::Service<px4_msgs::srv::VehicleCommand>::SharedPtr cmd_srv;
+    rclcpp::Publisher<px4_msgs::msg::VehicleStatus>::SharedPtr status_pub;
+    rclcpp::Publisher<px4_msgs::msg::VehicleLocalPosition>::SharedPtr lpos_pub;
+    rclcpp::Subscription<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_sub;
+    rclcpp::Publisher<drone_interfaces::msg::PatrolStatus>::SharedPtr patrol_status_pub;
+    rclcpp::Subscription<drone_interfaces::msg::PatrolPlan>::SharedPtr patrol_plan_sub;
+    rclcpp::TimerBase::SharedPtr px4_timer;
+    rclcpp::TimerBase::SharedPtr patrol_timer;
+
+    std::vector<drone_interfaces::msg::PatrolPlan> received_plans;
+    std::vector<std::chrono::steady_clock::time_point> plan_rx_times;
+
+    std::unique_ptr<DroneController> ctrl;
+    rclcpp::Client<drone_interfaces::srv::UploadMission>::SharedPtr upload_client;
+    rclcpp::Client<drone_interfaces::srv::MissionControl>::SharedPtr mc_client;
+    rclcpp::Client<drone_interfaces::srv::GetMissionStatus>::SharedPtr status_client;
+    rclcpp::Client<drone_interfaces::srv::GetState>::SharedPtr state_client;
+    rclcpp::Client<px4_msgs::srv::VehicleCommand>::SharedPtr px4_cmd_probe;
+
+    explicit AirbornePatrolHarness(bool with_patrol = false) {
+        static std::atomic<int> seq{0};
+        const int id = ++seq;
+        ::setenv("DRONEOS_PX4_PARAMS_DIR", tmp.path().c_str(), 1);
+        drone_name = "d_patrol_" + std::to_string(id);
+        const std::string px4_ns = "/" + drone_name + "_px4/fmu/";
+
+        ctrl_node = std::make_shared<rclcpp::Node>("test_patrol_ctrl_" + std::to_string(id));
+        px4_node = std::make_shared<rclcpp::Node>("test_patrol_px4_" + std::to_string(id));
+        client_node = std::make_shared<rclcpp::Node>("test_patrol_client_" + std::to_string(id));
+        nodes = {ctrl_node, px4_node, client_node};
+
+        cmd_srv = px4_node->create_service<px4_msgs::srv::VehicleCommand>(
+            px4_ns + "vehicle_command",
+            [this](const std::shared_ptr<px4_msgs::srv::VehicleCommand::Request> req,
+                   std::shared_ptr<px4_msgs::srv::VehicleCommand::Response> res) {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    commands.push_back({req->request, std::chrono::steady_clock::now()});
+                }
+                res->reply.command = req->request.command;
+                res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+            });
+
+        status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
+            px4_ns + "out/vehicle_status", rclcpp::QoS(1).best_effort());
+        lpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
+            px4_ns + "out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+        offboard_sub = px4_node->create_subscription<px4_msgs::msg::OffboardControlMode>(
+            px4_ns + "in/offboard_control_mode",
+            rclcpp::QoS(rclcpp::QoSInitialization(RMW_QOS_POLICY_HISTORY_KEEP_LAST, 5)).best_effort(),
+            [this](const px4_msgs::msg::OffboardControlMode::SharedPtr) {
+                offboard_mode_msgs.fetch_add(1, std::memory_order_relaxed);
+            });
+
+        patrol_status_pub = px4_node->create_publisher<drone_interfaces::msg::PatrolStatus>(
+            "/" + drone_name + "/patrol/status", rclcpp::QoS(10).reliable());
+        patrol_plan_sub = client_node->create_subscription<drone_interfaces::msg::PatrolPlan>(
+            "/" + drone_name + "/patrol/plan", rclcpp::QoS(1).reliable().transient_local(),
+            [this](const drone_interfaces::msg::PatrolPlan::SharedPtr msg) {
+                std::lock_guard<std::mutex> lock(mu);
+                received_plans.push_back(*msg);
+                plan_rx_times.push_back(std::chrono::steady_clock::now());
+            });
+
+        ctrl = std::make_unique<DroneController>(ctrl_node.get(), drone_name, px4_ns, 1);
+
+        publish_patrol_hb.store(with_patrol);
+        publish_px4_telemetry();
+        px4_timer = px4_node->create_wall_timer(100ms, [this]() { publish_px4_telemetry(); });
+        patrol_timer = px4_node->create_wall_timer(200ms, [this]() {
+            if (!publish_patrol_hb.load()) {
+                return;
+            }
+            drone_interfaces::msg::PatrolStatus ps{};
+            ps.stamp = px4_node->get_clock()->now();
+            ps.registered = true;
+            ps.nav_state = patrol_nav_state;
+            ps.mode_name = "PATROL";
+            ps.state = "IDLE";
+            patrol_status_pub->publish(ps);
+        });
+
+        upload_client =
+            client_node->create_client<drone_interfaces::srv::UploadMission>("/" + drone_name + "/upload_mission");
+        mc_client =
+            client_node->create_client<drone_interfaces::srv::MissionControl>("/" + drone_name + "/mission_control");
+        status_client = client_node->create_client<drone_interfaces::srv::GetMissionStatus>(
+            "/" + drone_name + "/get_mission_status");
+        state_client = client_node->create_client<drone_interfaces::srv::GetState>("/" + drone_name + "/get_state");
+        px4_cmd_probe = client_node->create_client<px4_msgs::srv::VehicleCommand>(px4_ns + "vehicle_command");
+    }
+
+    void publish_px4_telemetry() {
+        px4_msgs::msg::VehicleStatus vs{};
+        vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+        const uint8_t nav = sim_nav_state.load();
+        vs.nav_state = nav;
+        vs.nav_state_user_intention = nav;
+        vs.takeoff_time = 1000;  // non-zero while armed -> LandingState::AIRBORNE
+        vs.pre_flight_checks_pass = true;
+        status_pub->publish(vs);
+
+        px4_msgs::msg::VehicleLocalPosition lpos{};
+        lpos.xy_valid = true;
+        lpos.z_valid = true;
+        lpos.v_xy_valid = true;
+        lpos.v_z_valid = true;
+        lpos.heading_good_for_control = true;
+        lpos.x = 0.0f;
+        lpos.y = 0.0f;
+        lpos.z = -30.0f;
+        lpos.heading = 0.0f;
+        lpos_pub->publish(lpos);
+    }
+
+    template <typename StatePred>
+    bool wait_drone_state(StatePred pred, std::chrono::milliseconds timeout = 2500ms) {
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < timeout) {
+            const auto st = get_drone_state();
+            if (st && pred(*st)) {
+                return true;
+            }
+            spin_nodes_until(nodes, []() { return false; }, 25ms);
+        }
+        const auto st = get_drone_state();
+        return st && pred(*st);
+    }
+
+    bool wait_ready() {
+        if (!spin_nodes_until(nodes, [this]() {
+                return ctrl->get_arming_state() == ArmingState::ARMED &&
+                       ctrl->get_nav_state() == NavState::AUTO_LOITER &&
+                       upload_client->service_is_ready() &&
+                       mc_client->service_is_ready() &&
+                       status_client->service_is_ready() &&
+                       state_client->service_is_ready() &&
+                       px4_cmd_probe->service_is_ready();
+            })) {
+            return false;
+        }
+        return wait_drone_state([](const drone_interfaces::srv::GetState::Response& st) {
+            return st.position_valid && st.arming_state == "ARMED" && st.landing_state == "AIRBORNE";
+        });
+    }
+
+    drone_interfaces::srv::GetState::Response::SharedPtr get_drone_state() {
+        auto req = std::make_shared<drone_interfaces::srv::GetState::Request>();
+        auto fut = state_client->async_send_request(req);
+        if (!spin_nodes_until(nodes, [&]() { return fut.wait_for(0s) == std::future_status::ready; })) {
+            return nullptr;
+        }
+        return fut.get();
+    }
+
+    drone_interfaces::srv::UploadMission::Response::SharedPtr upload(
+        const std::vector<drone_interfaces::msg::Waypoint>& waypoints, float cruise_speed = 0.0f) {
+        auto req = std::make_shared<drone_interfaces::srv::UploadMission::Request>();
+        req->waypoints = waypoints;
+        req->cruise_speed = cruise_speed;
+        auto fut = upload_client->async_send_request(req);
+        if (!spin_nodes_until(nodes, [&]() { return fut.wait_for(0s) == std::future_status::ready; })) {
+            return nullptr;
+        }
+        return fut.get();
+    }
+
+    drone_interfaces::srv::MissionControl::Response::SharedPtr control(const std::string& cmd) {
+        auto req = std::make_shared<drone_interfaces::srv::MissionControl::Request>();
+        req->command = cmd;
+        auto fut = mc_client->async_send_request(req);
+        if (!spin_nodes_until(nodes, [&]() { return fut.wait_for(0s) == std::future_status::ready; })) {
+            return nullptr;
+        }
+        return fut.get();
+    }
+
+    drone_interfaces::srv::GetMissionStatus::Response::SharedPtr get_status() {
+        auto req = std::make_shared<drone_interfaces::srv::GetMissionStatus::Request>();
+        auto fut = status_client->async_send_request(req);
+        if (!spin_nodes_until(nodes, [&]() { return fut.wait_for(0s) == std::future_status::ready; })) {
+            return nullptr;
+        }
+        return fut.get();
+    }
+
+    std::vector<RecordedPx4Command> snapshot_commands() {
+        std::lock_guard<std::mutex> lock(mu);
+        return commands;
+    }
+
+    void clear_commands() {
+        std::lock_guard<std::mutex> lock(mu);
+        commands.clear();
+    }
+};
+
+}  // namespace
+
+TEST(MissionControlTest, StartWithoutPatrolIsRefusedAndSendsNoPx4Command) {
+    AirbornePatrolHarness h(/*with_patrol=*/false);
+    ASSERT_TRUE(h.wait_ready());
+
+    const auto up = h.upload(make_fleet_api_patrol_items());
+    ASSERT_NE(up, nullptr);
+    ASSERT_TRUE(up->success);
+
+    const auto res = h.control("START");
+    ASSERT_NE(res, nullptr);
+    EXPECT_FALSE(res->success);
+    EXPECT_EQ(res->message,
+              "START refused: PATROL mode is not available on " + h.drone_name +
+                  " (drone_patrol not running or not registered with PX4)");
+
+    // Spin for 1.5 s: legacy OFFBOARD fallback would engage OffboardControl and send DO_SET_MODE(6) at ~1.1 s.
+    spin_nodes_until(h.nodes, []() { return false; }, 1500ms);
+
+    const auto cmds = h.snapshot_commands();
+    EXPECT_TRUE(cmds.empty())
+        << "Expected 0 PX4 commands within 1.5 s, got " << cmds.size()
+        << " (first cmd=" << (cmds.empty() ? 0u : cmds.front().cmd.command)
+        << ", param2=" << (cmds.empty() ? 0.0f : cmds.front().cmd.param2) << ")";
+    EXPECT_EQ(h.offboard_mode_msgs.load(), 0);
+
+    const auto st = h.get_status();
+    ASSERT_NE(st, nullptr);
+    EXPECT_TRUE(st->mission_valid);
+    EXPECT_FALSE(st->mission_running);
+    EXPECT_FALSE(st->mission_finished);
+    EXPECT_FALSE(st->mission_failed);
+    EXPECT_FALSE(st->mission_paused);
+    EXPECT_EQ(st->current_item, 0u);
+    EXPECT_EQ(st->total_items, 3u);
+}
+
+TEST(MissionControlTest, ResumeWithoutPatrolIsRefusedAndSendsNoPx4Command) {
+    AirbornePatrolHarness h(/*with_patrol=*/false);
+    ASSERT_TRUE(h.wait_ready());
+
+    const auto up = h.upload(make_fleet_api_patrol_items());
+    ASSERT_NE(up, nullptr);
+    ASSERT_TRUE(up->success);
+
+    const auto res = h.control("RESUME");
+    ASSERT_NE(res, nullptr);
+    EXPECT_FALSE(res->success);
+    EXPECT_EQ(res->message,
+              "RESUME refused: PATROL mode is not available on " + h.drone_name +
+                  " (drone_patrol not running or not registered with PX4)");
+
+    spin_nodes_until(h.nodes, []() { return false; }, 1500ms);
+
+    const auto cmds = h.snapshot_commands();
+    EXPECT_TRUE(cmds.empty())
+        << "Expected 0 PX4 commands within 1.5 s, got " << cmds.size()
+        << " (first cmd=" << (cmds.empty() ? 0u : cmds.front().cmd.command)
+        << ", param2=" << (cmds.empty() ? 0.0f : cmds.front().cmd.param2) << ")";
+    EXPECT_EQ(h.offboard_mode_msgs.load(), 0);
+
+    const auto st = h.get_status();
+    ASSERT_NE(st, nullptr);
+    EXPECT_TRUE(st->mission_valid);
+    EXPECT_FALSE(st->mission_running);
+    EXPECT_FALSE(st->mission_finished);
+    EXPECT_FALSE(st->mission_failed);
+    EXPECT_FALSE(st->mission_paused);
+    EXPECT_EQ(st->current_item, 0u);
+    EXPECT_EQ(st->total_items, 3u);
+}
+
+TEST(MissionControlTest, StartWithPatrolPublishesPlanThenSetNavState) {
+    AirbornePatrolHarness h(/*with_patrol=*/true);
+    ASSERT_TRUE(h.wait_ready());
+
+    // Ensure at least one 5 Hz PatrolStatus heartbeat has arrived so PATROL is registered.
+    h.sim_nav_state.store(23);
+    ASSERT_TRUE(h.wait_drone_state([](const drone_interfaces::srv::GetState::Response& st) {
+        return st.nav_state == "PATROL";
+    }));
+    h.sim_nav_state.store(px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER);
+    ASSERT_TRUE(spin_nodes_until(h.nodes, [&]() {
+        return h.ctrl->get_nav_state() == NavState::AUTO_LOITER;
+    }));
+    h.clear_commands();
+
+    const auto uploaded = make_fleet_api_patrol_items();
+    const auto up = h.upload(uploaded, 6.0f);
+    ASSERT_NE(up, nullptr);
+    ASSERT_TRUE(up->success);
+
+    const auto res = h.control("START");
+    ASSERT_NE(res, nullptr);
+    ASSERT_TRUE(res->success) << res->message;
+
+    ASSERT_TRUE(spin_nodes_until(h.nodes, [&]() {
+        std::lock_guard<std::mutex> lock(h.mu);
+        return !h.received_plans.empty() && !h.commands.empty();
+    }));
+
+    drone_interfaces::msg::PatrolPlan plan;
+    std::chrono::steady_clock::time_point plan_time;
+    RecordedPx4Command nav_cmd;
+    {
+        std::lock_guard<std::mutex> lock(h.mu);
+        ASSERT_EQ(h.received_plans.size(), 1u);
+        plan = h.received_plans.front();
+        plan_time = h.plan_rx_times.front();
+        ASSERT_EQ(h.commands.size(), 1u);
+        nav_cmd = h.commands.front();
+    }
+
+    EXPECT_EQ(plan.mission_id, 1u);
+    EXPECT_EQ(plan.start_item, 0u);
+    EXPECT_FLOAT_EQ(plan.cruise_speed, 6.0f);
+    ASSERT_EQ(plan.points.size(), uploaded.size());
+    EXPECT_FLOAT_EQ(plan.points[0].x, 20.0f);
+    EXPECT_FLOAT_EQ(plan.points[0].y, 0.0f);
+    EXPECT_FLOAT_EQ(plan.points[0].z, -30.0f);
+    EXPECT_EQ(plan.points[0].command, 16u);
+    EXPECT_FLOAT_EQ(plan.points[1].x, 20.0f);
+    EXPECT_FLOAT_EQ(plan.points[1].y, 20.0f);
+    EXPECT_FLOAT_EQ(plan.points[1].z, -30.0f);
+    EXPECT_EQ(plan.points[1].command, 16u);
+    EXPECT_EQ(plan.points[2].command, 20u);
+
+    EXPECT_EQ(nav_cmd.cmd.command, px4_msgs::msg::VehicleCommand::VEHICLE_CMD_SET_NAV_STATE);
+    EXPECT_FLOAT_EQ(nav_cmd.cmd.param1, 23.0f);
+    EXPECT_LE(plan_time, nav_cmd.rx_time);
+}
+
+TEST(MissionControlTest, PauseRunningPatrolMissionSendsHoldAndMarksPaused) {
+    AirbornePatrolHarness h(/*with_patrol=*/true);
+    ASSERT_TRUE(h.wait_ready());
+
+    // Confirm PATROL registration via get_state before starting in AUTO_LOITER.
+    h.sim_nav_state.store(23);
+    ASSERT_TRUE(h.wait_drone_state([](const drone_interfaces::srv::GetState::Response& st) {
+        return st.nav_state == "PATROL";
+    }));
+    h.sim_nav_state.store(px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER);
+    ASSERT_TRUE(spin_nodes_until(h.nodes, [&]() {
+        return h.ctrl->get_nav_state() == NavState::AUTO_LOITER;
+    }));
+    h.clear_commands();
+
+    const auto up = h.upload(make_fleet_api_patrol_items());
+    ASSERT_NE(up, nullptr);
+    ASSERT_TRUE(up->success);
+
+    const auto start_res = h.control("START");
+    ASSERT_NE(start_res, nullptr);
+    ASSERT_TRUE(start_res->success) << start_res->message;
+
+    ASSERT_TRUE(spin_nodes_until(h.nodes, [&]() {
+        const auto cmds = h.snapshot_commands();
+        return !cmds.empty() &&
+               cmds.front().cmd.command == px4_msgs::msg::VehicleCommand::VEHICLE_CMD_SET_NAV_STATE;
+    }));
+
+    // Vehicle enters PATROL (nav_state = 23).
+    h.sim_nav_state.store(23);
+    ASSERT_TRUE(h.wait_drone_state([](const drone_interfaces::srv::GetState::Response& st) {
+        return st.nav_state == "PATROL";
+    }));
+    h.clear_commands();
+
+    const auto pause_res = h.control("PAUSE");
+    ASSERT_NE(pause_res, nullptr);
+    EXPECT_TRUE(pause_res->success) << pause_res->message;
+
+    ASSERT_TRUE(spin_nodes_until(h.nodes, [&]() {
+        return !h.snapshot_commands().empty();
+    }));
+    const auto cmds = h.snapshot_commands();
+    ASSERT_EQ(cmds.size(), 1u);
+    EXPECT_EQ(cmds.front().cmd.command, px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE);
+    EXPECT_FLOAT_EQ(cmds.front().cmd.param1, 1.0f);
+    EXPECT_FLOAT_EQ(cmds.front().cmd.param2, 4.0f);
+    EXPECT_FLOAT_EQ(cmds.front().cmd.param3, 3.0f);
+
+    const auto st = h.get_status();
+    ASSERT_NE(st, nullptr);
+    EXPECT_TRUE(st->mission_valid);
+    EXPECT_FALSE(st->mission_running);
+    EXPECT_TRUE(st->mission_paused);
+    EXPECT_FALSE(st->mission_failed);
+    EXPECT_FALSE(st->mission_finished);
+}
 
 int main(int argc, char** argv) {
     rclcpp::init(argc, argv);

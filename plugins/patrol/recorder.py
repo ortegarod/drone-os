@@ -164,7 +164,7 @@ class PatrolRecorder:
         mode = state.get("nav_state")
         armed = state.get("arming_state") == "ARMED"
         if mode != rep["_mode"]:
-            # On disarm PX4 restores the last user-chosen mode (OFFBOARD after a patrol), which isn't
+            # On disarm PX4 restores the last user-chosen mode (PATROL after a patrol), which isn't
             # a flight event [commander/UserModeIntention.cpp:88-91 on v1.15.4].
             if rep["_mode"] is not None and armed:
                 rep["events"].append(self._event(f"mode {rep['_mode']} -> {mode}", state, home_z))
@@ -196,7 +196,7 @@ class PatrolRecorder:
             for i in range(rep["_item"], min(item, len(rep["points"]))):
                 self._reached(rep, i, state, home_z)
             rep["_item"] = max(rep["_item"], item)
-        # a timeout or lost OFFBOARD fails the mission (the drone holds) instead of
+        # a PATROL leg timeout, lost heartbeat, or leaving PATROL fails the mission instead of
         # advancing. Older drone_core doesn't send these fields.
         if ms and ms.get("mission_failed") and not rep.get("_mission_failed"):
             rep["_mission_failed"] = ms.get("failure_reason") or "mission failed"

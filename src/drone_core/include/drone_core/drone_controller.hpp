@@ -217,7 +217,7 @@ private:
     int offboard_disarmed_ticks_{0};  // seconds the setpoint stream has run while disarmed
 
     // Hard rule: once PX4 leaves OFFBOARD (failsafe, RC, GCS, anything), stop publishing
-    // offboard setpoints and abort any running mission, so PX4's own mode (e.g. RTL) is never fought.
+    // manual offboard setpoints so PX4's own mode (e.g. RTL) is never fought.
     void offboard_guard_check();
     rclcpp::TimerBase::SharedPtr offboard_guard_timer_;
     NavState last_nav_state_{NavState::UNKNOWN};

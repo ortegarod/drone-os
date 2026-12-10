@@ -99,34 +99,12 @@ DroneController::DroneController(rclcpp::Node* node, const std::string& name, co
 
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] All services created.", name_.c_str());
 
-    // Set offboard control reference in mission manager for waypoint execution
-    mission_manager_->set_offboard_control(offboard_control_.get());
-    RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission manager configured with offboard control.", name_.c_str());
-
-    // Set drone state reference in mission manager for position-based waypoint completion
+    // Set drone state reference in mission manager for mode feedback
     mission_manager_->set_drone_state(drone_state_.get());
     RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission manager configured with drone state feedback.", name_.c_str());
 
-    // Final RTL/LAND mission items hand control back to PX4
-    mission_manager_->set_mode_command_handler([this](uint16_t command) {
-        if (command == VehicleCommand::VEHICLE_CMD_NAV_RETURN_TO_LAUNCH) {
-            return_to_launch();
-        } else {
-            land();
-        }
-    });
-
-    // Mission failure (timeout / OFFBOARD never engaged): hold where we are. Freeze the stream on the current
-    // pose, then hand over to PX4 Hold; the OFFBOARD guard stops the stream once PX4 has switched.
+    // Mission failure where drone_core must recover PX4 (PATROL never engaged or arming rejected): command Hold.
     mission_manager_->set_failure_handler([this](const std::string& reason) {
-        float cx, cy, cz;
-        if (offboard_control_->is_active() && drone_state_->get_latest_local_position(cx, cy, cz)) {
-            const float yaw = drone_state_->get_latest_local_yaw();
-            offboard_control_->set_goto_target(cx, cy, cz, std::isnan(yaw) ? NAN : yaw, 1.0f, 1.0f);
-        }
-        if (get_nav_state() != NavState::OFFBOARD && offboard_control_->is_active()) {
-            offboard_control_->stop();
-        }
         RCLCPP_WARN(node_->get_logger(), "[%s][Controller] Mission failed (%s); switching to Hold.", name_.c_str(), reason.c_str());
         drone_agent_->sendVehicleCommandFull(VehicleCommand::VEHICLE_CMD_DO_SET_MODE, 1.0f, 4.0f, 3.0f, NAN, NAN, NAN, NAN,
             [this](uint8_t result) {
@@ -153,21 +131,13 @@ void DroneController::offboard_guard_check() {
             RCLCPP_WARN(node_->get_logger(), "[%s][Controller] PX4 left OFFBOARD; stopping offboard setpoints.", name_.c_str());
             offboard_control_->stop();
         }
-        if (mission_manager_->get_mission_status().mission_running && !mission_manager_->is_delegated()) {
-            RCLCPP_WARN(node_->get_logger(), "[%s][Controller] PX4 left OFFBOARD; aborting running mission.", name_.c_str());
-            mission_manager_->fail_mission("PX4 left OFFBOARD (now " + nav_state_enum_to_string(nav) + ")", false);
-        }
     }
-    // In flight, stale local position (no PX4 data > 1 s) means drone_core is steering blind: stop the stream and
-    // abort the mission so PX4's offboard-loss failsafe (COM_OBL_RC_ACT) takes over. On the ground, do nothing.
+    // In flight, stale local position (no PX4 data > 1 s) means drone_core is steering blind: stop the manual
+    // offboard stream so PX4's offboard-loss failsafe (COM_OBL_RC_ACT) takes over. On the ground, do nothing.
     if (get_arming_state() == ArmingState::ARMED && drone_state_->is_local_position_stale()) {
         if (offboard_control_->is_active()) {
             RCLCPP_WARN(node_->get_logger(), "[%s][Controller] Local position stale (>1 s) in flight; stopping offboard setpoints.", name_.c_str());
             offboard_control_->stop();
-        }
-        if (mission_manager_->get_mission_status().mission_running && !mission_manager_->is_delegated()) {
-            RCLCPP_WARN(node_->get_logger(), "[%s][Controller] Local position stale (>1 s) in flight; aborting running mission.", name_.c_str());
-            mission_manager_->fail_mission("local position stale (>1 s) in flight", false);
         }
     }
     if (nav != NavState::UNKNOWN) {
@@ -1012,65 +982,29 @@ void DroneController::mission_control_callback(const std::shared_ptr<rmw_request
             RCLCPP_WARN(node_->get_logger(), "[%s][Controller] %s", name_.c_str(), busy.c_str());
         } else if (request->command == "START" || request->command == "RESUME") {
             const bool is_start = request->command == "START";
-            const NavState nav = get_nav_state();
-            const bool in_offboard = nav == NavState::OFFBOARD;
-            const bool airborne = get_arming_state() == ArmingState::ARMED &&
-                                  drone_state_->get_landing_state() == LandingState::AIRBORNE;
-            float cx, cy, cz;
             uint8_t patrol_id = 0;
             if (patrol_available(patrol_id)) {
                 // fly the mission in the PX4 external mode PATROL (from the air or from the ground)
                 success = patrol_start(is_start, message);
-            } else if (!in_offboard && !airborne) {
-                success = false;
-                message = std::string(is_start ? "START" : "RESUME") + " refused: PX4 is in " + nav_state_enum_to_string(nav) +
-                          " and the vehicle is not airborne. Take off first (takeoff_to) or switch to OFFBOARD (set_offboard).";
-            } else if (!in_offboard && !drone_state_->get_latest_local_position(cx, cy, cz)) {
-                success = false;
-                message = "Mission refused: no valid local position to engage OFFBOARD";
             } else {
-                success = is_start ? mission_manager_->start_mission() : mission_manager_->resume_mission();
-                if (!success) {
-                    message = is_start ? "Failed to start mission (no valid mission uploaded?)" : "Failed to resume mission";
-                } else if (in_offboard) {
-                    message = is_start ? "Mission started" : "Mission resumed";
-                } else {
-                    // Airborne in a PX4 mode (e.g. Hold after takeoff_to): engage OFFBOARD ourselves. PX4 only accepts
-                    // OFFBOARD with a live setpoint stream (offboardCheck.cpp:47-65, mode_requirements.cpp:132;
-                    // user guide flight_modes/offboard.md:8,26), so stream first and switch 1.1 s later. The mission
-                    // leg clock only starts once PX4 is in OFFBOARD; if PX4 never switches, the mission fails in 5 s.
-                    offboard_control_->start();
-                    run_after(std::chrono::milliseconds(1100), [this]() {
-                        if (!offboard_control_->is_active() || !mission_manager_->get_mission_status().mission_running) {
-                            return;
-                        }
-                        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission: switching PX4 to OFFBOARD.", name_.c_str());
-                        this->set_mode(Px4CustomMode::OFFBOARD);
-                    });
-                    message = std::string(is_start ? "Mission started" : "Mission resumed") + "; switching PX4 from " +
-                              nav_state_enum_to_string(nav) + " to OFFBOARD";
-                }
+                success = false;
+                message = std::string(is_start ? "START" : "RESUME") +
+                          " refused: PATROL mode is not available on " + name_ +
+                          " (drone_patrol not running or not registered with PX4)";
+                RCLCPP_WARN(node_->get_logger(), "[%s][Controller] %s", name_.c_str(), message.c_str());
             }
-        } else if ((request->command == "PAUSE" || request->command == "STOP") &&
-                   (mission_manager_->is_delegated() ||
-                    (drone_state_->get_patrol_nav_state() != 0 &&
-                     drone_state_->get_raw_nav_state() == drone_state_->get_patrol_nav_state()))) {
-            // mission flown by PATROL -> stop tracking it here, then PX4 Hold (PATROL deactivates)
+        } else if (request->command == "PAUSE" || request->command == "STOP") {
             const bool pause = request->command == "PAUSE";
             success = pause ? mission_manager_->pause_mission() : mission_manager_->stop_mission();
             if (drone_state_->get_patrol_nav_state() != 0 &&
                 drone_state_->get_raw_nav_state() == drone_state_->get_patrol_nav_state()) {
                 send_hold(pause ? "mission PAUSE" : "mission STOP");
                 success = true;
+                message = pause ? "Mission paused (PX4 Hold)" : "Mission stopped (PX4 Hold)";
+            } else {
+                message = success ? (pause ? "Mission paused" : "Mission stopped")
+                                  : (pause ? "Failed to pause mission" : "Failed to stop mission");
             }
-            message = success ? (pause ? "Mission paused (PX4 Hold)" : "Mission stopped (PX4 Hold)")
-                              : (pause ? "Failed to pause mission" : "Failed to stop mission");
-        } else if (request->command == "PAUSE") {
-            success = mission_manager_->pause_mission();
-            message = success ? "Mission paused" : "Failed to pause mission";
-        } else if (request->command == "STOP") {
-            success = mission_manager_->stop_mission();
-            message = success ? "Mission stopped" : "Failed to stop mission";
         } else if (request->command == "CLEAR") {
             success = mission_manager_->clear_mission();
             message = success ? "Mission cleared" : "Failed to clear mission";

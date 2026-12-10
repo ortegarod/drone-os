@@ -1097,8 +1097,8 @@ def cmd_patrol(fleet, name, args):
         _wait_for(fleet, name, lambda s, hz: s.get("arming_state") == "ARMED" and abs((hz - s["local_z"]) - altitude) <= 1.0,
                   60, f"reach {altitude:g} m")
         state, home_z = _need(fleet, name)
-    # drone_core picks the flight mode itself on START: its PATROL external mode when that's
-    # running, otherwise OFFBOARD. It refuses rather than fly a silent hover.
+    # drone_core flies every mission in its PATROL external mode on START; if PATROL is not
+    # running and registered with PX4, START is refused rather than flying a fallback mode.
     z = home_z - altitude
     items = [{"command": 16, "frame": 1, "latitude": n, "longitude": e, "altitude": z, "yaw": 0.0,
               "acceptance_radius": radius, "hold_time": hold, "autocontinue": True}
