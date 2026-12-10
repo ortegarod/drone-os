@@ -80,7 +80,7 @@ DroneOS controls real and simulated aircraft, so changes must be backed by match
 
 | Test Level | When to Use | How to Run |
 |------------|-------------|------------|
-| **C++ unit tests** (`gtest`) | `drone_core`, `drone_patrol`, ROS 2 nodes | `colcon build && colcon test` |
+| **C++ unit tests** (`gtest`) | `drone_core`, `drone_patrol`, ROS 2 nodes | `colcon build && colcon test` (CI builds the ROS 2 workspace and runs the `drone_core`/`drone_patrol` gtests on PRs) |
 | **Python unit / API tests** (`pytest`) | `fleet_api/`, `sdk/python/`, `plugins/` | `pytest` in the affected package |
 | **Web UI build / tests** | `web_interface/frontend/` | `npm run build` / `npm test` |
 | **PX4 SITL simulation** | Flight behavior, failsafes, geofence, camera/sim | Start SITL (`HEADLESS=1 make px4_sitl gz_x500`) and run the affected workflow |
