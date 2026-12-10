@@ -1,10 +1,12 @@
-# Service to upload a complete mission to the drone
+# Service to upload a complete mission to the drone.
+# Every item is validated before storage; if any item cannot be flown as written, the entire
+# upload is refused and any previously stored mission and mission_id counter remain unchanged.
 # Request
-Waypoint[] waypoints     # Array of waypoints defining the mission
+Waypoint[] waypoints     # Mission items (frame 1 LOCAL_NED; command 16, with optional final 20=RTL or 21=LAND)
 float32 cruise_speed     # Cruise speed along each leg, m/s. 0 = default 5.0; clamped to 1.0-10.0 (MPC_XY_CRUISE=10)
 ---
 # Response
-bool success            # True if mission upload succeeded
-string message          # Status message or error description
-uint32 mission_id       # Unique identifier for this mission
-float32 cruise_speed_used # Cruise speed actually applied (after default/clamp), m/s
+bool success            # True if mission upload succeeded; false if refused (busy, empty, or invalid item)
+string message          # "Mission uploaded successfully", or refusal reason (e.g. "item <i>: <reason>")
+uint32 mission_id       # Assigned mission ID on success; stored mission's ID on refusal (0 if none)
+float32 cruise_speed_used # Cruise speed in effect after the call (unchanged on refusal), m/s

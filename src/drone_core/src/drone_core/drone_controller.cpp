@@ -972,22 +972,25 @@ void DroneController::upload_mission_callback(const std::shared_ptr<rmw_request_
             RCLCPP_WARN(node_->get_logger(), "[%s][Controller] %s", name_.c_str(), busy.c_str());
             return;
         }
-        uint32_t mission_id;
-        bool success = mission_manager_->upload_mission(request->waypoints, mission_id, request->cruise_speed);
+        uint32_t mission_id = 0;
+        std::string why;
+        bool success = mission_manager_->upload_mission(request->waypoints, mission_id, request->cruise_speed, why);
 
         response->success = success;
         response->mission_id = mission_id;
         response->cruise_speed_used = mission_manager_->get_cruise_speed();
-        response->message = success ? "Mission uploaded successfully" : "Failed to upload mission";
+        response->message = success ? "Mission uploaded successfully" : why;
 
-        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission upload %s (ID: %u)",
-                    name_.c_str(), success ? "succeeded" : "failed", mission_id);
+        RCLCPP_INFO(node_->get_logger(), "[%s][Controller] Mission upload %s (ID: %u)%s%s",
+                    name_.c_str(), success ? "succeeded" : "refused", mission_id,
+                    success ? "" : ": ", success ? "" : why.c_str());
 
     } catch (const std::exception& e) {
         RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Exception during upload_mission: %s", name_.c_str(), e.what());
         response->success = false;
         response->message = std::string("Exception during upload_mission: ") + e.what();
-        response->mission_id = 0;
+        response->mission_id = mission_manager_->get_mission_status().mission_id;
+        response->cruise_speed_used = mission_manager_->get_cruise_speed();
     }
 }
 
