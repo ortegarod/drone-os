@@ -69,8 +69,10 @@ WORKDIR /root/ws_droneOS
 ARG DRONE_CORE_GIT_SHA
 RUN test -n "${DRONE_CORE_GIT_SHA}" && test "${DRONE_CORE_GIT_SHA}" != "unknown" || \
     { echo "ERROR: DRONE_CORE_GIT_SHA build arg is required (set DRONE_CORE_GIT_SHA=\$(git rev-parse --short=12 HEAD))" >&2; exit 1; }
-COPY src/drone_core /root/ws_droneOS/src/drone_core
+COPY src/px4-ros2-interface-lib /root/ws_droneOS/src/px4-ros2-interface-lib
 COPY src/drone_interfaces /root/ws_droneOS/src/drone_interfaces
+COPY src/drone_core /root/ws_droneOS/src/drone_core
+COPY src/drone_patrol /root/ws_droneOS/src/drone_patrol
 COPY src/flight_spooler /root/ws_droneOS/src/flight_spooler
 COPY src/geofence_loader /root/ws_droneOS/src/geofence_loader
 COPY src/traffic_bridge /root/ws_droneOS/src/traffic_bridge
@@ -81,7 +83,7 @@ COPY src/traffic_bridge /root/ws_droneOS/src/traffic_bridge
 RUN . /opt/ros/humble/setup.bash && \
     . /opt/px4_install/setup.bash && \
     rm -rf build install log && \
-    colcon build --packages-select drone_interfaces drone_core flight_spooler geofence_loader traffic_bridge --cmake-args -DDRONE_CORE_GIT_SHA=${DRONE_CORE_GIT_SHA}
+    colcon build --packages-select drone_interfaces px4_ros2_cpp drone_core drone_patrol flight_spooler geofence_loader traffic_bridge --cmake-args -DDRONE_CORE_GIT_SHA=${DRONE_CORE_GIT_SHA}
 
 # Copy and set the entrypoint
 COPY docker/prod/ros_entrypoint.sh /ros_entrypoint.sh

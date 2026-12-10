@@ -94,11 +94,12 @@ DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose -f docker/pro
 
 ## 3. Verify Onboard Connection
 
-Check that `micro_agent` is receiving uORB topics over `/dev/pixhawk-telem2` and `drone_core` registered the `/drone1/*` services:
+Check that `micro_agent` is receiving uORB topics over `/dev/pixhawk-telem2`, `drone_core` registered the `/drone1/*` services, and `patrol_node` shows `registered 'PATROL'` with PX4 (required for autonomous missions):
 
 ```bash
 docker logs --tail 30 micro_agent_service
 docker logs --tail 30 drone_core_node
+docker logs --tail 20 patrol_node
 ```
 
 ## 4. Point Command Center at the Drone & Fly
