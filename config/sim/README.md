@@ -43,9 +43,21 @@ The simulated GPS comes from the world's `<spherical_coordinates>` (gz NavSat ->
 `$PX4_DIR/Tools/simulation/gz/worlds/default.sdf`.) World env keys: POSE_1..3, HOME_GZ_X/Y, TARGETS, WALKER_LOOP_NE,
 WORLD_SDF (see `worlds/baylands.env`).
 
+## Fence stop drill
+
+`scripts/fence_stop_drill.py` (with pure ULog maths in `scripts/fence_stop_analysis.py`) measures how fast a drone approaches the PX4 geofence and ceiling under unsmoothed OFFBOARD velocity setpoints, how long PX4 takes to flag the breach and leave OFFBOARD for Hold/RTL, how far past the onboard fence or ceiling the drone travels, and the residual against the stopping model.
+
+Run with the sim and fleet API up and BVLOS Mode off (pass the admin token via `FLEET_API_KEY`):
+
+    FLEET_API_KEY=<admin-token> python3 config/sim/scripts/fence_stop_drill.py
+
+PX4 holds the flight area (the property inset by the release margin) when the fleet API applies one, or the property itself otherwise. After uploading the temporary ±100 m test property (50 m ceiling), the drill reads the expected PX4 fence from `GET /api/v1/geofence`, verifies every drone's PX4 fence polygon and `GF_MAX_VER_DIST` read-back against it (within 0.05 m), and writes `results/fence_readback.json`. Combined vertical-horizontal (`VH`) runs start 6 m below PX4's ceiling, and the per-set summary (`summary.json` / `summary.txt`, written whenever at least one valid run is recorded) reports both the measurement verdict (latency and stopping-model residual limits) and the containment verdict (≥ 4 m inside the property boundary, ≥ 1 m below the property ceiling on vertical sets, and landed inside the flight area).
+
+The script backs up the current geofence (mode `600`) to `~/.local/state/droneos/drill/<timestamp>/fence-backup.json` and writes numeric per-run JSON lines, read-back verification, worst-case summaries, and restore verification to `~/.local/state/droneos/drill/<timestamp>/results/` (outside the repo, with no coordinates). It restores both the backed-up fence and every original PX4 parameter on exit (verified by read-back, including on error or `Ctrl-C`).
+
 ## Layout
 
-- `scripts/`: sim_up / sim_down / run.sh (unit entry point) / spawn_targets / rtf / prepare_assets
+- `scripts/`: sim_up / sim_down / run.sh (unit entry point) / spawn_targets / rtf / prepare_assets / fence_stop_drill / fence_stop_analysis
 - `systemd/`: unit templates `droneos-{gz,gui,px4,bridge,walker,geofence}@.service` (installed by install.sh)
 - `models/`: x500_mono_cam_hd + mono_cam_hd (HD 45 deg camera), baylands_fixed (sdf + DAE patches)
 - `worlds/`: `*.env` per world, `sdf/baylands.sdf`, `set_world_origin.py`, `local/` (gitignored)

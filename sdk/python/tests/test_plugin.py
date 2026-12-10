@@ -502,3 +502,65 @@ def test_fence_for_fails_closed_on_missing_gps_or_local_position(tmp_path):
     p_bad_local, _ = make(tmp_path / "g2", BadPosFleet({"lat": 45.0, "lon": 10.0, "valid": True}, {"north": None, "east": 0.0, "altitude": 0.0}))
     with pytest.raises(ValueError, match="no valid local position"):
         p_bad_local.fence_for("drone1")
+
+
+def test_fence_for_job_fence_and_altitude_band_use_flight_area_and_drone_goto_docstring(tmp_path):
+    import math
+    from droneos.drone import Drone
+    from droneos.plugin import Job, altitude_band
+
+    assert "(1-8, default PX4 cruise)" in (Drone.goto.__doc__ or "")
+
+    lat, lon, m = 1.0, 1.0, 111320.0
+    k = math.cos(math.radians(lat))
+    gf = {
+        "fence": {
+            "inclusion": [[lat + 80 / m, lon], [lat, lon + 80 / (m * k)], [lat - 80 / m, lon]],
+            "exclusions": [],
+            "min_cruise_altitude_m": 25.0,
+            "max_altitude_m": 50.0,
+            "flight_area": {
+                "inclusion": [[lat + 48 / m, lon], [lat, lon + 48 / (m * k)], [lat - 48 / m, lon]],
+                "exclusions": [[[lat + 20 / m, lon], [lat + 20 / m, lon + 10 / (m * k)], [lat + 10 / m, lon]]],
+                "max_altitude_m": 42.0,
+            },
+        },
+        "drones": {"drone1": {"applies": True}},
+    }
+
+    class FlightAreaFleet(_FloorFleet):
+        def __init__(self):
+            super().__init__(geofence_resp=gf)
+
+        def request(self, method, path, body=None, timeout=30, raw=False):
+            s = super().request(method, path, body, timeout, raw)
+            if method == "GET" and path.endswith("/drones/drone1"):
+                s = {**s, "gps": {"lat": lat, "lon": lon, "valid": True}, "position": {"north": 0.0, "east": 0.0, "altitude": 0.0}}
+            return s
+
+    p, _ = make(tmp_path, FlightAreaFleet())
+    f = p.fence_for("drone1")
+    assert f["max_altitude_m"] == 42.0
+    assert f["inclusion"][0] == [48.0, 0.0]
+    assert len(f["exclusions"]) == 1
+    assert altitude_band(f, default_cap=40.0) == (25.0, 37.0, 37.0)
+    assert altitude_band(gf["fence"], default_cap=40.0) == (25.0, 37.0, 37.0)
+
+    job = Job(p, {"id": "jf1", "drone": "drone1", "operator": "alice"}, {})
+    jf = job.fence()
+    assert jf["max_altitude"] == 42.0
+    assert jf["inclusion"][0] == [48.0, 0.0]
+    assert len(jf["exclusions"]) == 1
+
+    # Fallback when flight_area is absent preserves existing behavior
+    legacy_fence = {"min_cruise_altitude_m": 25.0, "max_altitude_m": 50.0, "applies": True}
+    assert altitude_band(legacy_fence, default_cap=40.0) == (25.0, 45.0, 40.0)
+
+    # Job.fence() fails closed when geofence response carries an error for an applicable drone
+    from droneos.client import DroneError
+
+    err_gf = {"fence": None, "drones": {"drone1": {"applies": True}}, "error": "stored fence invalid: missing pin"}
+    p_err, _ = make(tmp_path / "jerr", _FloorFleet(geofence_resp=err_gf))
+    job_err = Job(p_err, {"id": "jf_err", "drone": "drone1", "operator": "alice"}, {})
+    with pytest.raises(DroneError, match="cannot verify geofence"):
+        job_err.fence()

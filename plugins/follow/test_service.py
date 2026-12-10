@@ -225,3 +225,46 @@ def test_altitude_defaults_and_bounds_from_fence_band(tmp_path):
     j, th = service.plugin.running["f_band"]
     th.join(5)
     assert 25.0 <= j.args["altitude"] <= j.args["transit_altitude"] <= 45.0
+
+
+def test_speed_max_matches_bvlos_release_pin(tmp_path):
+    import json
+    from pathlib import Path
+
+    service.plugin.configure(client=World(Clock()), reports=tmp_path, fetch_photo=lambda d: b"", sleep=lambda job, s: None)
+    c = TestClient(service.app)
+    speed_max = c.get("/args").json()["speed"]["max"]
+    assert speed_max == 8
+    r_bad = c.post("/jobs", json={"job": {"id": "sp9", "drone": "drone1"}, "args": {"north": 0, "east": 0, "speed": 9}}, headers=FLEET)
+    assert r_bad.status_code == 422 and "speed must be 2-8" in r_bad.json()["detail"]
+
+    release = json.loads((Path(__file__).resolve().parents[2] / "config" / "bvlos_release.json").read_text(encoding="utf-8"))
+    pin = release["px4_params"]["MPC_XY_VEL_MAX"]
+    want = pin["max"] if isinstance(pin, dict) else pin
+    assert speed_max == want
+
+
+def test_follow_and_ui_use_flight_area_ceiling_when_present(tmp_path):
+    clock = Clock()
+    w = World(clock)
+    orig_req = w.request
+
+    def fa_req(method, path, body=None, raw=False, timeout=30):
+        if method == "GET" and path == "/api/v1/geofence":
+            return {
+                "fence": {
+                    "min_cruise_altitude_m": 25.0,
+                    "max_altitude_m": 50.0,
+                    "flight_area": {"inclusion": [], "exclusions": [], "max_altitude_m": 42.0},
+                },
+                "drones": {"drone1": {"applies": True}},
+            }
+        return orig_req(method, path, body=body, raw=raw, timeout=timeout)
+
+    w.request = fa_req
+    service.plugin.configure(client=w, reports=tmp_path, fetch_photo=lambda d: b"\xff\xd8x",
+                             sleep=lambda job, s: clock.sleep(s), clock=clock)
+    c = TestClient(service.app)
+    r_ceil = c.post("/jobs", json={"job": {"id": "f_ceil", "drone": "drone1"}, "args": {"north": -30, "east": -30, "altitude": 40}}, headers=FLEET)
+    assert r_ceil.status_code == 422 and "37" in r_ceil.json()["detail"]
+    assert "f.flight_area" in c.get("/ui/job.js").text

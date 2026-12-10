@@ -33,6 +33,8 @@ The ROS 2 node that exposes drone control as services:
 |---------|-------------|
 | `/{drone}/arm` | Arm motors |
 | `/{drone}/disarm` | Disarm motors |
+| `/{drone}/kill` | Emergency stop: PX4 force-disarm (motors stop at once; if flying the drone falls; recoverable by arming again). Replies only after PX4 accepts and vehicle_status shows DISARMED; otherwise the reason. |
+| `/{drone}/flight_termination` | PX4 flight termination (DO_FLIGHTTERMINATION): irreversible until reboot; not used by the fleet API. |
 | `/{drone}/takeoff` | Autonomous takeoff |
 | `/{drone}/land` | Land at current position |
 | `/{drone}/return_to_launch` | RTL |

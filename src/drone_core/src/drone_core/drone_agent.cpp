@@ -114,8 +114,10 @@ void DroneAgent::sendVehicleCommandFull(uint32_t command, float p1, float p2, fl
 }
 
 void DroneAgent::sendCommand(uint32_t command, float p1, float p2, float p3, float p4, double p5, double p6, float p7,
-                             std::function<void(const Ack&)> callback)
+                             std::function<void(const Ack&)> callback, bool emergency)
 {
+    static_assert(px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_CANCELLED == 6,
+                  "VEHICLE_CMD_RESULT_CANCELLED must be 6");
     auto request = std::make_shared<px4_msgs::srv::VehicleCommand::Request>();
     px4_msgs::msg::VehicleCommand msg{};
     msg.param1 = p1; msg.param2 = p2; msg.param3 = p3; msg.param4 = p4;
@@ -131,10 +133,39 @@ void DroneAgent::sendCommand(uint32_t command, float p1, float p2, float p3, flo
     pc.request = request;
     pc.callback = [](uint8_t) {};
     pc.ack_callback = callback;
-    std::lock_guard<std::mutex> lock(mutex_);
-    command_queue_.push_back(pc);
-    if (!command_in_flight_) {
-        send_next_command_locked();
+
+    std::deque<PendingCommand> cancelled;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (emergency) {
+            cancelled = std::move(command_queue_);
+            command_queue_.clear();
+            command_queue_.push_front(std::move(pc));
+        } else {
+            command_queue_.push_back(std::move(pc));
+        }
+        if (!command_in_flight_) {
+            send_next_command_locked();
+        }
+    }
+
+    if (!cancelled.empty()) {
+        RCLCPP_WARN(node_->get_logger(),
+                    "[%s][Agent] Emergency %s jumped the queue; cancelled %zu queued command(s)",
+                    name_.c_str(), command_name(command).c_str(), cancelled.size());
+        for (auto& dropped : cancelled) {
+            const uint32_t dropped_cmd = dropped.request ? dropped.request->request.command : 0;
+            if (dropped.ack_callback) {
+                Ack ack;
+                ack.command = dropped_cmd;
+                ack.replied = false;
+                ack.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_CANCELLED;
+                ack.cancelled = true;
+                dropped.ack_callback(ack);
+            } else if (dropped.callback) {
+                dropped.callback(px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_CANCELLED);
+            }
+        }
     }
 }
 
@@ -171,6 +202,9 @@ std::string DroneAgent::result_name(uint8_t r)
 
 std::string DroneAgent::describe(const Ack& a)
 {
+    if (a.cancelled) {
+        return command_name(a.command) + " cancelled: emergency stop sent first (never sent to PX4)";
+    }
     if (!a.replied && a.effect_seen) {
         return "PX4 did " + command_name(a.command) + " but sent no ack (effect confirmed from vehicle_status)";
     }

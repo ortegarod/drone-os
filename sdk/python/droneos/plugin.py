@@ -66,7 +66,10 @@ def altitude_band(fence, default_cap=DEFAULT_ALT_CAP_M):
     applies = f.get("applies", bool(f.get("inclusion") or f.get("min_cruise_altitude_m")))
     floor = float(f.get("min_cruise_altitude_m") or 0.0) if applies else 0.0
     min_m = round(floor if floor > 0 else MIN_NO_FLOOR_ALT_M, 2)
-    ceil_raw = f.get("max_altitude_m") if f.get("max_altitude_m") is not None else f.get("max_altitude")
+    fa = f.get("flight_area") if isinstance(f.get("flight_area"), dict) else {}
+    ceil_raw = fa.get("max_altitude_m")
+    if ceil_raw is None:
+        ceil_raw = f.get("max_altitude_m") if f.get("max_altitude_m") is not None else f.get("max_altitude")
     ceil_m = float(ceil_raw) if ceil_raw is not None else 120.0
     max_m = round(ceil_m - CEILING_MARGIN_M, 2)
     if min_m > max_m:
@@ -397,7 +400,10 @@ class Job:
         px4 = (self._c.request("GET", "/api/v1/config", timeout=5) or {}).get("geofence") or {}
         out = {"inclusion": None, "exclusions": [], "max_altitude": px4.get("max_altitude_m"), "radius": px4.get("radius_m")}
         f = g.get("fence")
-        if not f or not (g.get("drones") or {}).get(self.drone.name, {}).get("applies"):
+        d_info = (g.get("drones") or {}).get(self.drone.name) or {}
+        if g.get("error") and d_info.get("applies"):
+            raise DroneError(f"cannot verify geofence: {g['error']}")
+        if not f or not d_info.get("applies"):
             return out
         gps, p = s["gps"], s["position"]
         k = math.cos(math.radians(gps["lat"]))
@@ -405,9 +411,16 @@ class Job:
 
         def ne(poly):
             return [[round((a - home[0]) * _M_PER_DEG, 1), round((b - home[1]) * _M_PER_DEG * k, 1)] for a, b in poly]
-        out.update(inclusion=ne(f["inclusion"]), exclusions=[ne(x) for x in f.get("exclusions") or []])
-        if f.get("max_altitude_m") is not None:
-            out["max_altitude"] = min(out["max_altitude"] or 1e9, f["max_altitude_m"])
+        has_fa = isinstance(f.get("flight_area"), dict)
+        fa = f["flight_area"] if has_fa else f
+        if has_fa and f.get("inclusion") and not fa.get("inclusion"):
+            raise DroneError("cannot verify geofence: empty flight_area inclusion")
+        inc_src = fa.get("inclusion") if has_fa else f.get("inclusion")
+        exc_src = fa.get("exclusions") if has_fa else (f.get("exclusions") or [])
+        out.update(inclusion=ne(inc_src) if inc_src else None, exclusions=[ne(x) for x in exc_src or []])
+        fa_alt = fa.get("max_altitude_m") if fa.get("max_altitude_m") is not None else f.get("max_altitude_m")
+        if fa_alt is not None:
+            out["max_altitude"] = min(out["max_altitude"] or 1e9, fa_alt)
         return out
 
     def detections(self):
@@ -599,15 +612,24 @@ class Plugin:
         f = g.get("fence")
         if not isinstance(f, dict):
             raise ValueError("cannot verify geofence: missing fence definition")
+        has_fa = isinstance(f.get("flight_area"), dict)
+        fa = f["flight_area"] if has_fa else f
+        if has_fa and "max_altitude_m" not in fa:
+            raise ValueError("cannot verify geofence: missing flight_area ceiling")
+        raw_ceil = fa.get("max_altitude_m")
         try:
             floor = 0.0 if f.get("min_cruise_altitude_m") is None else _convert(float, f["min_cruise_altitude_m"])
-            ceil_m = out["max_altitude_m"] if f.get("max_altitude_m") is None else _convert(float, f["max_altitude_m"])
-            if isinstance(f.get("min_cruise_altitude_m"), bool) or isinstance(f.get("max_altitude_m"), bool):
+            ceil_m = out["max_altitude_m"] if raw_ceil is None else _convert(float, raw_ceil)
+            if isinstance(f.get("min_cruise_altitude_m"), bool) or isinstance(raw_ceil, bool):
                 raise ValueError("bool")
         except (TypeError, ValueError):
             raise ValueError("cannot verify geofence: invalid fence altitude limits") from None
         out.update(applies=True, min_cruise_altitude_m=floor, max_altitude_m=ceil_m)
-        if f.get("inclusion"):
+        if has_fa and f.get("inclusion") and not fa.get("inclusion"):
+            raise ValueError("cannot verify geofence: empty flight_area inclusion")
+        inc_src = fa.get("inclusion") if has_fa else f.get("inclusion")
+        exc_src = fa.get("exclusions") if has_fa else (f.get("exclusions") or [])
+        if inc_src:
             try:
                 s = self.client.request("GET", f"/api/v1/drones/{drone}", timeout=5)
             except Exception as e:
@@ -631,8 +653,8 @@ class Plugin:
             def ne(poly):
                 return [[round((a - home[0]) * _M_PER_DEG, 2), round((b - home[1]) * _M_PER_DEG * kh, 2)] for a, b in poly]
 
-            out.update(here=[round(n0, 2), round(e0, 2)], inclusion=ne(f["inclusion"]),
-                       exclusions=[ne(x) for x in f.get("exclusions") or []])
+            out.update(here=[round(n0, 2), round(e0, 2)], inclusion=ne(inc_src),
+                       exclusions=[ne(x) for x in exc_src or []])
         return out
 
     def _floor_violations(self, info, args):

@@ -45,7 +45,13 @@ _NUM_MANIFEST_KEYS = ("min_battery_percent", "max_hdop", "min_satellites", "min_
 _BOOL_MANIFEST_KEYS = ("require_cruise_floor", "require_adsb_feed")
 # Optional (number or null): the site's operating band and how long a Remote ID attestation lasts.
 _OPT_NUM_MANIFEST_KEYS = ("min_cruise_floor_m", "max_ceiling_m", "remote_id_attestation_max_age_h")
+_FENCE_MARGIN_KEYS = geomod.FENCE_MARGIN_KEYS
+_MARGIN_LIVE_PARAMS = ("MPC_XY_VEL_MAX", "MPC_ACC_HOR", "MPC_JERK_AUTO", "MPC_Z_VEL_MAX_UP", "MPC_ACC_DOWN_MAX")
 RALLY_MIN_FROM_HOME_M = 10.0   # PX4 RTL ignores rally points closer than this to Home (rtl.cpp findRtlDestination)
+PX4_DEFAULT_MAX_SPEED_MPS = 12.0   # PX4 v1.15.4 MPC_XY_VEL_MAX default (multicopter_position_control_limits_params.c)
+_speed_warn_lock = threading.Lock()
+_speed_warned = set()
+_speed_cache = {}   # str(path) -> (mtime_ns, size, val)
 
 
 def _is_finite_number(v):
@@ -88,6 +94,16 @@ def manifest_error(m):
     for k in _OPT_NUM_MANIFEST_KEYS:
         if m.get(k) is not None and not _is_finite_number(m.get(k)):
             return f"release manifest missing/unreadable: invalid {k}"
+    fm = m.get("fence_margin")
+    if not isinstance(fm, dict):
+        return "release manifest missing/unreadable: invalid fence_margin"
+    for k in _FENCE_MARGIN_KEYS:
+        v = fm.get(k)
+        if not _is_finite_number(v) or (float(v) <= 0 if k == "reaction_time_s" else float(v) < 0):
+            return f"release manifest missing/unreadable: invalid fence_margin.{k}"
+    for k, v in fm.items():
+        if k not in _FENCE_MARGIN_KEYS and (not _is_finite_number(v) or float(v) < 0):
+            return f"release manifest missing/unreadable: invalid fence_margin.{k}"
     return ""
 
 
@@ -105,6 +121,51 @@ def _load_manifest_file(path, label):
     if err:
         return {"_error": f"{err} ({label})"}
     return obj
+
+
+def max_speed_mps(manifest_path=None):
+    """Top horizontal speed (m/s) from the bundled manifest's MPC_XY_VEL_MAX pin, or PX4's 12.0 default."""
+    p = Path(BUNDLED if manifest_path is None else manifest_path)
+    key = str(p)
+    why = None
+    val = None
+    st_sig = None
+    try:
+        st = p.stat()
+        st_sig = (st.st_mtime_ns, st.st_size)
+        with _speed_warn_lock:
+            cached = _speed_cache.get(key)
+        if cached is not None and cached[:2] == st_sig:
+            return cached[2]
+        obj = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        why = f"cannot read {p} ({exc})"
+    else:
+        params = obj.get("px4_params") if isinstance(obj, dict) else None
+        spec = params.get("MPC_XY_VEL_MAX") if isinstance(params, dict) else None
+        if _is_finite_number(spec) and float(spec) > 0:
+            val = float(spec)
+        elif isinstance(spec, dict) and _valid_param_spec(spec) and _is_finite_number(spec.get("max")) and float(spec["max"]) > 0:
+            if spec.get("min") is None or float(spec["min"]) <= float(spec["max"]):
+                val = float(spec["max"])
+            else:
+                why = f"invalid MPC_XY_VEL_MAX pin {spec!r} in {p}"
+        else:
+            why = f"missing or invalid MPC_XY_VEL_MAX pin in {p}"
+    if val is not None:
+        with _speed_warn_lock:
+            _speed_warned.discard(key)
+            if st_sig is not None:
+                _speed_cache[key] = (st_sig[0], st_sig[1], val)
+        return val
+    with _speed_warn_lock:
+        _speed_cache.pop(key, None)
+        should_warn = key not in _speed_warned
+        if should_warn:
+            _speed_warned.add(key)
+    if should_warn:
+        log.warning("falling back to PX4 default MPC_XY_VEL_MAX=%g m/s: %s", PX4_DEFAULT_MAX_SPEED_MPS, why)
+    return PX4_DEFAULT_MAX_SPEED_MPS
 
 
 def _canon(obj):
@@ -212,10 +273,21 @@ def evaluate(drone, view, caps, fence_drone, fence, traffic, manifest, attestati
     live_rtl, live_ver = live.get("RTL_RETURN_ALT"), live.get("GF_MAX_VER_DIST")
     if _is_finite_number(live_rtl) and _is_finite_number(live_ver):
         rtl_f, ver_f = float(live_rtl), float(live_ver)
-        lim_f = ver_f - geomod.RTL_CEILING_MARGIN_M
+        fa_ceil = ((fence or {}).get("flight_area") or {}).get("max_altitude_m") if isinstance(fence, dict) else None
+        eff_ceil = (
+            min(ver_f, float(fa_ceil))
+            if (isinstance(fence, dict) and (fence_drone or {}).get("applies") and not (fence_drone or {}).get("fence_error") and _is_finite_number(fa_ceil))
+            else ver_f
+        )
+        lim_f = eff_ceil - geomod.RTL_CEILING_MARGIN_M
+        ceil_desc = (
+            f"GF_MAX_VER_DIST={ver_f:g} m / flight-area ceiling {eff_ceil:g} m"
+            if eff_ceil != ver_f
+            else f"GF_MAX_VER_DIST={ver_f:g} m"
+        )
         if rtl_f > lim_f + 1e-6:
             bad.append(
-                f"RTL_RETURN_ALT={rtl_f:g} m exceeds GF_MAX_VER_DIST={ver_f:g} m - {geomod.RTL_CEILING_MARGIN_M:g} m ({lim_f:g} m)"
+                f"RTL_RETURN_ALT={rtl_f:g} m exceeds {ceil_desc} - {geomod.RTL_CEILING_MARGIN_M:g} m ({lim_f:g} m)"
             )
         elif isinstance(fence, dict) and (fence_drone or {}).get("applies") and not (fence_drone or {}).get("fence_error"):
             max_rally_alt = max(
@@ -224,7 +296,7 @@ def evaluate(drone, view, caps, fence_drone, fence, traffic, manifest, attestati
             if rtl_f + max_rally_alt > lim_f + 1e-6:
                 bad.append(
                     f"RTL_RETURN_ALT={rtl_f:g} m + rally alt_m {max_rally_alt:g} m ({rtl_f + max_rally_alt:g} m) "
-                    f"exceeds GF_MAX_VER_DIST={ver_f:g} m - {geomod.RTL_CEILING_MARGIN_M:g} m ({lim_f:g} m)"
+                    f"exceeds {ceil_desc} - {geomod.RTL_CEILING_MARGIN_M:g} m ({lim_f:g} m)"
                 )
     if (isinstance(fence, dict) and (fence_drone or {}).get("applies") and not (fence_drone or {}).get("fence_error")
             and _is_finite_number(fence.get("rtl_return_alt_m")) and _is_finite_number(live_rtl)):
@@ -294,6 +366,26 @@ def evaluate(drone, view, caps, fence_drone, fence, traffic, manifest, attestati
             problems.append(f"cruise floor {floor_m:g} m is below the release's {float(m['min_cruise_floor_m']):g} m")
         if m.get("max_ceiling_m") is not None and f and (ceil_m is None or float(ceil_m) > float(m["max_ceiling_m"])):
             problems.append(f"fence ceiling {ceil_m} m is above the release's {float(m['max_ceiling_m']):g} m")
+        if f and fd.get("applies"):
+            if any(not _is_finite_number(live.get(k)) or float(live[k]) <= 0 for k in _MARGIN_LIVE_PARAMS):
+                problems.append("live PX4 speed limits unknown: cannot confirm the fence margin")
+            else:
+                need_m = geomod.contingency_margins({k: float(live[k]) for k in _MARGIN_LIVE_PARAMS}, m["fence_margin"])
+                fg_margin = f.get("margin") if isinstance(f.get("margin"), dict) else {}
+                stored_h = fg_margin.get("horizontal_m")
+                if not _is_finite_number(stored_h) or int(stored_h) < need_m["horizontal_m"]:
+                    sh_txt = "0" if not _is_finite_number(stored_h) else f"{int(stored_h)}"
+                    problems.append(
+                        f"fence margin {sh_txt} m is less than the {need_m['horizontal_m']} m "
+                        f"this drone needs at its live MPC_XY_VEL_MAX {float(live['MPC_XY_VEL_MAX']):g} m/s"
+                    )
+                stored_v = fg_margin.get("vertical_m")
+                if not _is_finite_number(stored_v) or int(stored_v) < need_m["vertical_m"]:
+                    sv_txt = "0" if not _is_finite_number(stored_v) else f"{int(stored_v)}"
+                    problems.append(
+                        f"vertical fence margin {sv_txt} m is less than the {need_m['vertical_m']} m "
+                        f"this drone needs at its live MPC_Z_VEL_MAX_UP {float(live['MPC_Z_VEL_MAX_UP']):g} m/s"
+                    )
     add("geofence", not problems, "; ".join(problems) or
         f"onboard hash {fd.get('hash')}, {rally} usable backup spot(s), floor {floor_m:g} m"
         + (f", ceiling {float(ceil_m):g} m" if ceil_m is not None else ""))

@@ -266,12 +266,234 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
       // Push PX4 terminated state -> Fleet Rail shows CRIT · TERMINATED
       mock.updateDrone('drone2', {
         armed: false,
-        mode: 'AUTO_TERMINATE',
+        mode: 'TERMINATION',
         position: { altitude: 0.2 },
       });
       await expect(
         page.getByRole('region', { name: 'Fleet Rail' }).locator('.ui-card', { hasText: 'drone2' })
       ).toContainText('CRIT · TERMINATED');
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Emergency stop: disabled for disarmed online drone with reason; 2.2-second hold sends no kill', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+
+    try {
+      await page.goto('/fly/drone1');
+      const killBtn = page.getByTestId('emergency-stop');
+      const killHint = page.locator('.v1-kill-hint');
+      await expect(killBtn).toBeVisible();
+
+      const box = await killBtn.boundingBox();
+      expect(box).not.toBeNull();
+
+      // Continuous 2.2 s hold on a disarmed online drone must send no kill request
+      await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+      await page.mouse.down();
+      await page.waitForTimeout(2200);
+      await page.mouse.up();
+
+      expect(mock.commands.filter(c => c.command === 'kill')).toHaveLength(0);
+      await expect(killBtn).toBeDisabled();
+      await expect(killHint).toHaveText('drone1 is disarmed: motors are already stopped');
+      await expect(killBtn).toHaveAttribute('title', 'drone1 is disarmed: motors are already stopped');
+
+      // Mid-hold disarm cancels an in-progress hold before 2 s completes
+      mock.updateDrone('drone1', { armed: true, mode: 'AUTO_LOITER', landed_state: 'AIRBORNE' });
+      await expect(killBtn).toBeEnabled();
+      const armedBox = await killBtn.boundingBox();
+      expect(armedBox).not.toBeNull();
+      await page.mouse.move(armedBox!.x + armedBox!.width / 2, armedBox!.y + armedBox!.height / 2);
+      await page.mouse.down();
+      await page.waitForTimeout(800);
+      mock.updateDrone('drone1', { armed: false, landed_state: 'ON_GROUND' });
+      await page.waitForTimeout(1500);
+      await page.mouse.up();
+      expect(mock.commands.filter(c => c.command === 'kill')).toHaveLength(0);
+      await expect(killBtn).toBeDisabled();
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Emergency stop: disabled for offline drone and when no drone is selected, showing visible reasons', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+    const savedDrone1 = mock.drones.drone1;
+    delete mock.drones.drone1;
+    delete mock.drones.drone2;
+    delete mock.drones.drone3;
+
+    try {
+      await page.goto('/fly');
+      const killBtn = page.getByTestId('emergency-stop');
+      const killHint = page.locator('.v1-kill-hint');
+
+      // No drone selected
+      await expect(killBtn).toBeDisabled();
+      await expect(killHint).toHaveText('Select a drone first');
+      await expect(killBtn).toHaveAttribute('title', 'Select a drone first');
+
+      // Offline drone (even if last-known armed flag was true)
+      mock.drones.drone1 = { ...savedDrone1, online: false, armed: true };
+      mock.pushTelemetry();
+
+      const offlineReason = "drone1 is offline: no telemetry, the fleet API won't send commands";
+      await expect(killBtn).toBeDisabled();
+      await expect(killHint).toHaveText(offlineReason);
+      await expect(killBtn).toHaveAttribute('title', offlineReason);
+
+      const box = await killBtn.boundingBox();
+      expect(box).not.toBeNull();
+      await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+      await page.mouse.down();
+      await page.waitForTimeout(2200);
+      await page.mouse.up();
+
+      expect(mock.commands.filter(c => c.command === 'kill')).toHaveLength(0);
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Emergency stop: enabled for armed airborne drone held by another pilot; shows pending hint and verbatim API result', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+    const apiMessage = 'Motors stopped: PX4 disarmed drone2 (ACCEPTED)';
+
+    mock.updateDrone('drone2', {
+      online: true,
+      armed: true,
+      mode: 'AUTO_LOITER',
+      landed_state: 'AIRBORNE',
+      controller: 'pilot1',
+      position: { north: 5, east: 5, altitude: 20 },
+    });
+    mock.setCommandResponse('kill', {
+      status: 200,
+      delayMs: 1200,
+      body: {
+        drone: 'drone2',
+        command: 'kill',
+        ok: true,
+        message: apiMessage,
+      },
+    });
+
+    try {
+      await page.goto('/fly/drone2');
+      const actionBar = page.getByRole('region', { name: 'Flight Action Bar' });
+      const killBtn = page.getByTestId('emergency-stop');
+      const killHint = page.locator('.v1-kill-hint');
+
+      await expect(actionBar).toContainText('Held by pilot1');
+      await expect(actionBar.getByRole('button', { name: 'Hold' })).toBeDisabled();
+
+      await expect(killBtn).toBeEnabled();
+      await expect(killBtn).toHaveText('EMERGENCY STOP');
+      await expect(killHint).toHaveText('Cuts all motors now. If flying, the drone falls. Hold 2 s');
+      await expect(killBtn).toHaveAttribute(
+        'title',
+        'Emergency stop for drone2: PX4 force-disarm, motors stop at once; if flying it falls. Press and hold 2 s.'
+      );
+
+      const box = await killBtn.boundingBox();
+      expect(box).not.toBeNull();
+      await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+      await page.mouse.down();
+      await expect.poll(() => mock.commands.filter(c => c.command === 'kill').length, { timeout: 4000 }).toBe(1);
+      await page.mouse.up();
+
+      // Pending state while waiting for fleet API / PX4 confirmation
+      await expect(killHint).toHaveText('Waiting for PX4…');
+      await expect(killBtn).toBeEnabled();
+
+      // Verbatim API message on settle; no hard-coded "motors killed"
+      await expect(page.locator('.cc-note.ok')).toHaveText(`Emergency stop (drone2): ${apiMessage}`);
+      await expect(page.locator('body')).not.toContainText('motors killed');
+      expect(mock.commands.filter(c => c.command === 'kill')).toEqual([
+        expect.objectContaining({
+          method: 'POST',
+          path: '/drones/drone2/kill',
+          drone: 'drone2',
+          command: 'kill',
+        }),
+      ]);
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Emergency stop: reports FAILED banner with API detail on 422 or unconfirmed response', async ({ page }) => {
+    const errors = trackBrowserErrors(page, [422]);
+    const mock = await installMockFleet(page);
+    const detail422 =
+      'kill: Emergency stop NOT confirmed: PX4 TEMPORARILY_REJECTED VEHICLE_CMD_COMPONENT_ARM_DISARM';
+
+    mock.updateDrone('drone2', {
+      online: true,
+      armed: true,
+      mode: 'AUTO_LOITER',
+      landed_state: 'AIRBORNE',
+      controller: 'pilot1',
+      position: { north: 5, east: 5, altitude: 20 },
+    });
+    mock.setCommandResponse('kill', {
+      status: 422,
+      body: { detail: detail422 },
+    });
+
+    try {
+      await page.goto('/fly/drone2');
+      const killBtn = page.getByTestId('emergency-stop');
+      await expect(killBtn).toBeEnabled();
+
+      const hold2200 = async () => {
+        const box = await killBtn.boundingBox();
+        expect(box).not.toBeNull();
+        const prevCount = mock.commands.filter(c => c.command === 'kill').length;
+        await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+        await page.mouse.down();
+        await expect
+          .poll(() => mock.commands.filter(c => c.command === 'kill').length, { timeout: 4000 })
+          .toBe(prevCount + 1);
+        await page.mouse.up();
+      };
+
+      // 1. 422 from fleet API -> FAILED banner with API detail, never success tone
+      await hold2200();
+      await expect(page.locator('.cc-note.bad')).toHaveText(`Emergency stop FAILED (drone2): ${detail422}`);
+      await expect(page.locator('.cc-note.ok')).toHaveCount(0);
+      await expect(page.locator('body')).not.toContainText('motors killed');
+
+      // 2. 200 with ok !== true -> also FAILED banner, never success tone
+      mock.setCommandResponse('kill', {
+        status: 200,
+        body: { drone: 'drone2', command: 'kill', ok: false, message: 'PX4 did not disarm' },
+      });
+      await hold2200();
+      await expect(page.locator('.cc-note.bad')).toHaveText(
+        'Emergency stop FAILED (drone2): PX4 did not disarm'
+      );
+      await expect(page.locator('.cc-note.ok')).toHaveCount(0);
+
+      // 3. 200 with ok === true and empty message -> honest fallback without inventing motor state
+      mock.setCommandResponse('kill', {
+        status: 200,
+        body: { drone: 'drone2', command: 'kill', ok: true, message: '' },
+      });
+      await hold2200();
+      await expect(page.locator('.cc-note.ok')).toHaveText(
+        'Emergency stop (drone2): fleet API reported success without detail'
+      );
+      await expect(page.locator('body')).not.toContainText('motors killed');
       expect(errors).toEqual([]);
     } finally {
       mock.dispose();

@@ -99,6 +99,8 @@ drone_core/
 - **Service-Based Interface**:
   - `/drone_name/arm`
   - `/drone_name/disarm`
+  - `/{drone}/kill`: Emergency stop: PX4 force-disarm (motors stop at once; if flying the drone falls; recoverable by arming again). Replies only after PX4 accepts and vehicle_status shows DISARMED; otherwise the reason.
+  - `/{drone}/flight_termination`: PX4 flight termination (DO_FLIGHTTERMINATION): irreversible until reboot; not used by the fleet API.
   - `/drone_name/takeoff`
   - `/drone_name/land`
   - `/drone_name/set_offboard`

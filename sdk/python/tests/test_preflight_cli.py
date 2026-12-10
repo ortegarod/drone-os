@@ -51,3 +51,19 @@ def test_bvlos_actions(monkeypatch, capsys):
     assert ("POST", "/api/v1/bvlos", {"enabled": True}) in c.calls
     assert ("POST", "/api/v1/bvlos/freeze", None) in c.calls
     assert ("POST", "/api/v1/bvlos/remote_id/drone1", {"module": "Dronetag BS", "serial": "SN1", "faa_doc": None}) in c.calls
+
+
+def test_patrol_cli_speed_help_matches_bvlos_release_pin(capsys):
+    from pathlib import Path
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["patrol", "-h"])
+    assert exc.value.code == 0
+    help_out = capsys.readouterr().out
+    assert "1-8" in help_out
+    assert "1-10" not in help_out
+
+    release = json.loads((Path(__file__).resolve().parents[3] / "config" / "bvlos_release.json").read_text(encoding="utf-8"))
+    pin = release["px4_params"]["MPC_XY_VEL_MAX"]
+    want = int(pin["max"] if isinstance(pin, dict) else pin)
+    assert f"1-{want}" in help_out

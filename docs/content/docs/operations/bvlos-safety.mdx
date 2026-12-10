@@ -47,10 +47,10 @@ With BVLOS Mode on, the fleet API refuses arm, takeoff, patrol and job start (HT
 | Check | Passes when |
 |---|---|
 | `software` | the drone's PX4 version, the fleet API git SHA and the `drone_core` git SHA match the frozen release (and neither SHA ends with `-dirty`, refusing uncommitted code) |
-| `px4_params` | every pinned PX4 parameter matches live PX4 (exact value, or within `{"min", "max"}`), live `RTL_RETURN_ALT` (plus any positive rally-point elevation) stays at least 5 m below live `GF_MAX_VER_DIST`, and live `RTL_RETURN_ALT` matches the fence's `rtl_return_alt_m` when a fence applies |
+| `px4_params` | every pinned PX4 parameter matches live PX4 (exact value, or within `{"min", "max"}`), live `RTL_RETURN_ALT` (plus any positive rally-point elevation) stays at least 5 m below live `GF_MAX_VER_DIST` and the flight-area ceiling, and live `RTL_RETURN_ALT` matches the fence's `rtl_return_alt_m` when a fence applies |
 | `can_arm` | PX4 reports `health.can_arm: true` (missing counts as false) |
 | `failsafe` | PX4 has no active failsafe or `failsafe_reasons` (including GCS/data link loss) |
-| `geofence` | the stored fence is valid, loaded and verified onboard (hash matches, no loader error), enough usable backup landing spots, a cruise floor is set, and the fence is inside the site's operating band if the config sets one |
+| `geofence` | the stored fence is valid, its flight geography is loaded and verified onboard (hash matches, no loader error), live PX4 motion limits fit within the flight-area stopping margin, enough usable backup landing spots, a cruise floor is set, and the fence is inside the site's operating band if the config sets one |
 | `gps` | 3D fix or better, at least `min_satellites`, HDOP at most `max_hdop`, no jamming or spoofing reported |
 | `battery` | at least `min_battery_percent` |
 | `airspace` | the ADS-B feed is healthy, its data is no more than 15 s old, and no caution or warning traffic is near this drone |
@@ -72,19 +72,72 @@ When every check passes, the fleet API writes a signed receipt (HMAC-SHA256) to 
 | `remote_id_min_com_arm_odid` | minimum `COM_ARM_ODID` when PX4 drives Remote ID |
 | `remote_id_attestation_max_age_h` | how long an operator's Remote ID attestation counts (`null` = no expiry) |
 | `min_cruise_floor_m`, `max_ceiling_m` | optional site operating band: the fence's cruise floor must be at least this, and its ceiling at most this. `null` = not checked. Set them for your site. |
+| `fence_margin` | JARUS SORA 2.5 Annex A uncertainty/reaction terms plus worst-case overspeeds measured in SITL (`reaction_time_s`, `gnss_error_m`, `position_hold_error_m`, `map_error_m`, `altitude_error_m`, `overspeed_mps`, `climb_overspeed_mps`); required and validated fail-closed |
+
+Six of the `px4_params` entries pin the PX4 motion limits behind the fence stopping margin (the two velocity pins are upper bounds so drones may fly slower; accelerations, jerk and `GF_PREDICT` are exact):
+
+| PX4 parameter | Pin | Why |
+|---|---|---|
+| `MPC_XY_VEL_MAX` | `<= 8` m/s | caps horizontal velocity in every velocity-controlled mode (and Fleet API / plugin speed commands), bounding horizontal stopping distance |
+| `MPC_ACC_HOR` | `3` m/s² | horizontal braking deceleration assumed by the stopping-distance calculation |
+| `MPC_JERK_AUTO` | `4` m/s³ | autonomous jerk limit governing how fast horizontal and vertical braking ramp up |
+| `MPC_Z_VEL_MAX_UP` | `<= 3` m/s | caps climb rate so upward stopping distance below the vertical fence stays bounded |
+| `MPC_ACC_DOWN_MAX` | `3` m/s² | downward acceleration limit PX4 uses to brake an active climb |
+| `GF_PREDICT` | `0` | keeps PX4's experimental pre-emptive geofence predictor off (PX4 warns it may cause flyaways) |
 
 ## Geofence
 
 A site has one fence. It's set from the Command Center or the API, and holds:
 
-- an inclusion polygon (stay inside) and optional exclusion polygons (no-fly areas)
-- a ceiling (`max_altitude_m`) and an optional above-tree **cruise floor** (`min_cruise_altitude_m`)
-- a return-home altitude (`rtl_return_alt_m`), validated so `rtl_return_alt_m + max(0, highest rally alt_m) <= max_altitude_m - 5 m` so PX4's return climb stays clear of the strict vertical fence; near-pad return behavior is pinned at `RTL_MIN_DIST = 10` m (matching `PAD_RADIUS_M`) and `RTL_CONE_ANG = 45`°
-- up to 32 **backup landing spots** (PX4 rally points). Each must be inside the fence, outside every exclusion, and at least 3 m from any edge.
+- an inclusion polygon (property boundary) and optional exclusion polygons (no-fly areas)
+- a property ceiling (`max_altitude_m`) and an optional above-tree **cruise floor** (`min_cruise_altitude_m`)
+- a return-home altitude (`rtl_return_alt_m`), validated so `rtl_return_alt_m + max(0, highest rally alt_m) <= flight_area.max_altitude_m - 5 m` so PX4's return climb stays clear of the strict vertical fence; near-pad return behavior is pinned at `RTL_MIN_DIST = 10` m (matching `PAD_RADIUS_M`) and `RTL_CONE_ANG = 45`°
+- up to 32 **backup landing spots** (PX4 rally points). Each must lie inside the inset flight area, outside every grown exclusion, and at least 3 m from any flight-area or grown-exclusion edge.
 
-The fence applies to every drone whose Home is inside the inclusion polygon. `geofence_loader` writes it into PX4 as its fence and rally points, confirms the hash back to the fleet API, and re-verifies onboard read-back periodically and on sync: if a read-back fails, it keeps the hash and counts but sets `error: "unverified: ..."` with `verified_at` from the last good check (so `onboard` becomes `false` until a subsequent verify succeeds). PX4 enforces the fence onboard: it returns on a breach (`GF_ACTION = 3`) and keeps the vertical fence at `GF_MAX_VER_DIST <= 50` m. The fleet API also refuses any command or job that would cross the fence, fly below the cruise floor, or leave the Home/rally pads with unknown altitude when a cruise floor is set; the plugin SDK likewise refuses job start (HTTP 422) if `/api/v1/geofence` cannot be fetched, and plugins (`inspect`, `patrol`, `search`, `follow`) bound their operating altitudes and defaults to `[min_cruise_altitude_m, max_altitude_m - 5 m]` (`Plugin.fence_for` / `altitude_band`), refusing out-of-band altitudes with HTTP 422 before takeoff. If the stored fence file is corrupt or fails validation at startup, the fleet API keeps the error state without publishing a null fence, fails the pre-flight `geofence` check, and refuses movement commands for affected drones while still allowing safety commands (`land`, `hold`, `return_home`, `kill`). Fences can only be changed while every drone is on the ground.
+The fence applies to every drone whose Home is inside the property's inclusion polygon. `geofence_loader` writes the computed **flight area** (not the raw property boundary) into PX4 as its fence polygons, rally points and `GF_MAX_VER_DIST`, confirms the hash back to the fleet API, and re-verifies onboard read-back periodically and on sync: if a read-back fails, it keeps the hash and counts but sets `error: "unverified: ..."` with `verified_at` from the last good check (so `onboard` becomes `false` until a subsequent verify succeeds). PX4 enforces the flight area onboard: it holds and returns on a breach (`GF_ACTION = 3`) and keeps the vertical fence at `GF_MAX_VER_DIST <= 50` m. The fleet API also refuses any command or job that would cross the flight area, fly above the flight-area ceiling, fly below the cruise floor, or leave the Home/rally pads with unknown altitude when a cruise floor is set; the plugin SDK likewise refuses job start (HTTP 422) if `/api/v1/geofence` cannot be fetched, and plugins (`inspect`, `patrol`, `search`, `follow`) bound their operating altitudes, defaults and geometry to `[min_cruise_altitude_m, flight_area.max_altitude_m - 5 m]` (`Plugin.fence_for` / `altitude_band`), refusing out-of-band altitudes with HTTP 422 before takeoff. If the stored fence file is corrupt or fails validation against the active release manifest, the fleet API keeps the error state without publishing a null fence, fails the pre-flight `geofence` check, and refuses movement commands for affected drones while still allowing safety commands (`land`, `hold`, `return_home`, `kill`). Fences can only be changed while every drone is on the ground.
 
 PX4's Return ignores rally points closer than 10 m to Home, so the pre-flight gate doesn't count them as backup spots.
+
+### Property boundary and flight area
+
+PX4 v1.15.4 triggers a geofence failsafe only after the vehicle crosses PX4's fence, then holds (`COM_FAIL_ACT_T = 5` s) and returns (`GF_ACTION = 3`), requiring a stopping distance beyond the trigger line. DroneOS adopts the JARUS SORA 2.5 Annex A (§A.5.2.2–A.5.2.3) layering:
+
+- **Contingency volume outer edge = property boundary and ceiling** drawn by the operator (`inclusion`, `exclusions`, `max_altitude_m`). Stored as drawn.
+- **Flight geography = flight area** uploaded to PX4 (`flight_area.inclusion`, `flight_area.exclusions`, `flight_area.max_altitude_m`): the inclusion polygon inset by `horizontal_m` with mitre joins so every point and edge stays at least `horizontal_m` inside the property boundary, each exclusion grown by `horizontal_m` with chord-safe rounded corners (at most 8 segments per corner) and clipped to the flight area, and the ceiling lowered by `vertical_m`.
+
+Both margins are computed deterministically from the active release manifest (`px4_params` pins + `fence_margin`), never from whichever drones happen to be online, and rounded up to whole metres:
+
+**Horizontal contingency width:** `S_CV = S_GNSS + S_Pos + S_K + V0 * t_R + S_CM`
+
+| Term | Formula / default | Source |
+|---|---|---|
+| `S_GNSS` (`gnss_error_m`) | `3.0` m | JARUS SORA 2.5 Annex A default; matches PX4 `EKF2_REQ_EPH = 3` m |
+| `S_Pos` (`position_hold_error_m`) | `3.0` m | JARUS SORA 2.5 Annex A position-holding default (verified against worst SITL residual `+0.20` m) |
+| `S_K` (`map_error_m`) | `1.0` m | JARUS SORA 2.5 Annex A map/imagery error default |
+| `V0 * t_R` (`reaction_m`) | `V0 = MPC_XY_VEL_MAX + overspeed_mps`, `t_R = 1.0` s | JARUS SORA 2.5 reaction-time default (`1.0` s; SITL breach-to-mode latency measured `<= 0.32` s); `overspeed_mps = 0.2` m/s from repeated SITL full-speed fence drills |
+| `S_CM` (`stop_m`) | `V0^2 / (2 * MPC_ACC_HOR) + V0 * max(0.6 s, MPC_ACC_HOR / (2 * MPC_JERK_AUTO))` | PX4 Hold braking-stop point (`navigator_main.cpp:1476-1490`, `TrajMath.hpp:107-111`, `0.6` s delay) vs jerk-limited trajectory stop, whichever is farther |
+
+**Vertical contingency height:** `ΔH = H_AM + max(w * t_R + w^2 / (2 * MPC_ACC_DOWN_MAX) + w * MPC_ACC_DOWN_MAX / (2 * MPC_JERK_AUTO), V0^2 / (2 * g))`
+
+| Term | Formula / default | Source |
+|---|---|---|
+| `H_AM` (`altitude_error_m`) | `1.0` m | JARUS SORA 2.5 barometric altitude error (`EKF2_HGT_REF = 1`) |
+| Climb stop (`climb_m`) | `w * t_R + w^2 / (2 * MPC_ACC_DOWN_MAX) + w * MPC_ACC_DOWN_MAX / (2 * MPC_JERK_AUTO)` with `w = MPC_Z_VEL_MAX_UP + climb_overspeed_mps` | Reaction during an active climb plus PX4 downward-braked vertical stop (`geofence_breach_avoidance.cpp:233-247`); `climb_overspeed_mps = 0.5` m/s (worst measured climb overspeed in repeated SITL drills, rounded up to 0.1 m/s) |
+| Level kinetic energy (`energy_m`) | `V0^2 / (2 * 9.80665)` | JARUS SORA 2.5 multirotor pitch-back altitude gain during horizontal braking |
+
+**Example at the release pins (`MPC_XY_VEL_MAX = 8` m/s, `MPC_ACC_HOR = 3` m/s², `MPC_JERK_AUTO = 4` m/s³, `MPC_Z_VEL_MAX_UP = 3` m/s, `MPC_ACC_DOWN_MAX = 3` m/s²):**
+
+- With zero overspeed (`V0 = 8.0` m/s, `w = 3.0` m/s): `S_CM = 15.47` m, `S_CV = 3 + 3 + 1 + 8.0 + 15.47 = 30.47` m → **31 m** horizontal; `ΔH = 1 + max(5.63, 3.26) = 6.63` m → **7 m** vertical.
+- With the release manifest's measured SITL overspeeds (`overspeed_mps = 0.2` → `V0 = 8.2` m/s; `climb_overspeed_mps = 0.5` → `w = 3.5` m/s): `S_CM = 16.13` m, `S_CV = 3 + 3 + 1 + 8.2 + 16.13 = 31.33` m → **32 m** horizontal; `ΔH = 1 + max(6.85, 3.43) = 7.85` m → **8 m** vertical. A 50 m property ceiling sets PX4 `GF_MAX_VER_DIST` to **42 m** and caps `rtl_return_alt_m` at **37 m** (the 5 m return-headroom rule).
+
+**What operators see:**
+
+- `GET /api/v1/geofence` returns the drawn property unchanged on `fence` (`inclusion`, `exclusions`, `max_altitude_m`, ...) alongside `fence.flight_area` (`inclusion`, `exclusions`, `max_altitude_m` sent to PX4) and `fence.margin` (`horizontal_m`, `vertical_m`, `terms`, `basis`).
+- `PUT /api/v1/geofence` refuses (HTTP 422) properties that collapse or split into multiple polygons after the inset, exceed PX4's 64-vertex limit after rounding exclusions, leave a site drone's Home outside the flight area or within `horizontal_m` of an exclusion, or place rally points outside the flight area.
+- Flight commands (`goto`, `orbit`, `patrol`, `takeoff`) check points, full path segments and altitudes against the flight area and name both numbers when refusing (for example, `outside the flight area (32 m inside the property boundary so the drone can stop in time)` or `above the flight area's 42 m ceiling (property ceiling 50 m - 8 m stopping margin)`).
+- Pre-flight `geofence` recomputes the margin each drone needs from its live PX4 parameters and fails if a live parameter requires a wider margin than the flight area provides or if live speed/braking limits are unknown.
+
+**Manual-mode limitation:** `MPC_XY_VEL_MAX` caps horizontal speed only in PX4's velocity-controlled modes (Position, Hold/go-to, Orbit, Return, Mission/Patrol, Offboard). Manual non-position modes (**Stabilized**, **Altitude**, **Acro**) have no horizontal speed cap, so the stopping margin is not guaranteed if a pilot flies manually in those modes, though PX4's fence trigger still fires on crossing.
 
 ## Detect and avoid
 
@@ -153,4 +206,5 @@ The `remote_id` check passes in either of two cases:
 - The **pre-flight gate** runs in the fleet API. A drone armed some other way (RC, another ground station) skips it.
 - The **cruise floor** is enforced by the fleet API's command checks, not by PX4.
 - **Landed drones and traffic:** with `NAV_TRAFF_AVOID = 2`, PX4 also switches drones parked on the ground to Return when an aircraft conflicts. They can't arm until you switch them to Hold.
+- **Manual non-position modes and fence stopping margin:** Stabilized, Altitude and Acro modes have no PX4 horizontal velocity cap, so the flight-area stopping margin is guaranteed only in velocity/position-controlled modes.
 - On a companion-computer drone (MAVLink), the evidence bundle holds the `.ulg` hash and log identity rather than downloading the `.ulg` itself (in SITL, where the host can read the file locally, the `.ulg` is included).

@@ -46,11 +46,13 @@ const DEFAULT_ALT_CAP_M = 30;
 function bandFromGeofence(g, cfg, drone) {
   const dInfo = g && g.drones && g.drones[drone];
   const f = g && g.fence;
+  const fa = f && f.flight_area;
   const applies = !!(f && dInfo && dInfo.applies);
   const floor = applies && Number(f.min_cruise_altitude_m) > 0 ? Number(f.min_cruise_altitude_m) : 0;
   const min = floor > 0 ? floor : MIN_NO_FLOOR_ALT_M;
   const cfgMax = cfg && cfg.geofence && Number(cfg.geofence.max_altitude_m) > 0 ? Number(cfg.geofence.max_altitude_m) : 120;
-  const ceil = applies && Number(f.max_altitude_m) > 0 ? Number(f.max_altitude_m) : cfgMax;
+  const faCeil = fa && Number(fa.max_altitude_m) > 0 ? Number(fa.max_altitude_m) : (f && Number(f.max_altitude_m) > 0 ? Number(f.max_altitude_m) : 0);
+  const ceil = applies && faCeil > 0 ? faCeil : cfgMax;
   const max = Math.max(min, ceil - CEILING_MARGIN_M);
   const def = Math.max(min, Math.min(DEFAULT_ALT_CAP_M, max));
   return { min, max, def };
@@ -112,7 +114,7 @@ function Planner({ ctx }) {
     noMode ? h('div', { className: 'cc-warnline' }, "This drone's PATROL mode isn't running: drone_core will fly the route in OFFBOARD instead (no PX4 RTL if the patrol process dies).") : null,
     h('div', { className: 'cc-row' }, h('label', null, 'Altitude'), num(alt, v => { setAltCustom(true); setAlt(v); }, band.min, band.max), ' m',
       h('span', { className: 'cc-sub' }, 'band ' + band.min + '–' + band.max + ' m')),
-    h('div', { className: 'cc-row' }, h('label', null, 'Speed'), num(speed, setSpeed, 1, 10, 0.5), ' m/s',
+    h('div', { className: 'cc-row' }, h('label', null, 'Speed'), num(speed, setSpeed, 1, 8, 0.5), ' m/s',
       h('label', { style: { minWidth: 0, marginLeft: 8 } }, 'Loops'), num(loops, setLoops, 1, 20)),
     h('button', { className: 'go wide', onClick: start, disabled: ctx.busy || route.length < 2 },
       'Start patrol' + (route.length >= 2 ? ' · ' + Math.round(length * loops) + ' m, ~' + Math.max(1, Math.ceil(length * loops / speed / 60)) + ' min' : '')));

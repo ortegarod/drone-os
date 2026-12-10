@@ -36,7 +36,7 @@ All endpoints except `/health` need `Authorization: Bearer <token>`.
 | POST | `/api/v1/drones/{name}/land` | `{"force"?: true}` | land here (`force` overrides the landing-zone check) |
 | POST | `/api/v1/drones/{name}/return_home` | | fly home and land |
 | POST | `/api/v1/drones/{name}/arm` / `disarm` | | |
-| POST | `/api/v1/drones/{name}/kill` | | **cuts motors, drone falls** |
+| POST | `/api/v1/drones/{name}/kill` | | **emergency stop: PX4 force-disarm, motors stop at once; if flying the drone falls.** Recoverable (arm again), not flight termination. 200 only after PX4 accepted and reports DISARMED; otherwise 422 with PX4's reason (nothing claimed). |
 | POST | `/api/v1/drones/{name}/patrol` | `{"route": [[40,0],[40,30]], "altitude": 15, "loops": 2, "hold"?: 0, "radius"?: 2}` | takes off if needed, runs the route **onboard**, then home + land |
 | GET | `/api/v1/drones/{name}/patrol` | | onboard patrol progress (`?raw=1`: drone_core's mission status as is) |
 | GET | `/api/v1/plugins` | | installed plugins (manifests in `$FLEET_API_PLUGINS/*/droneos-plugin.json`) |

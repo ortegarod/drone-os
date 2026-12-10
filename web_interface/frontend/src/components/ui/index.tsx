@@ -133,13 +133,14 @@ export interface HoldKillButtonProps {
   drone: string;
   disabled?: boolean;
   disabledReason?: string;
+  title?: string;
   holdMs?: number;
   label?: string;
   onConfirm: () => void;
 }
 
 /**
- * Press-and-hold emergency motor stop (2s continuous hold by default with progress fill).
+ * Press-and-hold emergency stop (2s continuous hold by default with progress fill).
  * Safe against accidental clicks and keyboard Enter/Space activation; never blocked
  * by unrelated busy/telemetry states.
  */
@@ -147,6 +148,7 @@ export const HoldKillButton: React.FC<HoldKillButtonProps> = ({
   drone,
   disabled = false,
   disabledReason,
+  title,
   holdMs = 2000,
   label = 'EMERGENCY STOP',
   onConfirm,
@@ -157,6 +159,10 @@ export const HoldKillButton: React.FC<HoldKillButtonProps> = ({
   const rafRef = useRef<number | null>(null);
   const firedRef = useRef(false);
   const nudgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onConfirmRef = useRef(onConfirm);
+  onConfirmRef.current = onConfirm;
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
   const secs = Math.round(holdMs / 100) / 10;
 
   const stopHold = (wasShortTap = false) => {
@@ -174,6 +180,18 @@ export const HoldKillButton: React.FC<HoldKillButtonProps> = ({
     firedRef.current = false;
   };
 
+  useEffect(() => {
+    if (disabled && startRef.current != null) {
+      stopHold(false);
+    }
+  }, [disabled]);
+
+  useEffect(() => {
+    if (startRef.current != null) {
+      stopHold(false);
+    }
+  }, [drone]);
+
   useEffect(() => () => {
     if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
     if (nudgeTimerRef.current) clearTimeout(nudgeTimerRef.current);
@@ -189,7 +207,10 @@ export const HoldKillButton: React.FC<HoldKillButtonProps> = ({
     startRef.current = t0;
 
     const tick = (now: number) => {
-      if (startRef.current == null) return;
+      if (startRef.current == null || disabledRef.current) {
+        if (startRef.current != null) stopHold(false);
+        return;
+      }
       const elapsed = now - t0;
       const pct = Math.min(1, elapsed / holdMs);
       setProgress(pct);
@@ -198,7 +219,7 @@ export const HoldKillButton: React.FC<HoldKillButtonProps> = ({
         startRef.current = null;
         rafRef.current = null;
         setProgress(0);
-        onConfirm();
+        onConfirmRef.current();
         return;
       }
       rafRef.current = requestAnimationFrame(tick);
@@ -214,6 +235,7 @@ export const HoldKillButton: React.FC<HoldKillButtonProps> = ({
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       e.stopPropagation();
@@ -229,9 +251,11 @@ export const HoldKillButton: React.FC<HoldKillButtonProps> = ({
 
   const holding = progress > 0;
   const pctText = Math.round(progress * 100);
-  const titleText = disabled && disabledReason
-    ? disabledReason
-    : `Emergency motor stop for ${drone || 'selected drone'}: press and hold for ${secs} s`;
+  const titleText =
+    disabled && disabledReason
+      ? disabledReason
+      : title ??
+        `Emergency stop for ${drone || 'selected drone'}: PX4 force-disarm, motors stop at once; if flying it falls. Press and hold ${secs} s.`;
 
   return (
     <span className="ui-btn-wrap" title={titleText}>

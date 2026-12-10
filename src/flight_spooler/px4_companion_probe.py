@@ -25,13 +25,14 @@ import struct
 import threading
 import time
 
-# Wire contract: 26 safety-critical params (covers every key pinned in config/bvlos_release.json).
+# Wire contract: 32 safety-critical params (covers every key pinned in config/bvlos_release.json).
 CONTRACT_PARAMS = (
     "NAV_DLL_ACT", "COM_DL_LOSS_T", "COM_FAIL_ACT_T", "COM_OBL_RC_ACT", "COM_LOW_BAT_ACT",
-    "GF_ACTION", "GF_MAX_HOR_DIST", "GF_MAX_VER_DIST", "RTL_TYPE", "RTL_RETURN_ALT",
+    "GF_ACTION", "GF_MAX_HOR_DIST", "GF_MAX_VER_DIST", "GF_PREDICT", "RTL_TYPE", "RTL_RETURN_ALT",
     "RTL_MIN_DIST", "RTL_CONE_ANG",
     "EKF2_HGT_REF", "EKF2_BARO_CTRL", "EKF2_BARO_NOISE", "EKF2_NOAID_TOUT",
     "COM_ARM_WO_GPS", "COM_POSCTL_NAVL", "COM_POS_FS_EPH", "COM_POS_FS_DELAY", "MPC_LAND_SPEED",
+    "MPC_XY_VEL_MAX", "MPC_ACC_HOR", "MPC_JERK_AUTO", "MPC_Z_VEL_MAX_UP", "MPC_ACC_DOWN_MAX",
     "NAV_TRAFF_AVOID", "NAV_TRAFF_A_HOR", "NAV_TRAFF_A_VER", "NAV_TRAFF_COLL_T", "COM_ARM_ODID",
 )
 # Read for health only (not published in px4_params).

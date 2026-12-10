@@ -241,7 +241,12 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
 
     stop_watch = threading.Event()
 
-    fence = geomod.Geofence(geofence_path or os.environ.get("FLEET_API_GEOFENCE", "~/.local/state/droneos/fleet_api_geofence.json"))
+    gate = preflightmod.Gate(Path(log_path).parent if log_path else
+                             Path(os.environ.get("FLEET_API_LOG", "~/.local/state/droneos/fleet_api_log.jsonl")).expanduser().parent)
+    fence = geomod.Geofence(
+        geofence_path or os.environ.get("FLEET_API_GEOFENCE", "~/.local/state/droneos/fleet_api_geofence.json"),
+        manifest_fn=gate.manifest,
+    )
 
     def fence_home(name):
         snap = fleet.snapshot(name)
@@ -264,11 +269,15 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
     )
 
     def fence_message(name):
-        """What the drone's fence loader gets on /<drone>/geofence: the fence if it's this drone's
+        """What the drone's fence loader gets on /<drone>/geofence: the flight area if it's this drone's
         site, else null (PX4 keeps only its cylinder). hash = what /<drone>/geofence_status echoes."""
         f = fence.get()
         applies = bool(f) and fence.applies(fence_home(name))
-        body = {k: f[k] for k in FENCE_WIRE_KEYS} if applies else None
+        if applies:
+            fa = f["flight_area"]
+            body = {k: (fa[k] if k in fa else f[k]) for k in FENCE_WIRE_KEYS}
+        else:
+            body = None
         h = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:12]
         return {"fence": body, "hash": h}
 
@@ -580,10 +589,10 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
     @app.get("/api/v1/config")
     def config(op: str = Depends(operator)):
         # Mirrors the PX4 geofence params set on the drones (GF_MAX_HOR_DIST / GF_MAX_VER_DIST);
-        # the API can't read PX4 params over ROS 2 on 1.15, so they're configured here too.
+        # max_speed_mps comes from the release manifest's MPC_XY_VEL_MAX pin.
         return {"geofence": {"radius_m": float(os.environ.get("FLEET_GEOFENCE_RADIUS_M", "300")),
                              "max_altitude_m": float(os.environ.get("FLEET_GEOFENCE_MAX_ALT_M", "120"))},
-                "max_speed_mps": 10.0}
+                "max_speed_mps": preflightmod.max_speed_mps()}
 
     def pilot(op: str = Depends(operator)):
         """Anyone who may fly: admins and pilots (viewers only watch)."""
@@ -648,40 +657,47 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
     def put_geofence(body: dict = Body(...), op: str = Depends(admin)):
         # PX4 v1.15.4 silently drops a polygon that doesn't contain Home (or, in flight, the drone) and then
         # enforces no polygon at all (navigator/geofence.cpp _updateFence). So: change fences on the ground only,
-        # and never with a drone's Home inside a no-fly area.
+        # and never with a drone's Home outside the flight area or inside a grown exclusion.
         try:
-            new = geomod.validate(body)
+            inc_preview = geomod._poly((body or {}).get("inclusion") if isinstance(body, dict) else None, "inclusion")
         except geomod.FenceError as e:
             raise HTTPException(422, str(e))
-        # The loader writes max_altitude_m to GF_MAX_VER_DIST and rtl_return_alt_m to RTL_RETURN_ALT. In BVLOS
-        # Mode a fence outside the frozen manifest would ground every drone at pre-flight, so refuse it here.
-        if gate.state()["enabled"]:
-            m_cur = gate.manifest()
-            m_err = preflightmod.manifest_error(m_cur)
-            if m_err:
-                raise HTTPException(503, m_err)
-            want = m_cur.get("px4_params") or {}
-            for key, param in (("max_altitude_m", "GF_MAX_VER_DIST"), ("rtl_return_alt_m", "RTL_RETURN_ALT")):
-                spec = want.get(param)
-                if spec is not None and not preflightmod._param_ok(spec, new[key]):
-                    raise HTTPException(422, f"{key} {new[key]:g} m sets {param} outside the BVLOS release ({spec}); "
-                                             "turn BVLOS Mode off or keep it within the release")
-        for n in fleet.names():
-            home = fence_home(n)
+        homes = [(n, fence_home(n)) for n in fleet.names()]
+        for n, home in homes:
             if home is None:
                 continue
-            inc = [geomod.to_ne(home, a, b) for a, b in new["inclusion"]]
+            inc = [geomod.to_ne(home, a, b) for a, b in inc_preview]
             if not geomod.inside((0.0, 0.0), inc):
                 continue          # not this drone's site
             snap = fleet.snapshot(n)
             if snap and snap[0].get("arming_state") == "ARMED":
                 raise HTTPException(409, f"{n} is flying; change the geofence only with every drone on the ground "
                                          "(PX4 drops a fence change that doesn't contain the drone)")
-            for x in new["exclusions"]:
-                if geomod.inside((0.0, 0.0), [geomod.to_ne(home, a, b) for a, b in x]):
-                    raise HTTPException(422, f"{n}'s home is inside a no-fly area; PX4 would reject the whole fence")
+        m_cur = gate.manifest()
+        bvlos_on = gate.state()["enabled"]
+        if bvlos_on:
+            m_err = preflightmod.manifest_error(m_cur)
+            if m_err:
+                raise HTTPException(503, m_err)
         try:
-            f = fence.set(body, op)
+            new = geomod.validate(body, manifest=m_cur, homes=homes)
+        except geomod.FenceError as e:
+            raise HTTPException(422, str(e))
+        # The loader writes flight_area.max_altitude_m to GF_MAX_VER_DIST and rtl_return_alt_m to RTL_RETURN_ALT. In
+        # BVLOS Mode a fence outside the frozen manifest would ground every drone at pre-flight, so refuse it here.
+        if bvlos_on:
+            want = m_cur.get("px4_params") or {}
+            checks = (
+                ("flight_area.max_altitude_m", "GF_MAX_VER_DIST", new["flight_area"]["max_altitude_m"]),
+                ("rtl_return_alt_m", "RTL_RETURN_ALT", new["rtl_return_alt_m"]),
+            )
+            for key, param, val in checks:
+                spec = want.get(param)
+                if spec is not None and not preflightmod._param_ok(spec, val):
+                    raise HTTPException(422, f"{key} {val:g} m sets {param} outside the BVLOS release ({spec}); "
+                                             "turn BVLOS Mode off or keep it within the release")
+        try:
+            f = fence.set(body, op, manifest=m_cur, homes=homes)
         except geomod.FenceError as e:
             raise HTTPException(422, str(e))
         applies = [n for n in fleet.names() if fence.applies(fence_home(n))]
@@ -1562,8 +1578,6 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
         return bad
 
     # -- BVLOS Mode pre-flight gate -------------------------------------
-    gate = preflightmod.Gate(Path(log_path).parent if log_path else
-                             Path(os.environ.get("FLEET_API_LOG", "~/.local/state/droneos/fleet_api_log.jsonl")).expanduser().parent)
     app.state.gate = gate
     GATED = {"takeoff", "arm", "patrol"}
 

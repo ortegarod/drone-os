@@ -199,7 +199,10 @@ def altitude_band(fence):
     applies = f.get("applies", bool(f.get("inclusion") or f.get("min_cruise_altitude_m")))
     floor = float(f.get("min_cruise_altitude_m") or 0.0) if applies else 0.0
     min_m = round(floor if floor > 0 else MIN_NO_FLOOR_ALT_M, 2)
-    ceil_raw = f.get("max_altitude_m") if f.get("max_altitude_m") is not None else f.get("max_altitude")
+    fa = f.get("flight_area") if isinstance(f.get("flight_area"), dict) else {}
+    ceil_raw = fa.get("max_altitude_m")
+    if ceil_raw is None:
+        ceil_raw = f.get("max_altitude_m") if f.get("max_altitude_m") is not None else f.get("max_altitude")
     ceil_m = float(ceil_raw) if ceil_raw is not None else 120.0
     max_m = round(ceil_m - CEILING_MARGIN_M, 2)
     if min_m > max_m:

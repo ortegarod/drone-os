@@ -1,5 +1,5 @@
 {
-  "_comment": "BVLOS waiver frozen configuration. In BVLOS Mode, takeoff and job start are refused unless every check passes. Null version pins fail in BVLOS Mode: freeze the running release with POST /api/v1/bvlos/freeze (writes a runtime copy) or pin them here for a tagged release. RTL_MIN_DIST=10 must match PAD_RADIUS_M in fleet_api/geofence.py; RTL_CONE_ANG=45 pins PX4 v1.15.4's default half-cone angle (rtl_params.c).",
+  "_comment": "BVLOS waiver frozen configuration. In BVLOS Mode, takeoff and job start are refused unless every check passes. Null version pins fail in BVLOS Mode: freeze the running release with POST /api/v1/bvlos/freeze (writes a runtime copy) or pin them here for a tagged release. RTL_MIN_DIST=10 must match PAD_RADIUS_M in fleet_api/geofence.py; RTL_CONE_ANG=45 pins PX4 v1.15.4's default half-cone angle (rtl_params.c). MPC_XY_VEL_MAX, MPC_ACC_HOR, MPC_JERK_AUTO, MPC_Z_VEL_MAX_UP, MPC_ACC_DOWN_MAX and GF_PREDICT are the inputs of the fence stopping margin; speeds may be lower, accelerations and jerk are exact. fence_margin holds JARUS SORA 2.5 Annex A defaults and worst-case overspeeds measured in the fence-stop drill.",
   "release": "bvlos-dev",
   "px4_firmware_version": "1.15.4",
   "git_sha": null,
@@ -30,7 +30,26 @@
     "COM_POS_FS_EPH": 5,
     "COM_POS_FS_DELAY": 1,
     "MPC_LAND_SPEED": 0.7,
+    "MPC_XY_VEL_MAX": {
+      "max": 8
+    },
+    "MPC_ACC_HOR": 3,
+    "MPC_JERK_AUTO": 4,
+    "MPC_Z_VEL_MAX_UP": {
+      "max": 3
+    },
+    "MPC_ACC_DOWN_MAX": 3,
+    "GF_PREDICT": 0,
     "NAV_TRAFF_AVOID": 2
+  },
+  "fence_margin": {
+    "reaction_time_s": 1.0,
+    "gnss_error_m": 3.0,
+    "position_hold_error_m": 3.0,
+    "map_error_m": 1.0,
+    "altitude_error_m": 1.0,
+    "overspeed_mps": 0.2,
+    "climb_overspeed_mps": 0.5
   },
   "min_battery_percent": 60,
   "max_hdop": 2,

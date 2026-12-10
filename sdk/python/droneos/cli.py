@@ -219,7 +219,7 @@ def main(argv=None):
     s = sub.add_parser("patrol", help="fly a route onboard, then return home and land")
     s.add_argument("drone"); s.add_argument("route", help='points "north,east north,east ..." in meters from home, or "map" for the shared route')
     s.add_argument("--alt", type=float, default=30.0); s.add_argument("--loops", type=int, default=1)
-    s.add_argument("--speed", type=float, help="m/s, 1-10 (default 5)")
+    s.add_argument("--speed", type=float, help="m/s, 1-8 (default 5)")
     s.add_argument("--hold", type=float, default=0.0, help="seconds to hover at each point")
     s = sub.add_parser("route", help="show or set the drone's shared patrol route (the points on the map)")
     s.add_argument("drone"); s.add_argument("points", nargs="?", help='"north,east north,east ..." or "clear"')

@@ -343,3 +343,22 @@ def test_survey_ignores_circle_photo_every_seconds(tmp_path):
     rep = c.get("/reports/s_pe").json()
     assert rep["photo_every_m"] == 15.0
     assert len(rep["photos"]) == 10
+
+
+def test_inspect_and_ui_use_flight_area_ceiling_when_present(tmp_path):
+    box_150 = [[-150, -150], [150, -150], [150, 150], [-150, 150]]
+    resp = _fence_resp(box_150, floor_m=25.0, ceil_m=50.0)
+    resp["fence"]["flight_area"] = {
+        "inclusion": [_ne_to_latlon(n, e) for n, e in [[-118, -118], [118, -118], [118, 118], [-118, 118]]],
+        "exclusions": [],
+        "max_altitude_m": 42.0,
+    }
+    _, c = setup(tmp_path, fence=resp)
+    # 40 m is below raw 50 - 5 = 45 m, but above flight-area 42 - 5 = 37 m -> 422
+    r_high = c.post("/jobs", json={
+        "job": {"id": "fa_hi", "drone": "drone1", "operator": "alice"},
+        "args": {"north": 30, "east": 0, "size": "20x20", "altitude": 40},
+    }, headers=FLEET)
+    assert r_high.status_code == 422 and "37" in r_high.json()["detail"]
+    assert service.altitude_band(resp["fence"]) == (25.0, 37.0, 37.0)
+    assert "f.flight_area" in c.get("/ui/job.js").text

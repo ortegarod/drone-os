@@ -16,11 +16,13 @@ const MIN_NO_FLOOR_ALT_M = 2;
 function bandFromGeofence(g, cfg, drone) {
   const dInfo = g && g.drones && g.drones[drone];
   const f = g && g.fence;
+  const fa = f && f.flight_area;
   const applies = !!(f && dInfo && dInfo.applies);
   const floor = applies && Number(f.min_cruise_altitude_m) > 0 ? Number(f.min_cruise_altitude_m) : 0;
   const min = floor > 0 ? floor : MIN_NO_FLOOR_ALT_M;
   const cfgMax = cfg && cfg.geofence && Number(cfg.geofence.max_altitude_m) > 0 ? Number(cfg.geofence.max_altitude_m) : 120;
-  const ceil = applies && Number(f.max_altitude_m) > 0 ? Number(f.max_altitude_m) : cfgMax;
+  const faCeil = fa && Number(fa.max_altitude_m) > 0 ? Number(fa.max_altitude_m) : (f && Number(f.max_altitude_m) > 0 ? Number(f.max_altitude_m) : 0);
+  const ceil = applies && faCeil > 0 ? faCeil : cfgMax;
   const max = Math.max(min, ceil - CEILING_MARGIN_M);
   const defAlt = Math.max(min, Math.min(50, max));
   const defLook = defAlt - min >= 5 ? Math.max(min, Math.min(30, defAlt - 5)) : Math.round(((min + defAlt) / 2) * 10) / 10;

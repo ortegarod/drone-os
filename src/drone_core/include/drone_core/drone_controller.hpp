@@ -69,11 +69,6 @@ public:
     void set_position(float x, float y, float z, float yaw);
 
     /**
-     * @brief Emergency flight termination (immediate motor cutoff)
-     */
-    void flight_termination();
-
-    /**
      * @brief Get the currently tracked navigation state.
      * @return The current NavState enum value.
      */
@@ -108,6 +103,7 @@ private:
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr set_position_mode_service_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr return_to_launch_service_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr flight_termination_service_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr kill_service_;
     rclcpp::Service<drone_interfaces::srv::SetPosition>::SharedPtr set_position_service_; // Added SetPosition service
     rclcpp::Service<drone_interfaces::srv::GetState>::SharedPtr get_state_service_; // Added GetState service
 
@@ -135,10 +131,6 @@ private:
     void takeoff_callback(const std::shared_ptr<rmw_request_id_t> request_header,
                           const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
                           std::shared_ptr<std_srvs::srv::Trigger::Response> response);
-
-    void flight_termination_callback(const std::shared_ptr<rmw_request_id_t> request_header,
-                                     const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
-                                     std::shared_ptr<std_srvs::srv::Trigger::Response> response);
 
     // Added SetPosition service callback declaration
     void set_position_callback(const std::shared_ptr<rmw_request_id_t> request_header,
@@ -169,6 +161,7 @@ private:
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr hold_service_;
     rclcpp::Service<drone_interfaces::srv::GotoLocation>::SharedPtr goto_location_service_;
     rclcpp::Service<drone_interfaces::srv::Orbit>::SharedPtr orbit_service_;
+    std::mutex timers_mutex_;
     std::vector<rclcpp::TimerBase::SharedPtr> oneshot_timers_;
     void create_px4_action_services();
     void create_ack_trigger_services();

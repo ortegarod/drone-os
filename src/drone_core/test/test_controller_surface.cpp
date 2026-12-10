@@ -135,6 +135,7 @@ TEST(ControllerSurfaceTest, OfferedServicesMatchExpectedInterface) {
         {pfx + "get_state", {"drone_interfaces/srv/GetState"}},
         {pfx + "goto_location", {"drone_interfaces/srv/GotoLocation"}},
         {pfx + "hold", {"std_srvs/srv/Trigger"}},
+        {pfx + "kill", {"std_srvs/srv/Trigger"}},
         {pfx + "land", {"std_srvs/srv/Trigger"}},
         {pfx + "mission_control", {"drone_interfaces/srv/MissionControl"}},
         {pfx + "orbit", {"drone_interfaces/srv/Orbit"}},

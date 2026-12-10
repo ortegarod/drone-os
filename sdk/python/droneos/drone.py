@@ -171,7 +171,7 @@ class Drone:
 
     def goto(self, north, east, altitude=None, heading=None, tolerance=1.0, timeout=120.0, wait=True, speed=None):
         """Fly to (north, east) and hold there (PX4 reposition). Altitude defaults to the last
-        commanded one; heading in degrees; speed in m/s (1-10, default PX4 cruise)."""
+        commanded one; heading in degrees; speed in m/s (1-8, default PX4 cruise)."""
         args = {"north": north, "east": east}
         if speed is not None:
             args["speed"] = speed
@@ -266,7 +266,8 @@ class Drone:
         self._cmd("disarm")
 
     def kill(self):
-        """EMERGENCY: cut the motors immediately. The drone will fall."""
+        """Emergency stop (PX4 force-disarm): stops the motors at once (if flying, the drone falls); recoverable by arming again, not flight termination.
+        Returns only after PX4 accepts and reports DISARMED, or raises DroneError with PX4's reason if not confirmed."""
         self._cmd("kill")
 
     # -- control -----------------------------------------------------------

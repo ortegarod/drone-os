@@ -183,10 +183,13 @@ DroneController::~DroneController()
     if (offboard_guard_timer_) offboard_guard_timer_->cancel();
     if (capabilities_timer_) capabilities_timer_->cancel();
     if (traffic_episode_timer_) traffic_episode_timer_->cancel();
-    for (auto& t : oneshot_timers_) {
-        if (t) t->cancel();
+    {
+        std::lock_guard<std::mutex> lock(timers_mutex_);
+        for (auto& t : oneshot_timers_) {
+            if (t) t->cancel();
+        }
+        oneshot_timers_.clear();
     }
-    oneshot_timers_.clear();
 }
 
 /**
@@ -203,25 +206,6 @@ DroneController::~DroneController()
 void DroneController::set_position(float x, float y, float z, float yaw) {
     // Delegate to OffboardControl to set target and manage publishing mode
     offboard_control_->set_target_position(x, y, z, yaw);
-}
-
-void DroneController::flight_termination() {
-    RCLCPP_WARN(node_->get_logger(), "[%s][Controller] EMERGENCY: Initiating flight termination...", name_.c_str());
-    if (!drone_agent_->is_service_ready()) {
-        RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Flight termination failed: Agent service not ready.", name_.c_str());
-        return;
-    }
-
-    // Send the DO_FLIGHTTERMINATION command with param1 = 1.0 (activate termination)
-    drone_agent_->sendVehicleCommand(VehicleCommand::VEHICLE_CMD_DO_FLIGHTTERMINATION, 1.0f, 0.0f,
-        [this](uint8_t result) {
-            if (result == 0) {
-                RCLCPP_WARN(node_->get_logger(), "[%s][Controller] EMERGENCY: Flight termination activated (Ack)", name_.c_str());
-            } else {
-                RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] EMERGENCY: Failed to activate flight termination (Ack)", name_.c_str());
-            }
-        });
-    RCLCPP_WARN(node_->get_logger(), "[%s][Controller] EMERGENCY: Flight termination command sent via DO_FLIGHTTERMINATION", name_.c_str());
 }
 
 // Added getter implementation
@@ -308,23 +292,6 @@ void DroneController::takeoff_callback(
         RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Exception during takeoff command: %s", name_.c_str(), e.what());
         response->success = false;
         response->message = std::string("Exception during takeoff: ") + e.what();
-    }
-}
-
-void DroneController::flight_termination_callback(
-    const std::shared_ptr<rmw_request_id_t> /*request_header*/,
-    const std::shared_ptr<std_srvs::srv::Trigger::Request> /*request*/,
-    std::shared_ptr<std_srvs::srv::Trigger::Response> response)
-{
-    RCLCPP_WARN(node_->get_logger(), "[%s][Controller] EMERGENCY: Flight termination service called", name_.c_str());
-    try {
-        this->flight_termination(); // Call the internal method
-        response->success = true;
-        response->message = "EMERGENCY: Flight termination command initiated";
-    } catch (const std::exception& e) {
-        RCLCPP_ERROR(node_->get_logger(), "[%s][Controller] Exception during flight termination command: %s", name_.c_str(), e.what());
-        response->success = false;
-        response->message = std::string("Exception during flight termination: ") + e.what();
     }
 }
 

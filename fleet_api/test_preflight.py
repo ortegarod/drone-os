@@ -18,10 +18,12 @@ from test_app import FakeFleet, FakePlugins, SITE, _square, _ll
 ADMIN = {"Authorization": "Bearer tr"}
 PILOT = {"Authorization": "Bearer ta"}
 PARAMS = {"NAV_DLL_ACT": 2, "COM_DL_LOSS_T": 10, "COM_FAIL_ACT_T": 5.0, "COM_OBL_RC_ACT": 3, "COM_LOW_BAT_ACT": 3,
-          "GF_ACTION": 3, "GF_MAX_VER_DIST": 50.0, "RTL_TYPE": 0, "RTL_RETURN_ALT": 30.0,
+          "GF_ACTION": 3, "GF_MAX_VER_DIST": 50.0, "GF_PREDICT": 0, "RTL_TYPE": 0, "RTL_RETURN_ALT": 30.0,
           "RTL_MIN_DIST": 10.0, "RTL_CONE_ANG": 45, "EKF2_HGT_REF": 1,
           "EKF2_BARO_CTRL": 1, "EKF2_BARO_NOISE": 15.0, "EKF2_NOAID_TOUT": 5000000, "COM_ARM_WO_GPS": 0,
-          "COM_POSCTL_NAVL": 1, "COM_POS_FS_EPH": 5.0, "COM_POS_FS_DELAY": 1, "MPC_LAND_SPEED": 0.7, "NAV_TRAFF_AVOID": 2}
+          "COM_POSCTL_NAVL": 1, "COM_POS_FS_EPH": 5.0, "COM_POS_FS_DELAY": 1, "MPC_LAND_SPEED": 0.7,
+          "MPC_XY_VEL_MAX": 8.0, "MPC_ACC_HOR": 3.0, "MPC_JERK_AUTO": 4.0,
+          "MPC_Z_VEL_MAX_UP": 3.0, "MPC_ACC_DOWN_MAX": 3.0, "NAV_TRAFF_AVOID": 2}
 
 
 @pytest.fixture
@@ -224,7 +226,7 @@ def test_prod_compose_requires_and_propagates_drone_core_git_sha():
         name for name, svc in services.items()
         if isinstance(svc.get("build"), dict) and svc["build"].get("dockerfile") == "docker/prod/drone_core.Dockerfile"
     ]
-    assert set(dc_services) == {"drone_core", "mavlink_router", "geofence_loader", "flight_spooler", "traffic_bridge"}
+    assert set(dc_services) == {"drone_core", "patrol", "mavlink_router", "geofence_loader", "flight_spooler", "traffic_bridge"}
     for name in dc_services:
         args = services[name]["build"].get("args") or {}
         val = args.get("DRONE_CORE_GIT_SHA", "")
@@ -568,3 +570,79 @@ def test_preflight_pins_near_pad_rtl_params_and_sim_snapshot_lists_include_both(
     for content in (sim_params, sim_up, respawn):
         assert "RTL_MIN_DIST" in content and "RTL_CONE_ANG" in content
     assert "0 disabled, 1 warn only, 2 RTL, 3 land, 4 hold" in sim_params
+
+
+def test_preflight_rejects_live_mpc_xy_vel_max_above_pin(g):
+    import flights as flightsmod
+    from pathlib import Path
+
+    f, c, a = g
+    f.caps["drone1"]["px4_params"]["MPC_XY_VEL_MAX"] = 12.0
+    r = pf(c)
+    assert r["ready"] is False and r["failing"] == ["px4_params", "geofence"], r["checks"]
+    detail = next(x for x in r["checks"] if x["id"] == "px4_params")["detail"]
+    assert "MPC_XY_VEL_MAX" in detail
+
+    # Speeds are "max" pins (lower values pass); accelerations, jerk and GF_PREDICT are exact pins.
+    f.caps["drone1"]["px4_params"].update(MPC_XY_VEL_MAX=6.0, MPC_Z_VEL_MAX_UP=2.0)
+    assert pf(c)["ready"] is True
+
+    for key, bad_val in (
+        ("MPC_ACC_HOR", 5.0),
+        ("MPC_JERK_AUTO", 8.0),
+        ("MPC_Z_VEL_MAX_UP", 4.0),
+        ("MPC_ACC_DOWN_MAX", 2.0),
+        ("GF_PREDICT", 1),
+    ):
+        saved = f.caps["drone1"]["px4_params"][key]
+        try:
+            f.caps["drone1"]["px4_params"][key] = bad_val
+            rk = pf(c)
+            assert rk["ready"] is False and "px4_params" in rk["failing"], (key, rk["checks"])
+            assert key in next(x for x in rk["checks"] if x["id"] == "px4_params")["detail"]
+        finally:
+            f.caps["drone1"]["px4_params"][key] = saved
+
+    repo = Path(__file__).resolve().parent.parent
+    sim_kv, _ = flightsmod.load_px4_params(repo / "config" / "sim" / "px4_params.txt")
+    assert sim_kv.get("MPC_XY_VEL_MAX") == 8
+    assert sim_kv.get("MPC_XY_CRUISE") == 8
+    assert sim_kv.get("MPC_ACC_HOR") == 3
+    assert sim_kv.get("MPC_JERK_AUTO") == 4
+    assert sim_kv.get("MPC_Z_VEL_MAX_UP") == 3
+    assert sim_kv.get("MPC_ACC_DOWN_MAX") == 3
+    assert sim_kv.get("GF_PREDICT") == 0
+
+
+def test_max_speed_mps_reads_manifest_pin_and_warns_once_on_fallback(tmp_path, monkeypatch, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="preflight"):
+        assert preflight.max_speed_mps() == 8.0
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    exact_file = tmp_path / "exact_release.json"
+    exact_file.write_text(json.dumps({"px4_params": {"MPC_XY_VEL_MAX": 7.5}}), encoding="utf-8")
+    monkeypatch.setattr(preflight, "BUNDLED", exact_file)
+    assert preflight.max_speed_mps() == 7.5
+
+    missing_file = tmp_path / "missing_release.json"
+    monkeypatch.setattr(preflight, "BUNDLED", missing_file)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="preflight"):
+        assert preflight.max_speed_mps() == 12.0
+        assert preflight.max_speed_mps() == 12.0
+    warns = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warns) == 1
+
+    no_pin_file = tmp_path / "no_pin_release.json"
+    no_pin_file.write_text(json.dumps({"px4_params": {"NAV_DLL_ACT": 2}}), encoding="utf-8")
+    monkeypatch.setattr(preflight, "BUNDLED", no_pin_file)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="preflight"):
+        assert preflight.max_speed_mps() == 12.0
+        assert preflight.max_speed_mps() == 12.0
+        no_pin_file.write_text("{corrupt", encoding="utf-8")
+        assert preflight.max_speed_mps() == 12.0
+    warns2 = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warns2) == 1
