@@ -37,7 +37,6 @@ add_library(drone_core_lib
   src/drone_core/offboard_control.cpp
   src/drone_core/drone_state.cpp
   src/drone_core/mission_manager.cpp
-  src/drone_core/failsafe_monitor.cpp
   src/utils/state_enums.cpp
 )
 add_dependencies(drone_core_lib drone_core_git_version)
@@ -94,6 +93,11 @@ if(BUILD_TESTING)
   target_include_directories(test_mission_control PUBLIC include)
   target_link_libraries(test_mission_control drone_core_lib)
   ament_target_dependencies(test_mission_control rclcpp px4_msgs drone_interfaces std_msgs)
+
+  ament_add_gtest(test_controller_surface test/test_controller_surface.cpp)
+  target_include_directories(test_controller_surface PUBLIC include)
+  target_link_libraries(test_controller_surface drone_core_lib)
+  ament_target_dependencies(test_controller_surface rclcpp px4_msgs drone_interfaces std_msgs)
 endif()
 
 ament_package()
