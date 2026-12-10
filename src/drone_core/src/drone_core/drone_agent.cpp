@@ -150,7 +150,6 @@ std::string DroneAgent::command_name(uint32_t c)
         case VC::VEHICLE_CMD_DO_REPOSITION: return "DO_REPOSITION";
         case VC::VEHICLE_CMD_DO_ORBIT: return "DO_ORBIT";
         case VC::VEHICLE_CMD_DO_FLIGHTTERMINATION: return "DO_FLIGHTTERMINATION";
-        case VC::VEHICLE_CMD_MISSION_START: return "MISSION_START";
         default: return "command " + std::to_string(c);
     }
 }

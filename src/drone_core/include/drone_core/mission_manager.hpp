@@ -1,9 +1,6 @@
 #pragma once
 
 #include <rclcpp/rclcpp.hpp>
-#include <px4_msgs/msg/vehicle_command.hpp>
-#include <px4_msgs/msg/mission_result.hpp>
-#include <px4_msgs/msg/navigator_mission_item.hpp>
 #include <drone_interfaces/msg/waypoint.hpp>
 #include <drone_interfaces/srv/upload_mission.hpp>
 #include <drone_interfaces/srv/mission_control.hpp>
@@ -44,10 +41,10 @@ class MissionManager {
 public:
     MissionManager(rclcpp::Node* node, const std::string& drone_namespace);
     ~MissionManager();
-    
-    // Set offboard control reference for mission execution  
+
+    // Set offboard control reference for mission execution
     void set_offboard_control(::OffboardControl* offboard_control);
-    
+
     // Set drone state reference for position feedback
     void set_drone_state(::DroneState* drone_state);
 
@@ -68,8 +65,7 @@ public:
     void fail_mission(const std::string& reason, bool request_hold);
     void set_failure_handler(std::function<void(const std::string&)> handler) { failure_handler_ = handler; }
     bool clear_mission();
-    bool goto_mission_item(uint16_t item_index);
-    
+
     // Mission status
     MissionStatus get_mission_status() const;
     bool is_mission_active() const { return mission_status_.mission_running; }
@@ -88,22 +84,14 @@ private:
     // ROS 2 node reference
     rclcpp::Node* node_;
     std::string namespace_;
-    
-    // Publishers
-    // Vehicle commands go through DroneAgent (correct PX4 namespace, target_system = mav_sys_id, ack handling).
-    std::function<void(uint16_t, float, float, float)> command_sender_;
-    
-    // Subscribers  
-    rclcpp::Subscription<px4_msgs::msg::MissionResult>::SharedPtr mission_result_sub_;
-    rclcpp::Subscription<px4_msgs::msg::NavigatorMissionItem>::SharedPtr mission_item_sub_;
-    
+
     // Mission state tracking
     mutable std::mutex status_mutex_;
     MissionStatus mission_status_;
     std::vector<drone_interfaces::msg::Waypoint> current_mission_;
     uint32_t next_mission_id_;
-    
-    // Mission execution 
+
+    // Mission execution
     ::OffboardControl* offboard_control_;
     ::DroneState* drone_state_;
     std::chrono::steady_clock::time_point waypoint_start_time_;
@@ -129,40 +117,16 @@ private:
     float cruise_speed_{DEFAULT_CRUISE_SPEED};
     float leg_expected_s_{5.0f};  // expected leg duration, computed at leg start (timeout = 2x)
     static constexpr float WAYPOINT_TIMEOUT_MULTIPLIER = 2.0f; // Timeout = 2x expected time
-    
-    // Callback methods
-    void mission_result_callback(const px4_msgs::msg::MissionResult::SharedPtr msg);
-    void navigator_mission_item_callback(const px4_msgs::msg::NavigatorMissionItem::SharedPtr msg);
-    
+
     // Helper methods
-public:
-    /** Wire MissionManager to DroneAgent's vehicle-command path (call once from DroneController). */
-    void set_command_sender(std::function<void(uint16_t, float, float, float)> sender) { command_sender_ = std::move(sender); }
-    /** Subscribe to PX4 mission topics under the drone's PX4 namespace (e.g. "/px4_1/fmu/"). */
-    void subscribe_px4_topics(const std::string& px4_namespace);
-private:
-    void send_vehicle_command(uint16_t command, float param1 = 0.0f, float param2 = 0.0f, 
-                             float param3 = 0.0f, float param4 = 0.0f);
-    void send_mission_item(uint16_t seq, uint8_t frame, uint16_t command, uint8_t current, uint8_t autocontinue,
-                          float param1, float param2, float param3, float param4, 
-                          double param5, double param6, float param7);
-    bool upload_mission_to_px4(const std::vector<drone_interfaces::msg::Waypoint>& waypoints);
     void update_mission_progress();
     void execute_current_waypoint();
     void check_waypoint_completion();  // Event-driven waypoint checking
-    
+
     // Mission command constants
-    static constexpr uint16_t VEHICLE_CMD_MISSION_START = 300;
     static constexpr uint16_t VEHICLE_CMD_NAV_WAYPOINT = 16;
-    static constexpr uint16_t VEHICLE_CMD_NAV_TAKEOFF = 22;
     static constexpr uint16_t VEHICLE_CMD_NAV_LAND = 21;
     static constexpr uint16_t VEHICLE_CMD_NAV_RETURN_TO_LAUNCH = 20;
-    static constexpr uint16_t VEHICLE_CMD_NAV_LOITER_UNLIM = 17;
-    static constexpr uint16_t VEHICLE_CMD_DO_PAUSE_CONTINUE = 193;
-    
-    // MAVLink mission protocol constants
-    static constexpr uint16_t MAV_CMD_MISSION_COUNT = 44;
-    static constexpr uint16_t MAV_CMD_MISSION_ITEM_INT = 73;
 };
 
 } // namespace drone_core
