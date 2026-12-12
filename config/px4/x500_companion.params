@@ -1,0 +1,30 @@
+# PX4 parameters for the X500 v2 (Pixhawk 6C) companion links, PX4 v1.15.4.
+# QGroundControl parameter file: Vehicle Setup > Parameters > Tools > Load from file,
+# then reboot the flight controller. Load it over USB on the bench; USB is not used in flight.
+#
+#   TELEM2  uXRCE-DDS client at 921600, localhost-only participant on the companion
+#   TELEM1  MAVLink Onboard at 921600 with RTS/CTS: Home, traffic, fence/params, log download
+#   TELEM3  MAVLink Normal at 57600 for a ground telemetry radio, if one is fitted
+#   USB     bench only; CBRK_USB_CHK=0 makes PX4 refuse to arm with USB attached
+#
+# Not set here on purpose: BAT1_CAPACITY (the fitted pack's mAh) and BAT_AVRG_CURRENT (hover current in A, from a
+# flight log). The pack isn't fixed by the kit, and a guessed capacity would make the pre-flight battery_reserve
+# check pass on a wrong flight-time estimate; until both are set it fails and says so (hardware checklist in
+# docs/content/docs/operations/bvlos-safety.mdx).
+#
+# Vehicle-Id	Component-Id	Name	Value	Type
+1	1	UXRCE_DDS_CFG	102	6
+1	1	SER_TEL2_BAUD	921600	6
+1	1	UXRCE_DDS_PTCFG	1	6
+1	1	MAV_1_CONFIG	0	6
+1	1	MAV_0_CONFIG	101	6
+1	1	MAV_0_MODE	2	6
+1	1	SER_TEL1_BAUD	921600	6
+1	1	MAV_0_RATE	0	6
+1	1	MAV_0_FORWARD	0	6
+1	1	MAV_0_FLOW_CTRL	2	6
+1	1	MAV_2_CONFIG	103	6
+1	1	MAV_2_MODE	0	6
+1	1	MAV_2_RATE	1200	6
+1	1	SER_TEL3_BAUD	57600	6
+1	1	CBRK_USB_CHK	0	6

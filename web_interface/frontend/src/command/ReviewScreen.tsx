@@ -6,7 +6,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { api, getKey } from '../api/fleet';
+import { api, apiBlob } from '../api/fleet';
 import {
   Button,
   Card,
@@ -23,7 +23,7 @@ import {
 import type { FlightReport } from './FlightReports';
 import type { FenceInfo } from './GeofenceAdmin';
 import type { Job } from './apps/registry';
-import type { PluginInfo } from './apps/external';
+import type { PluginInfo } from './apps/sandbox';
 
 interface RawSample {
   t: number;
@@ -48,12 +48,12 @@ type DateRangeFilter = 'all' | '24h' | '7d' | '30d';
 type LaneFilter = 'all' | 'safety' | 'people' | 'plugins' | 'link';
 
 async function downloadFlightAsset(path: string, filename: string) {
-  const headers: Record<string, string> = {};
-  const key = getKey();
-  if (key) headers.Authorization = 'Bearer ' + key;
-  const res = await fetch('/api/v1' + path, { headers });
-  if (!res.ok) return;
-  const blob = await res.blob();
+  let blob: Blob;
+  try {
+    blob = await apiBlob(path);
+  } catch {
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -65,12 +65,7 @@ async function downloadFlightAsset(path: string, filename: string) {
 }
 
 async function fetchAuthBlobUrl(path: string): Promise<string> {
-  const headers: Record<string, string> = {};
-  const key = getKey();
-  if (key) headers.Authorization = 'Bearer ' + key;
-  const res = await fetch('/api/v1' + path, { headers });
-  if (!res.ok) throw new Error(res.statusText);
-  return URL.createObjectURL(await res.blob());
+  return URL.createObjectURL(await apiBlob(path));
 }
 
 const formatDuration = (sec: number) => {
@@ -247,10 +242,7 @@ const ReviewScreen: React.FC<ReviewScreenProps> = ({
     }
 
     if (!samplesCache[selectedId]) {
-      const headers: Record<string, string> = {};
-      const key = getKey();
-      if (key) headers.Authorization = 'Bearer ' + key;
-      fetch(`/api/v1/flights/${encodeURIComponent(selectedId)}/raw`, { headers })
+      fetch(`/api/v1/flights/${encodeURIComponent(selectedId)}/raw`, { credentials: 'same-origin' })
         .then(r => (r.ok ? r.text() : ''))
         .then(text => {
           const parsed: RawSample[] = [];
@@ -499,29 +491,12 @@ const ReviewScreen: React.FC<ReviewScreenProps> = ({
     cm.setLatLng([best.lat, best.lon]);
   }, [cursorSec, gpsSamples]);
 
-  const openJobReport = async (j: Job) => {
+  // The plugin's report, as one file with its photos inside. Opened straight from the server (the
+  // session cookie authenticates it), which serves plugin pages sandboxed: never run as this page.
+  const openJobReport = (j: Job) => {
     const rid = j.links?.report || j.id;
     const href = `/api/v1/plugins/${encodeURIComponent(j.plugin)}/reports/${encodeURIComponent(rid)}/report.html?download=1`;
-    const win = window.open('', '_blank');
-    const headers: Record<string, string> = {};
-    const key = getKey();
-    if (key) headers.Authorization = 'Bearer ' + key;
-    try {
-      const res = await fetch(href, { headers });
-      if (!res.ok) {
-        win?.close();
-        onNotify(`No HTML report available (${res.status})`, false);
-        return;
-      }
-      const html = await res.text();
-      const url = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }));
-      if (win) win.location.href = url;
-      else window.open(url, '_blank');
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-    } catch (e: any) {
-      win?.close();
-      onNotify(String(e?.message || e), false);
-    }
+    window.open(href, '_blank', 'noopener');
   };
 
   // ---- R5 Timeline Lanes Calculation ----
@@ -535,7 +510,7 @@ const ReviewScreen: React.FC<ReviewScreenProps> = ({
     const alertEvents: Array<{ pct: number; label: string; state: SemanticState }> = [];
     let takeoverCount = 0;
 
-    const systemOps = new Set(['px4', 'fleet-api', 'traffic', 'detector', 'system']);
+    const systemOps = new Set(['px4', 'fleet-api', 'traffic', 'drone_core', 'onboard', 'detector', 'system', 'landing-check']);
 
     (full.events || []).forEach(ev => {
       const evMs = Date.parse(ev.time);
@@ -658,12 +633,20 @@ const ReviewScreen: React.FC<ReviewScreenProps> = ({
     full?.recording?.px4_log_id ?? full?.version?.px4_log_id ?? full?.px4_log_id ?? null;
   const ulogStatus =
     full?.recording?.px4_ulog_status ?? full?.version?.px4_ulog_status ?? full?.px4_ulog_status ?? null;
+  const ulogBytes = full?.recording?.px4_ulog_bytes ?? null;
   const ulogWarnFinding = (full?.findings || []).find(f => f.code === 'px4_ulog_status_warning');
+  const ulogPendingFallback =
+    ulogStatus === 'pending'
+      ? ulogBytes != null && ulogBytes > 0
+        ? `Log hash pending (${ulogBytes} B downloaded)`
+        : 'Log hash pending'
+      : null;
   const ulogWarningText =
     full?.recording?.px4_ulog_status_warning ||
     full?.version?.px4_ulog_status_warning ||
     full?.px4_ulog_status_warning ||
     ulogWarnFinding?.title ||
+    ulogPendingFallback ||
     null;
 
   const dateBadgeLabel =
@@ -933,7 +916,7 @@ const ReviewScreen: React.FC<ReviewScreenProps> = ({
               <div className="v1-review-metrics">
                 <Metric label="Duration" value={formatDuration(full.duration_s)} />
                 <Metric
-                  label="Max altitude"
+                  label="Max above Home"
                   value={full.altitude.effective_peak_agl_m != null ? `${full.altitude.effective_peak_agl_m} m` : '—'}
                 />
                 <Metric

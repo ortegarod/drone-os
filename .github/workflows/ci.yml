@@ -18,8 +18,10 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest httpx fastapi pydantic uvicorn
+          pip install pytest httpx fastapi pydantic uvicorn ujson
           if [ -f sdk/python/requirements.txt ]; then pip install -r sdk/python/requirements.txt; fi
+          pip install -r fleet_api/requirements.txt
+          pip install -r dispatch/requirements.txt
       - name: Run Python SDK tests
         env:
           PYTHONPATH: ${{ github.workspace }}/sdk/python
@@ -32,6 +34,84 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/sdk/python
         run: pytest -q plugins/inspect
+      - name: Run fleet API tests
+        working-directory: fleet_api
+        env:
+          PYTHONPATH: ${{ github.workspace }}/sdk/python
+        run: pytest -q
+      - name: Run dispatch bridge tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/sdk/python
+        run: pytest -q dispatch/test_bridge.py
+      - name: Run home publisher tests
+        run: pytest -q src/geofence_loader/test_home_publisher.py
+
+  companion-tests:
+    name: Companion Python Tests (spooler, probe, geofence, hub, traffic, landing zone)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        # pymavlink matches the version the sim host and the drone image run
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest httpx fastapi pydantic shapely pymavlink==2.4.43
+      - name: Run flight_spooler and companion probe tests
+        working-directory: src/flight_spooler
+        run: python -m pytest -q
+      - name: Run geofence_loader and MAVLink hub tests
+        working-directory: src/geofence_loader
+        run: python -m pytest -q
+      - name: Run traffic_bridge tests
+        working-directory: src/traffic_bridge
+        run: python -m pytest -q
+      - name: Run object detector pose and landing-zone rule tests
+        # ROS and tflite are stubbed in these tests; the detector module itself needs numpy
+        working-directory: src/object_detector
+        run: |
+          pip install numpy
+          python -m pytest -q test_lz_rules.py test_state_pose.py
+
+  repo-lint:
+    name: Deployment config lint (udev, compose)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        # shellcheck is preinstalled on the GitHub Ubuntu runners
+        run: pip install pytest pyyaml
+      - name: Run deployment config tests
+        run: python -m pytest -q scripts/ci
+
+  compose-check:
+    name: VPS compose secrets
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The bridge gets exactly its two secrets and no AI gateway config; the web server no tokens file
+        env:
+          SIM_HOST: 192.0.2.1
+        run: |
+          docker compose -f docker/vps/docker-compose.vps.yml config --format json > /tmp/vps.json
+          python3 - <<'EOF'
+          import json
+          c = json.load(open('/tmp/vps.json'))
+          bridge, web = c['services']['bridge'], c['services']['frontend']
+          secrets = sorted(s['source'] for s in bridge.get('secrets', []))
+          assert secrets == ['dispatch_ai_token', 'dispatch_bridge_token'], secrets
+          mounts = [v.get('source') or '' for v in bridge.get('volumes', [])]
+          assert all(m.endswith('/dispatch') for m in mounts), mounts
+          web_mounts = [v.get('source') or '' for v in web.get('volumes', [])]
+          assert not any('tokens' in m for m in web_mounts), web_mounts
+          assert 'FLEET_API_TOKENS' not in web.get('environment', {}), web['environment']
+          print('ok')
+          EOF
 
   frontend-check:
     name: Command Center TypeScript & Build

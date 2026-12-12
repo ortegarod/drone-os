@@ -100,10 +100,16 @@ def _flight_detail(r):
     ulog_sha = rec.get("px4_ulog_sha256") or v.get("px4_ulog_sha256")
     ulog_file = rec.get("px4_ulog_file") or v.get("px4_ulog_file")
     ulog_status = rec.get("px4_ulog_status") or v.get("px4_ulog_status")
+    ulog_bytes = rec.get("px4_ulog_bytes")
     log_id = rec.get("px4_log_id") if rec.get("px4_log_id") is not None else v.get("px4_log_id")
     log_mtime = rec.get("px4_log_mtime_utc") or v.get("px4_log_mtime_utc")
     bf_label = f"[ONBOARD BACKFILLED +{bf_n} samples]" if backfilled else "cloud_live"
-    ulog_label = f"{ulog_sha}" + (f" ({ulog_file})" if ulog_file else "") if ulog_sha else "-"
+    if ulog_sha and ulog_status != "pending":
+        ulog_label = f"{ulog_sha}" + (f" ({ulog_file})" if ulog_file else "")
+    elif ulog_status == "pending":
+        ulog_label = "pending" + (f" ({ulog_bytes} B)" if ulog_bytes else "")
+    else:
+        ulog_label = "-"
     ulog_extra = []
     if ulog_status:
         ulog_extra.append(f"px4_ulog_status={ulog_status}")
@@ -126,7 +132,7 @@ def _flight_detail(r):
         f"  images:   fleet_api={_short_digest(api_img)}  drone_core={_short_digest(dc_img)}",
         onboard_line,
         f"  altitude: cmd {alt.get('commanded_agl_m') if alt.get('commanded_agl_m') is not None else '-'}m -> "
-        f"peak {alt.get('effective_peak_agl_m') if alt.get('effective_peak_agl_m') is not None else '-'}m AGL  "
+        f"peak {alt.get('effective_peak_agl_m') if alt.get('effective_peak_agl_m') is not None else '-'}m above Home  "
         f"AMSL {alt.get('start_amsl_m') if alt.get('start_amsl_m') is not None else '-'}m -> "
         f"{alt.get('end_amsl_m') if alt.get('end_amsl_m') is not None else '-'}m "
         f"(drift {alt.get('amsl_drift_m') if alt.get('amsl_drift_m') is not None else '-'}m)",
@@ -207,17 +213,17 @@ def main(argv=None):
     s.add_argument("drone"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("takeoff", help="take off in place (PX4 Takeoff)")
     s.add_argument("drone"); s.add_argument("--alt", type=float, default=10.0)
-    s = sub.add_parser("goto", help="fly to N/E meters from home")
+    s = sub.add_parser("goto", help="fly to N/E meters from PX4 Home")
     s.add_argument("drone"); s.add_argument("north", type=float); s.add_argument("east", type=float)
     s.add_argument("--alt", type=float); s.add_argument("--heading", type=float); s.add_argument("--speed", type=float)
     s = sub.add_parser("hold", help="stop and hover in place (PX4 Hold)")
     s.add_argument("drone")
-    s = sub.add_parser("orbit", help="circle a point N/E meters from home, nose to the centre")
+    s = sub.add_parser("orbit", help="circle a point N/E meters from PX4 Home, nose to the centre")
     s.add_argument("drone"); s.add_argument("north", type=float); s.add_argument("east", type=float)
     s.add_argument("--radius", type=float, default=20.0); s.add_argument("--speed", type=float, default=3.0)
     s.add_argument("--alt", type=float); s.add_argument("--ccw", action="store_true", help="counter-clockwise")
     s = sub.add_parser("patrol", help="fly a route onboard, then return home and land")
-    s.add_argument("drone"); s.add_argument("route", help='points "north,east north,east ..." in meters from home, or "map" for the shared route')
+    s.add_argument("drone"); s.add_argument("route", help='points "north,east north,east ..." in meters from PX4 Home, or "map" for the shared route')
     s.add_argument("--alt", type=float, default=30.0); s.add_argument("--loops", type=int, default=1)
     s.add_argument("--speed", type=float, help="m/s, 1-8 (default 5)")
     s.add_argument("--hold", type=float, default=0.0, help="seconds to hover at each point")

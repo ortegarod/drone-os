@@ -59,6 +59,20 @@
   border-color: var(--accent);
 }
 
+.session-expiry {
+  position: fixed;
+  top: var(--space-2);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2000;
+  color: var(--status-warn);
+  background: var(--status-warn-bg);
+  border: 1px solid var(--status-warn-border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+}
+
 .login-error {
   color: var(--status-danger);
   background: var(--status-danger-bg);

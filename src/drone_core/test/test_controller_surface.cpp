@@ -145,6 +145,7 @@ TEST(ControllerSurfaceTest, OfferedServicesMatchExpectedInterface) {
         {pfx + "set_position_mode", {"std_srvs/srv/Trigger"}},
         {pfx + "takeoff", {"std_srvs/srv/Trigger"}},
         {pfx + "takeoff_to", {"drone_interfaces/srv/Takeoff"}},
+        {pfx + "traffic_override", {"std_srvs/srv/Trigger"}},
         {pfx + "upload_mission", {"drone_interfaces/srv/UploadMission"}},
     };
 

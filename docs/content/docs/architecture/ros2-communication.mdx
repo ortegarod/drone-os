@@ -1,37 +1,46 @@
 ---
 title: "ROS 2 Communication"
 order: 4
-description: "FastDDS configuration for local and remote setups."
+description: "Localhost-only DDS onboard and rosbridge/HTTP over VPN."
 ---
-DroneOS uses FastDDS (the default ROS 2 middleware) for node discovery and communication.
+DroneOS uses ROS 2 Humble (`rmw_fastrtps_cpp`) and the eProsima Micro XRCE-DDS Agent on each companion computer (and on the simulation host), keeping all DDS discovery and traffic strictly local to that host.
 
-## Default Config: Simple Discovery
+## Localhost-Only DDS
 
-The default config (`config/fastdds/fastdds_config_dev_simple.xml`) uses `SIMPLE` discovery via multicast. This works when all components run on the same machine.
+Every ROS 2 participant and DDS bridge in both `docker/prod/` and `docker/dev/` (plus the simulation host systemd units in `config/sim/scripts/run.sh`) runs with the same configuration:
 
-**Suitable for:** Local SITL development where PX4, Docker services, and tooling run on one computer.
+- `FASTRTPS_DEFAULT_PROFILES_FILE` pointing at the one Fast DDS profile, `config/dds/fastdds_localhost.xml` (mounted read-only at `/etc/droneos/fastdds_localhost.xml` in every container; a missing file stops the container or unit instead of falling back to Fast DDS's default transports)
+- `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`
+- `ROS_DOMAIN_ID=0`
+- `network_mode: "host"` and `ipc: "host"` on every ROS 2 / DDS container
+- `UXRCE_DDS_PTCFG=1` in PX4 (`config/px4/x500_companion.params`, `config/sim/px4_params.txt`, and pinned in `config/bvlos_release.json`), which configures PX4's XRCE participant to bind UDPv4 exclusively to `127.0.0.1`
 
-**Not suitable for:** Multi-machine setups, 4G/cellular, or VPN connections (multicast doesn't work across these).
+The profile turns off Fast DDS's builtin transports and uses one UDPv4 transport whitelisted to `127.0.0.1`, so discovery and user sockets bind only on loopback (`127.0.0.1` and `239.255.0.1` on `lo`): no `0.0.0.0:74xx` sockets and no RTPS packets on Wi-Fi, cellular, LAN, or VPN interfaces. It has no shared-memory transport on purpose: Fast DDS creates its `/dev/shm` segments with mode 0644 for the uid that made them, so a root container and a non-root process (the simulation host units run as the login user) can't write to each other, and the two sides silently stop seeing each other. `ROS_LOCALHOST_ONLY` is not set anywhere: in Humble, rmw_fastrtps adds its own UDP and shared-memory transports when it is `1`, after loading the profile. `scripts/ci/test_compose_invariants.py` enforces all of this. Because discovery does not depend on any remote discovery server, onboard services (`drone_core`, `drone_patrol`, `flight_spooler`, `geofence_loader`, `traffic_bridge`, `home_publisher`, `rosbridge_server`, `video_stream`) discover each other immediately even if the WAN/VPN link is down when a container starts or restarts.
 
-## Multi-Machine (LAN)
+## Ground and Cloud Connectivity (No DDS Over WAN/VPN)
 
-For nodes on different machines on the same LAN, configure static peers in `fastdds_config.xml`:
+Raw DDS never crosses cellular or VPN links. Instead, ground and cloud services (`fleet_api`, Command Center, plugins) communicate with each drone over two explicit TCP endpoints on the companion computer, carried inside a private mesh VPN:
 
-1. Add the IP addresses of all machines to `initialPeersList`
-2. Ensure all machines use the same FastDDS XML config
-3. Docker services must use `network_mode: "host"`
-4. Restart all services after config changes
+- **`rosbridge_server`** (WebSocket on port `9090`) — `fleet_api` subscribes to telemetry and invokes ROS 2 services through it. In production (`docker/prod/docker-compose.web.yml`), `rosbridge_server` runs from the built `drone_core` image so `drone_interfaces` and `px4_msgs` are pre-installed without runtime package installs.
+- **`web_video_server`** (HTTP MJPEG on port `8080`, the `video_stream` service in `docker/prod/docker-compose.web.yml`) — serves the camera (`/<drone>/camera`, published by `camera_service`) to `camera_proxy` / Command Center and plugin snapshots. It is the only server on `8080`; CI checks that no two prod services bind the same host port.
 
-## Remote / VPN Communication
+> **Firewall note:** `rosbridge_server` (`9090`) and `web_video_server` (`8080`) listen on host interfaces without application-layer authentication; restrict access to the VPN interface with host firewall rules on the companion computer.
 
-For drones connected over 4G or VPN, standard discovery breaks. The recommended approach:
+## Micro XRCE-DDS Agent Provenance
 
-A **mesh VPN** (such as WireGuard) creates a peer-to-peer network. Install the VPN client on the drone companion computer and the control machine, and they get stable virtual IPs on the same overlay network.
+`Micro-XRCE-DDS-Agent` is tracked as a git submodule pinned at upstream tag **`v2.4.2`** (`57d086216d01ec43121845d385894a25987f8a2c`), the release specified by PX4 v1.15 and v1.18 for ROS 2 Humble.
 
-To ROS 2, the machines appear to be on the same local network. **No code changes needed** — just configure FastDDS to use the VPN interface.
+Both `docker/prod/docker-compose.yml` (serial `/dev/px4-dds` on `TELEM2` at `921600` baud) and `docker/dev/docker-compose.dev.yml` (UDP port `8888` for SITL) build `docker/prod/micro_agent.Dockerfile`:
 
-## Docker Networking
+- Base image: digest-pinned multi-arch `ros:humble` (`amd64` and `arm64`).
+- Build flags: `-DUAGENT_SUPERBUILD=OFF -DUAGENT_ISOLATED_INSTALL=OFF -DUAGENT_USE_SYSTEM_FASTDDS=ON -DUAGENT_USE_SYSTEM_FASTCDR=ON -DUAGENT_USE_SYSTEM_LOGGER=ON -DUAGENT_P2P_PROFILE=OFF`, linking against Humble's pre-installed `ros-humble-fastrtps` (`2.6.x`) and `ros-humble-fastcdr` (`1.0.x`) with zero network fetches during `docker build`.
+- Local build patch: `docker/patches/agent-findtinyxml2.patch` adjusts `find_package_handle_standard_args` casing (`tinyxml2` to `TinyXML2`) in `cmake/modules/FindTinyXML2.cmake` during image build while keeping the submodule working tree unmodified.
 
-All Docker services in the development compose use `network_mode: "host"`. This is critical — it lets containers use the host's network stack directly, making ROS 2 discovery work without extra configuration.
+## Node Log Verbosity
 
-The environment variable `FASTRTPS_WHITELIST_INTERFACES=all` allows FastDDS to communicate over all available network interfaces.
+Set ROS 2 node log verbosity via standard `--ros-args --log-level` using `ROS_LOG_LEVEL` (defaults to `info`):
+
+```bash
+ROS_LOG_LEVEL=debug DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) \
+  docker compose -f docker/prod/docker-compose.yml up -d drone_core patrol
+```

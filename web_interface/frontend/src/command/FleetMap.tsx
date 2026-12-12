@@ -7,7 +7,7 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { FleetDrone } from '../api/fleet';
 import { homeOf, LatLon, toLatLon, toLocal } from './geo';
-import { DroneReadiness, fmt } from './status';
+import { aboveHome, DroneReadiness, fmt } from './status';
 import type { Shape } from './apps/registry';
 import { Button, Icons, ToolBar } from '../components/ui';
 
@@ -145,12 +145,12 @@ function droneMarkerIcon(
   });
 }
 
-const homeIcon = (name: string, label?: string | null) =>
+const homeIcon = (name: string, home: LatLon, label?: string | null) =>
   L.divIcon({
     className: 'fm-home',
     iconSize: [18, 18],
     iconAnchor: [9, 9],
-    html: `<div class="fm-home-wrap" title="${escapeHtml(name)} home / launch">
+    html: `<div class="fm-home-wrap" title="${escapeHtml(name)} PX4 Home" data-lat="${home.lat}" data-lon="${home.lon}">
       <div class="fm-home-dot"></div>
       ${label ? `<span class="fm-home-label">${escapeHtml(label)}</span>` : ''}
     </div>`,
@@ -404,6 +404,7 @@ const FleetMap: React.FC<Props> = ({
         dashArray: '8 6',
         fill: false,
         interactive: false,
+        className: 'fm-fence-circle',
       }).addTo(g);
     }
 
@@ -426,7 +427,7 @@ const FleetMap: React.FC<Props> = ({
       const home = homeOf(d);
       if (home && (n === selected || (!selected && !homeShown))) {
         homeShown = true;
-        L.marker([home.lat, home.lon], { icon: homeIcon(n, homeLabel), interactive: false }).addTo(g);
+        L.marker([home.lat, home.lon], { icon: homeIcon(n, home, homeLabel), interactive: false }).addTo(g);
       }
       if (hideDroneMarkers) return;
       if (!d || d.gps.lat == null || d.gps.lon == null || (d.gps.lat === 0 && d.gps.lon === 0)) return;
@@ -438,7 +439,7 @@ const FleetMap: React.FC<Props> = ({
         ? 'var(--status-ok-solid)'
         : 'var(--status-offline)';
       const sub = d.armed
-        ? `${fmt(d.position.altitude, 0)} m · ${d.job || rd?.badgeText.replace(/^FLYING · /, '') || 'FLYING'}`
+        ? `${aboveHome(d.position.altitude)} · ${d.job || rd?.badgeText.replace(/^FLYING · /, '') || 'FLYING'}`
         : rd?.kind === 'blocked'
         ? 'BLOCKED'
         : rd?.badgeText || (d.online ? 'READY' : 'OFFLINE');

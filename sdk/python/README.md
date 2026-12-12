@@ -13,7 +13,7 @@ mkdir -p ~/.config/droneos && echo '{"api": "http://127.0.0.1:8090", "token": "<
 ```
 droneos drones                          # fleet overview
 droneos takeoff drone1 --alt 10         # waits until at altitude
-droneos goto drone1 20 0                # meters north, east of home
+droneos goto drone1 20 0                # meters north, east of PX4 Home
 droneos patrol drone1 "40,0 40,30 -10,30" --alt 15 --loops 2   # runs onboard
 droneos land drone1                     # or: droneos home drone1
 droneos control drone1 release          # let someone else fly it

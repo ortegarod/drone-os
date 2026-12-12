@@ -2,7 +2,7 @@
 // drone, action, result, category filters, and collapsible body.
 import React, { useMemo, useState } from 'react';
 import { EmptyState, Glass, Icons, Section, SemanticState, StatusBadge } from '../components/ui';
-import type { PluginInfo } from './apps/external';
+import type { PluginInfo } from './apps/sandbox';
 
 export interface LogEntry {
   time: string;
@@ -22,7 +22,7 @@ const clock = (iso: string) => {
   return isNaN(t.getTime()) ? iso : t.toLocaleTimeString([], { hour12: false });
 };
 
-const SYSTEM_OPS = new Set(['px4', 'fleet-api', 'traffic', 'detector', 'system']);
+const SYSTEM_OPS = new Set(['px4', 'fleet-api', 'traffic', 'drone_core', 'onboard', 'detector', 'system', 'landing-check']);
 
 function describe(e: LogEntry): string {
   const a = e.args || {};
@@ -34,6 +34,7 @@ function describe(e: LogEntry): string {
     case 'hold':            return 'Hold position';
     case 'land':            return 'Land';
     case 'kill':            return 'Emergency motor stop';
+    case 'traffic_override': return 'Override traffic avoidance lockout';
     case 'orbit':           return `Orbit N${fmt(a.north)} E${fmt(a.east)}, r ${a.radius ?? '?'} m at ${a.speed ?? '?'} m/s`;
     case 'route':           return (a.points || []).length ? `Set route (${(a.points || []).length} pts)` : 'Clear route';
     case 'job_start':       return `Started ${a.plugin || ''} job${a.title ? ` '${a.title}'` : ''}`;
@@ -111,7 +112,20 @@ const ActivityLog: React.FC<Props> = ({
         return (
           actor.category === 'safety' ||
           !e.ok ||
-          ['kill', 'hold', 'return_home', 'land', 'traffic_alert', 'traffic_avoidance_triggered', 'landing_zone_occupied'].includes(
+          [
+            'kill',
+            'hold',
+            'return_home',
+            'land',
+            'traffic_override',
+            'traffic_alert',
+            'traffic_avoidance_triggered',
+            'traffic_avoidance_escalating',
+            'traffic_avoidance_cleared',
+            'traffic_avoidance_alert',
+            'traffic_avoidance_failed',
+            'landing_zone_occupied',
+          ].includes(
             e.command
           )
         );

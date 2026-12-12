@@ -51,6 +51,15 @@ def make_interpreter(edgetpu_model, cpu_model, threads, use_edgetpu):
     return Interpreter(model_path=cpu_model, num_threads=threads), os.path.basename(cpu_model), 'cpu'
 
 
+def state_pose(msg):
+    """Pose for /detections from a DroneState: north/east = local_x/y (PX4 local frame), alt = drone_core's
+    height above PX4 Home, or None while Home or the local position is unknown (no ground projection then)."""
+    hah = float(getattr(msg, 'height_above_home', float('nan')))
+    return {'north': round(float(msg.local_x), 2), 'east': round(float(msg.local_y), 2),
+            'alt': round(hah, 2) if math.isfinite(hah) else None,
+            'heading_deg': round(math.degrees(float(msg.local_yaw)) % 360.0, 1)}
+
+
 def resize_nearest(img, w, h):
     ys = (np.arange(h) * (img.shape[0] / h)).astype(np.int32)
     xs = (np.arange(w) * (img.shape[1] / w)).astype(np.int32)
@@ -173,9 +182,7 @@ class CameraObjectDetector(Node):
         if not (msg.position_valid and all(math.isfinite(v) for v in (msg.local_x, msg.local_y, msg.local_z, msg.local_yaw))):
             return
         now = time.monotonic()
-        pose = {'north': round(float(msg.local_x), 2), 'east': round(float(msg.local_y), 2),
-                'alt': round(float(-msg.local_z), 2),                       # metres above the local origin (home)
-                'heading_deg': round(math.degrees(float(msg.local_yaw)) % 360.0, 1)}
+        pose = state_pose(msg)
         # attitude from the same DroneState sample (drone_core vehicle_attitude, ZYX Euler of FRD->NED):
         # roll_deg + = right side down, pitch_deg + = nose up. Omitted (never NaN) until drone_core has a sample.
         for k in ('roll_deg', 'pitch_deg'):
@@ -357,12 +364,17 @@ def main(args=None):
     node = CameraObjectDetector()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
-    finally:
-        node.destroy_node()
+    except Exception:
+        # rclpy's SIGINT/SIGTERM handler shuts the context down from its own thread, so spin or a callback can hit
+        # the invalid context ("context is not valid") instead of raising ExternalShutdownException: a clean stop
         if rclpy.ok():
-            rclpy.shutdown()
+            raise
+    finally:
+        rclpy.try_shutdown()  # no-op if the signal handler already shut the context down
+        node.worker.join(timeout=2.0)   # run() loops while rclpy.ok()
+        node.destroy_node()
 
 
 if __name__ == '__main__':

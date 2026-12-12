@@ -35,3 +35,6 @@ CLAUDE.md
 web_interface/frontend/dist/
 ROADMAP.md
 infra/
+
+# Fetched by scripts/fetch_models.sh (pinned in models/models.lock), never committed
+models/ssd_mobilenet_v2_coco_quant_postprocess.tflite

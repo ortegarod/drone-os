@@ -171,5 +171,27 @@ def test_cli_flights_show_handles_unknown_agl_and_unstamped_git_sha(monkeypatch,
     cli.main(["flights", "show", SAMPLE_REPORT["id"]])
     show_out = capsys.readouterr().out
     assert "git_sha=-" in show_out
-    assert "peak -m AGL" in show_out
+    assert "peak -m above Home" in show_out
     assert "Nonem" not in show_out
+
+
+def test_cli_flights_show_displays_pending_ulog_hash(monkeypatch, capsys):
+    pending_report = {
+        **SAMPLE_REPORT,
+        "verdict": "WARNING",
+        "recording": {
+            "source": "onboard_backfill",
+            "onboard_backfilled": False,
+            "px4_ulog_file": None,
+            "px4_ulog_sha256": None,
+            "px4_ulog_bytes": 65536,
+            "px4_ulog_status": "pending",
+            "px4_log_id": 2,
+        },
+    }
+    monkeypatch.setattr(cli, "Client", lambda: DummyClient(pending_report))
+    cli.main(["flights", "show", SAMPLE_REPORT["id"]])
+    show_out = capsys.readouterr().out
+    assert "px4_ulog_sha256=pending (65536 B)" in show_out
+    assert "px4_ulog_status=pending" in show_out
+    assert "px4_log_id=2" in show_out

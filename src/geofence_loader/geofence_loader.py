@@ -8,12 +8,20 @@ mavlink_hub) to sync polygons, backup safe landing spots (Rally Points), and GF_
 
 In : /<drone>/geofence        (std_msgs/String, RELIABLE + VOLATILE) JSON
        {"fence": {"inclusion": [[lat, lon], ...], "exclusions": [[[lat, lon], ...], ...],
-                  "max_altitude_m": 60.0, "rtl_return_alt_m": 30.0,
+                  "max_altitude_m": 60.0, "min_cruise_altitude_m": 20.0, "rtl_return_alt_m": 30.0,
                   "rally_points": [{"name": "Spot 1", "lat": 0.0, "lon": 0.0, "alt_m": 0.0}]}
-                 | null, "hash": "..."}
+                 | null, "hash": "...",
+        "px4": {"GF_ACTION": 3, "RTL_TYPE": 0, "GF_MAX_VER_DIST_cleared": 50.0}}   (optional; any subset)
+     The loader writes GF_MAX_VER_DIST = max_altitude_m and RTL_RETURN_ALT = rtl_return_alt_m with the fence, and
+     GF_ACTION, RTL_TYPE and (on clear) GF_MAX_VER_DIST only when the px4 block has them; PX4 keeps the rest.
 Out: /<drone>/geofence_status (std_msgs/String, RELIABLE + TRANSIENT_LOCAL) JSON
-       {"hash": h, "points": N, "rally_points": R, "rtl_return_alt_m": alt, "error": null | "..."}
+       {"hash": h, "points": N, "rally_points": R, "rtl_return_alt_m": alt, "min_cruise_altitude_m": floor,
+        "error": null | "..."}
      emitted on startup, after every attempt, on /<drone>/sync_geofence, and every STATUS_PERIOD (10 s).
+     /<drone>/landing_pads    (drone_interfaces/msg/LandingPads, RELIABLE + TRANSIENT_LOCAL) the pads PX4 RTL can land
+     at: PX4 Home + the rally points read back from PX4 (alt_m = pad ground relative to Home, N/E from PX4 Home), with
+     the flight area and cruise floor, for the onboard landing-spot check. Published after every verified upload or
+     read-back only, so it always describes what PX4 holds.
 Srv: /<drone>/sync_geofence   (std_srvs/srv/Trigger) forces immediate MAVLink fence + rally read-back & status publish.
 
 PX4 v1.15.4 & ROS 2 Humble references:
@@ -42,18 +50,20 @@ Coordinates are kept in memory only (private); logs and status report only hash,
 import argparse
 import json
 import math
-import os
 import struct
 import sys
 import threading
 import time
-from pathlib import Path
 
 MAX_ITEMS = 64
 MAX_RALLY_ITEMS = 32
-VER_DEFAULT = 50.0   # GF_MAX_VER_DIST restored when the fence is cleared: the baseline in config/sim/px4_params.txt
-GF_ACTION_RTL = 3
-RTL_TYPE_HOME_OR_RALLY = 0
+# PX4 params the optional "px4" block of /<drone>/geofence may set (fleet_api fills it from the release manifest):
+# name -> (is_int, min, max). The loader writes only what the payload says; PX4 keeps everything else.
+PX4_BLOCK_PARAMS = {
+    "GF_ACTION": (True, 0, 5),                     # geofence_params.c:62
+    "RTL_TYPE": (True, 0, 3),                      # rtl_params.c:117
+    "GF_MAX_VER_DIST_cleared": (False, 0.0, 10000.0),  # GF_MAX_VER_DIST to set when the fence is cleared
+}
 STATUS_PERIOD = 10.0
 VERIFY_PERIOD = 30.0  # re-read PX4's fence + rally points; re-upload if either changed (e.g. PX4 restart)
 
@@ -67,6 +77,11 @@ MAV_MISSION_TYPE_RALLY = 2
 MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION = 5001
 MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION = 5002
 MAV_CMD_NAV_RALLY_POINT = 5100
+
+
+M_PER_DEG = 111320.0
+# PX4 RTL ignores rally points this close to Home (rtl.cpp:54, :452 MAX_DIST_FROM_HOME_FOR_LAND_APPROACHES).
+RALLY_MIN_FROM_HOME_M = 10.0
 
 
 class FenceError(Exception):
@@ -97,16 +112,17 @@ def _utc_now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _make_status(fence_hash=None, points=0, rally_points=0, rtl_return_alt_m=None, error=None,
-                 rejected_hash=None, pending_hash=None, verified_at=None):
-    # hash/points/rally_points/rtl_return_alt_m always describe what PX4 enforces NOW. rejected_hash: last fence
-    # refused as invalid (not retried); pending_hash: fence waiting to be applied (vehicle armed / no Home yet);
-    # verified_at: UTC timestamp of the last good upload/read-back check.
+def _make_status(fence_hash=None, points=0, rally_points=0, rtl_return_alt_m=None, min_cruise_altitude_m=None,
+                 error=None, rejected_hash=None, pending_hash=None, verified_at=None):
+    # hash/points/rally_points/rtl_return_alt_m/min_cruise_altitude_m always describe what PX4 / site enforces NOW.
+    # rejected_hash: last fence refused as invalid (not retried); pending_hash: fence waiting to be applied
+    # (vehicle armed / no Home yet); verified_at: UTC timestamp of the last good upload/read-back check.
     return {
         "hash": fence_hash,
         "points": int(points),
         "rally_points": int(rally_points),
         "rtl_return_alt_m": round(float(rtl_return_alt_m), 2) if rtl_return_alt_m is not None else None,
+        "min_cruise_altitude_m": round(float(min_cruise_altitude_m), 2) if min_cruise_altitude_m is not None else None,
         "error": error,
         "rejected_hash": rejected_hash,
         "pending_hash": pending_hash,
@@ -203,8 +219,34 @@ def to_rally_items(raw_rallies):
     return out
 
 
+def parse_px4_block(raw):
+    """Optional "px4" block -> {name: value} with only the keys present (PX4_BLOCK_PARAMS)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise FenceError("px4 field must be an object or null")
+    out = {}
+    for name, val in raw.items():
+        spec = PX4_BLOCK_PARAMS.get(name)
+        if spec is None:
+            raise FenceError(f"px4.{name}: not a parameter the fence loader sets")
+        if val is None:
+            continue
+        is_int, lo, hi = spec
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise FenceError(f"px4.{name}: must be a number")
+        if is_int and val != int(val):
+            raise FenceError(f"px4.{name}: must be an integer")
+        if not (lo <= val <= hi):
+            raise FenceError(f"px4.{name}: must be in [{lo:g}, {hi:g}]")
+        out[name] = int(val) if is_int else float(val)
+    return out
+
+
 def parse_fence_payload(raw_json):
-    """Parse /<drone>/geofence JSON -> (hash, fence_items|None, max_alt_m, rally_items, rtl_return_alt_m|None)."""
+    """Parse /<drone>/geofence JSON ->
+    (hash, fence_items|None, max_alt_m|None, rally_items, rtl_return_alt_m|None, px4 {name: value},
+     min_cruise_alt_m|None)."""
     try:
         d = json.loads(raw_json)
     except ValueError as exc:
@@ -215,9 +257,10 @@ def parse_fence_payload(raw_json):
     if not isinstance(raw_hash, str) or not raw_hash.strip():
         raise FenceError("missing fence hash")
     h = raw_hash.strip()[:64]
+    px4 = parse_px4_block(d.get("px4"))
     f = d.get("fence")
     if f is None:
-        return (h, None, VER_DEFAULT, [], None)
+        return (h, None, None, [], None, px4, None)
     if not isinstance(f, dict):
         raise FenceError("fence field must be an object or null")
     items = to_items(f)
@@ -234,13 +277,101 @@ def parse_fence_payload(raw_json):
     raw_rtl_alt = f.get("rtl_return_alt_m") if f.get("rtl_return_alt_m") is not None else d.get("rtl_return_alt_m")
     rtl_return_alt = None
     if raw_rtl_alt is not None:
+        if isinstance(raw_rtl_alt, bool):
+            raise FenceError("invalid rtl_return_alt_m")
         try:
             rtl_return_alt = float(raw_rtl_alt)
         except (TypeError, ValueError) as exc:
             raise FenceError("invalid rtl_return_alt_m") from exc
-        if not (0.0 < rtl_return_alt <= 10000.0):
+        if not math.isfinite(rtl_return_alt) or not (0.0 < rtl_return_alt <= 10000.0):
             raise FenceError("rtl_return_alt_m must be in (0, 10000]")
-    return (h, items, max_alt, rally_items, rtl_return_alt)
+
+    raw_min_alt = (
+        f.get("min_cruise_altitude_m")
+        if f.get("min_cruise_altitude_m") is not None
+        else d.get("min_cruise_altitude_m")
+    )
+    min_cruise_alt = None
+    if raw_min_alt is not None:
+        if isinstance(raw_min_alt, bool):
+            raise FenceError("invalid min_cruise_altitude_m")
+        try:
+            min_cruise_alt = float(raw_min_alt)
+        except (TypeError, ValueError) as exc:
+            raise FenceError("invalid min_cruise_altitude_m") from exc
+        if not math.isfinite(min_cruise_alt) or not (0.0 <= min_cruise_alt < max_alt):
+            raise FenceError("min_cruise_altitude_m must be in [0, max_altitude_m)")
+    return (h, items, max_alt, rally_items, rtl_return_alt, px4, min_cruise_alt)
+
+
+def parse_site_extras(raw_json):
+    """What the landing-spot check needs from /<drone>/geofence beyond what PX4 stores: the cruise floor and the
+    rally names. {"cruise_floor_m": float (0 = none), "rally_names": [str]}; never raises (the payload was already
+    validated by parse_fence_payload)."""
+    try:
+        d = json.loads(raw_json)
+    except ValueError:
+        return {"cruise_floor_m": 0.0, "rally_names": []}
+    f = d.get("fence") if isinstance(d, dict) and isinstance(d.get("fence"), dict) else {}
+    try:
+        floor = float(f.get("min_cruise_altitude_m") or 0.0)
+    except (TypeError, ValueError):
+        floor = 0.0
+    if not math.isfinite(floor) or floor < 0:
+        floor = 0.0
+    raw = f.get("rally_points") if "rally_points" in f else (d.get("rally_points") if isinstance(d, dict) else None)
+    names = [str(rp.get("name") or "")[:40] if isinstance(rp, dict) else "" for rp in (raw or [])]
+    return {"cruise_floor_m": floor, "rally_names": names}
+
+
+def to_ne(home, lat, lon):
+    """(north, east) m of (lat, lon) from home (lat, lon): the equirectangular approximation fleet_api uses."""
+    return ((lat - home[0]) * M_PER_DEG, (lon - home[1]) * M_PER_DEG * math.cos(math.radians(home[0])))
+
+
+def _polygons(items):
+    """Fence items (to_items / read-back) -> (inclusion [(lat, lon)], [exclusion [(lat, lon)]])."""
+    inc, exc, k = [], [], 0
+    while k < len(items):
+        cmd, n = items[k][0], max(1, int(items[k][3]))
+        poly = [(float(it[1]), float(it[2])) for it in items[k:k + n]]
+        if cmd == MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION and not inc:
+            inc = poly
+        elif cmd == MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION:
+            exc.append(poly)
+        k += n
+    return inc, exc
+
+
+def build_landing_pads(drone, fence_hash, home, home_alt_amsl, fence_items, max_alt_m, rally_items, extras):
+    """The /<drone>/landing_pads content (dict) for what PX4 holds: Home first, then each rally point PX4 RTL can use
+    (> RALLY_MIN_FROM_HOME_M from Home) with alt_m = its ground relative to Home (frame 3, rtl.cpp:504-510) and N/E
+    from PX4 Home. home = (lat, lon); fence_items / rally_items as read back from PX4."""
+    extras = extras or {}
+    names = extras.get("rally_names") or []
+    pads = [{"id": "home", "name": "Home", "is_home": True, "lat": float(home[0]), "lon": float(home[1]),
+             "alt_m": 0.0, "north_m": 0.0, "east_m": 0.0}]
+    for k, (_cmd, _frame, lat, lon, alt_m) in enumerate(rally_items or [], start=1):
+        n, e = to_ne(home, lat, lon)
+        if math.hypot(n, e) <= RALLY_MIN_FROM_HOME_M:
+            continue
+        name = names[k - 1] if k - 1 < len(names) and names[k - 1] else f"Spot {k}"
+        pads.append({"id": f"rally-{k}", "name": name, "is_home": False, "lat": float(lat), "lon": float(lon),
+                     "alt_m": round(float(alt_m), 2), "north_m": round(n, 2), "east_m": round(e, 2)})
+    inc, exc = _polygons(fence_items or [])
+    return {
+        "drone": str(drone),
+        "fence_hash": fence_hash or "",
+        "home_lat": float(home[0]),
+        "home_lon": float(home[1]),
+        "home_alt_amsl": float(home_alt_amsl) if home_alt_amsl is not None else float("nan"),
+        "cruise_floor_m": float(extras.get("cruise_floor_m") or 0.0),
+        "fence_valid": bool(inc),
+        "inclusion": inc,
+        "exclusions": exc,
+        "max_altitude_m": float(max_alt_m or 0.0) if inc else 0.0,
+        "pads": pads,
+    }
 
 
 def same(a, b):
@@ -274,6 +405,7 @@ class Px4Link:
         self.m = None
         self.lock = threading.Lock()
         self.texts = []          # (mono, STATUSTEXT) from PX4 seen while talking to it (fence rejection check)
+        self.home_alt_amsl = None  # m AMSL from the last HOME_POSITION
 
     def connect(self):
         from pymavlink import mavutil
@@ -339,6 +471,7 @@ class Px4Link:
             self.m.mav.command_long_send(self.sysid, 1, 512, 0, 242, 0, 0, 0, 0, 0, 0)
             hp = self._recv(["HOME_POSITION"], timeout / 2)
             if hp is not None:
+                self.home_alt_amsl = hp.altitude / 1000.0
                 return (hp.latitude / 1e7, hp.longitude / 1e7)
         return None
 
@@ -505,40 +638,21 @@ class Px4Link:
         raise FenceError(f"could not set {name}")
 
 
-def _update_local_param_snapshot(drone, updates):
-    """Keep ~/.local/state/droneos/px4_params_<drone>.json in step when writable on companion/sim host."""
-    try:
-        state_dir = Path(os.environ.get("DRONEOS_STATE_DIR", "~/.local/state/droneos")).expanduser()
-        p = state_dir / f"px4_params_{drone}.json"
-        if not p.exists():
-            return
-        cur = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(cur, dict):
-            return
-        changed = False
-        for k, v in updates.items():
-            if v is not None and cur.get(k) != v:
-                cur[k] = v
-                changed = True
-        if changed:
-            tmp = p.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(cur, separators=(",", ":"), allow_nan=False), encoding="utf-8")
-            os.replace(tmp, p)
-    except Exception:
-        pass
-
-
 class FenceEngine:
     """Testable core state machine managing desired fence, rally points, PX4 params, and status dict."""
 
-    def __init__(self, drone, link, on_status_changed=None, logger=None):
+    def __init__(self, drone, link, on_status_changed=None, logger=None, on_pads=None):
         self.drone = str(drone)
         self.link = link
         self._on_status_changed = on_status_changed
+        self._on_pads = on_pads     # callback(landing_pads dict) after every verified upload / read-back
+        self.want_extras = {}       # fence hash -> parse_site_extras() of that payload
+        self.loaded_extras = None
+        self.loaded_max_alt = None
         self._log = logger
         self._status_lock = threading.Lock()
         self.status = _make_status(None, 0, 0, None, None)
-        self.want = None  # (hash, fence_items | None, max_alt, rally_items, rtl_return_alt | None)
+        self.want = None  # (hash, fence_items | None, max_alt | None, rally_items, rtl_return_alt | None, px4)
         self.loaded_items = None
         self.loaded_rally = None
         self.cv = threading.Condition()
@@ -568,14 +682,15 @@ class FenceEngine:
         with self._status_lock:
             return dict(self.status)
 
-    def set_status(self, fence_hash, points, rally_points=0, rtl_return_alt_m=None, error=None,
-                   rejected_hash=None, pending_hash=None, verified_at=None):
+    def set_status(self, fence_hash, points, rally_points=0, rtl_return_alt_m=None, min_cruise_altitude_m=None,
+                   error=None, rejected_hash=None, pending_hash=None, verified_at=None):
         with self._status_lock:
             self.status = _make_status(
                 fence_hash,
                 points,
                 rally_points=rally_points,
                 rtl_return_alt_m=rtl_return_alt_m,
+                min_cruise_altitude_m=min_cruise_altitude_m,
                 error=error,
                 rejected_hash=rejected_hash,
                 pending_hash=pending_hash,
@@ -594,6 +709,7 @@ class FenceEngine:
                 cur["points"],
                 rally_points=cur["rally_points"],
                 rtl_return_alt_m=cur.get("rtl_return_alt_m"),
+                min_cruise_altitude_m=cur.get("min_cruise_altitude_m"),
                 error=err,
                 verified_at=cur.get("verified_at"),
             )
@@ -604,14 +720,31 @@ class FenceEngine:
             if self.get_status().get("rejected_hash") == want[0] and self.want is not None and self.want[0] == want[0]:
                 return True
             self.want = want
+            self.want_extras = {want[0]: parse_site_extras(raw_json)}
             self.dirty = True
             self.cv.notify_all()
         return True
 
+    def publish_pads(self, fence_hash):
+        """Tell on_pads what PX4 holds now (Home read fresh: it moves with the landed vehicle). Only after a verified
+        upload or read-back; without a valid Home nothing is published (consumers keep the last latched pads)."""
+        if self._on_pads is None or self.loaded_rally is None:
+            return
+        try:
+            with self.link.lock:
+                home = self.link.home_position()
+            if home is None or not all(math.isfinite(v) for v in home) or home == (0.0, 0.0):
+                self._warn(f"{self.drone}: no valid Home from PX4: landing pads not published")
+                return
+            pads = build_landing_pads(self.drone, fence_hash, home, getattr(self.link, "home_alt_amsl", None),
+                                      self.loaded_items, self.loaded_max_alt, self.loaded_rally, self.loaded_extras)
+            self._on_pads(pads)
+        except Exception as e:   # never let the pads break the fence loop
+            self._warn(f"{self.drone}: landing pads not published: {type(e).__name__}: {e}")
+
     def apply(self, want):
-        _h, fence_items, alt, rally_items, rtl_alt = want
+        _h, fence_items, alt, rally_items, rtl_alt, px4 = want[:6]
         self.link.connect()
-        snap_updates = {}
         # Never change the fence, rally points or their params in flight: defer until PX4 reports disarmed.
         armed = self.link.armed()
         if armed is not False:
@@ -624,8 +757,10 @@ class FenceEngine:
             back_fence = self.link.download()
             if back_fence:
                 raise FenceError(f"fence still has {len(back_fence)} items after clear")
-            self.link.set_param("GF_MAX_VER_DIST", VER_DEFAULT, is_int=False)
-            snap_updates["GF_MAX_VER_DIST"] = VER_DEFAULT
+            if "GF_MAX_VER_DIST_cleared" in px4:
+                self.link.set_param("GF_MAX_VER_DIST", px4["GF_MAX_VER_DIST_cleared"], is_int=False)
+            else:
+                self._info(f"{self.drone}: fence cleared; GF_MAX_VER_DIST left as PX4 has it (not in the payload)")
         else:
             # Primary check, deterministic: PX4 drops (not refuses) a polygon that misses Home, and its only signal,
             # STATUSTEXT, is sent only while a GCS heartbeat is present (streams/STATUSTEXT.hpp:71). Refuse before
@@ -653,9 +788,6 @@ class FenceEngine:
                         raise FenceRefused(f"PX4 rejected the fence ({rejected}); previous fence restored")
                 raise FenceError(f"PX4 rejected the fence ({rejected}); PX4 now enforces NO polygon")
             self.link.set_param("GF_MAX_VER_DIST", alt, is_int=False)
-            self.link.set_param("GF_ACTION", GF_ACTION_RTL, is_int=True)
-            snap_updates["GF_MAX_VER_DIST"] = alt
-            snap_updates["GF_ACTION"] = GF_ACTION_RTL
 
         if not rally_items:
             self.link.clear_rally()
@@ -668,15 +800,16 @@ class FenceEngine:
             if not same_rally(rally_items, back_rally):
                 raise FenceError(f"rally read-back mismatch ({len(back_rally)} items vs {len(rally_items)} sent)")
 
-        if rally_items or rtl_alt is not None or fence_items is not None:
-            self.link.set_param("RTL_TYPE", RTL_TYPE_HOME_OR_RALLY, is_int=True)
-            snap_updates["RTL_TYPE"] = RTL_TYPE_HOME_OR_RALLY
+        for name in ("GF_ACTION", "RTL_TYPE"):
+            if name in px4:
+                self.link.set_param(name, px4[name], is_int=True)
+        if not {"GF_ACTION", "RTL_TYPE"} <= set(px4):
+            self._info(f"{self.drone}: payload sets {', '.join(sorted(px4)) or 'no PX4 params'}; "
+                       "GF_ACTION / RTL_TYPE not in it are left as PX4 has them")
 
         if rtl_alt is not None:
             self.link.set_param("RTL_RETURN_ALT", rtl_alt, is_int=False)
-            snap_updates["RTL_RETURN_ALT"] = rtl_alt
 
-        _update_local_param_snapshot(self.drone, snap_updates)
         self.loaded_items = back_fence
         self.loaded_rally = back_rally
         return len(back_fence), len(back_rally)
@@ -700,6 +833,7 @@ class FenceEngine:
                     len(back_f),
                     rally_points=len(back_r),
                     rtl_return_alt_m=cur.get("rtl_return_alt_m"),
+                    min_cruise_altitude_m=cur.get("min_cruise_altitude_m"),
                     error=None,
                     verified_at=self._verified_at,
                 )
@@ -711,6 +845,7 @@ class FenceEngine:
                     cur["points"],
                     rally_points=cur["rally_points"],
                     rtl_return_alt_m=cur.get("rtl_return_alt_m"),
+                    min_cruise_altitude_m=cur.get("min_cruise_altitude_m"),
                     error=f"unverified: {reason}",
                     verified_at=self._verified_at,
                 )
@@ -720,6 +855,7 @@ class FenceEngine:
 
     def _reconcile_once(self, want, dirty, force_verify=False):
         cur = self.get_status()
+        min_cruise = want[6] if len(want) > 6 else None
         if not dirty and force_verify and cur["hash"] == want[0]:
             try:
                 with self.link.lock:
@@ -733,9 +869,11 @@ class FenceEngine:
                         len(back_f),
                         rally_points=len(back_r),
                         rtl_return_alt_m=cur.get("rtl_return_alt_m"),
+                        min_cruise_altitude_m=cur.get("min_cruise_altitude_m"),
                         error=None,
                         verified_at=self._verified_at,
                     )
+                    self.publish_pads(cur["hash"])
                     return self.get_status()
                 self._warn(f"{self.drone}: PX4 fence/rally differs from loaded hash {want[0]} (PX4 restart?): re-applying")
             except Exception as e:
@@ -746,6 +884,7 @@ class FenceEngine:
                     cur["points"],
                     rally_points=cur["rally_points"],
                     rtl_return_alt_m=cur.get("rtl_return_alt_m"),
+                    min_cruise_altitude_m=cur.get("min_cruise_altitude_m"),
                     error=f"unverified: {reason}",
                     rejected_hash=cur.get("rejected_hash"),
                     pending_hash=cur.get("pending_hash"),
@@ -756,14 +895,26 @@ class FenceEngine:
         try:
             with self.link.lock:
                 nf, nr = self.apply(want)
+            self.loaded_extras = self.want_extras.get(want[0])
+            self.loaded_max_alt = want[2]
             self._verified_at = _utc_now()
-            self.set_status(want[0], nf, rally_points=nr, rtl_return_alt_m=want[4], error=None,
-                            verified_at=self._verified_at)
+            self.set_status(
+                want[0],
+                nf,
+                rally_points=nr,
+                rtl_return_alt_m=want[4],
+                min_cruise_altitude_m=min_cruise,
+                error=None,
+                verified_at=self._verified_at,
+            )
+            self.publish_pads(want[0])
             extras = []
             if want[1] is not None:
                 extras.append(f"GF_MAX_VER_DIST {want[2]:g}")
             if want[4] is not None:
                 extras.append(f"RTL_RETURN_ALT {want[4]:g}")
+            if min_cruise is not None:
+                extras.append(f"floor {min_cruise:g}")
             suffix = (", " + ", ".join(extras)) if extras else ""
             self._info(
                 f"{self.drone}: fence {want[0]} loaded and verified, {nf} points, {nr} rally_points{suffix}"
@@ -771,7 +922,9 @@ class FenceEngine:
         except FenceRefused as e:
             prev = self.get_status()
             self.set_status(prev["hash"], prev["points"], rally_points=prev["rally_points"],
-                            rtl_return_alt_m=prev.get("rtl_return_alt_m"), error=str(e),
+                            rtl_return_alt_m=prev.get("rtl_return_alt_m"),
+                            min_cruise_altitude_m=prev.get("min_cruise_altitude_m"),
+                            error=str(e),
                             rejected_hash=None if e.deferred else want[0],
                             pending_hash=want[0] if e.deferred else None,
                             verified_at=prev.get("verified_at"))
@@ -843,6 +996,29 @@ class FenceEngine:
             self._reconcile_once(want, dirty=dirty, force_verify=(force or periodic_verify))
 
 
+def landing_pads_msg(d, stamp):
+    """build_landing_pads() dict -> drone_interfaces/msg/LandingPads."""
+    from drone_interfaces.msg import GeoPolygon, LandingPad, LandingPads
+
+    def poly(pts):
+        return GeoPolygon(lat=[float(p[0]) for p in pts], lon=[float(p[1]) for p in pts])
+
+    m = LandingPads()
+    m.stamp = stamp
+    m.drone = d["drone"]
+    m.fence_hash = d["fence_hash"]
+    m.home_valid = True
+    m.home_lat, m.home_lon, m.home_alt_amsl = d["home_lat"], d["home_lon"], d["home_alt_amsl"]
+    m.cruise_floor_m = d["cruise_floor_m"]
+    m.fence_valid = d["fence_valid"]
+    m.inclusion = poly(d["inclusion"])
+    m.exclusions = [poly(x) for x in d["exclusions"]]
+    m.max_altitude_m = d["max_altitude_m"]
+    m.pads = [LandingPad(id=p["id"], name=p["name"], is_home=p["is_home"], lat=p["lat"], lon=p["lon"],
+                         alt_m=p["alt_m"], north_m=p["north_m"], east_m=p["east_m"]) for p in d["pads"]]
+    return m
+
+
 def run_ros_node(args):
     import rclpy
     from rclpy.callback_groups import ReentrantCallbackGroup
@@ -874,12 +1050,20 @@ def run_ros_node(args):
             )
 
             self.pub = self.create_publisher(String, f"/{a.drone}/geofence_status", out_qos)
+            try:
+                from drone_interfaces.msg import LandingPads
+                self.pads_pub = self.create_publisher(LandingPads, f"/{a.drone}/landing_pads", out_qos)
+            except ImportError:
+                self.pads_pub = None
+                self.get_logger().warning(f"{a.drone}: drone_interfaces not found (install not sourced): "
+                                          "no /landing_pads, the onboard landing-spot check has no pads")
             link = Px4Link(a.mavlink, a.sysid, self.get_logger())
             self.engine = FenceEngine(
                 drone=a.drone,
                 link=link,
                 on_status_changed=self._pub_dirty.set,
                 logger=self.get_logger(),
+                on_pads=self._publish_pads if self.pads_pub is not None else None,
             )
             self.sub = self.create_subscription(
                 String, f"/{a.drone}/geofence", self.on_fence, in_qos, callback_group=self._cbg
@@ -894,6 +1078,11 @@ def run_ros_node(args):
             self._pub_dirty.set()
             self._tick_publish()
             self.get_logger().info(f"{a.drone}: MAVLink {a.mavlink} sysid {a.sysid} (fence+rally ready)")
+
+        def _publish_pads(self, d):
+            self.pads_pub.publish(landing_pads_msg(d, self.get_clock().now().to_msg()))
+            self.get_logger().info(f"{self.drone}: landing pads for fence {d['fence_hash'] or '-'}: "
+                                   f"{len(d['pads'])} pads, cruise floor {d['cruise_floor_m']:g} m")
 
         def _publish_now(self):
             self._last_pub = time.monotonic()
@@ -923,13 +1112,18 @@ def run_ros_node(args):
         executor.spin()
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
+    except Exception:
+        # rclpy's SIGINT/SIGTERM handler shuts the context down from its own thread, so spin or a callback can hit
+        # the invalid context ("context is not valid") instead of raising ExternalShutdownException: a clean stop
+        if rclpy.ok():
+            raise
     finally:
         with node.engine.cv:
             node.engine.cv.notify_all()
+        node._worker.join(timeout=2.0)
         executor.shutdown()
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()  # no-op if the signal handler already shut the context down
 
 
 def parse_args(argv=None):

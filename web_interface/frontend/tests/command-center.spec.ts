@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { installMockFleet } from './mock-fleet';
+import { DRONE_HOMES, installMockFleet } from './mock-fleet';
 
 function trackBrowserErrors(page: Page, ignoreHttpStatuses: number[] = []) {
   const errors: string[] = [];
@@ -29,7 +29,7 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
       await page.goto('/fleet');
       await expect(page.locator('.v1-topbar')).toBeVisible();
       await expect(page.getByRole('region', { name: 'Fleet List' })).toBeVisible();
-      expect(mock.requests.some(r => r.method === 'GET' && r.path === '/me')).toBe(true);
+      expect(mock.sessionCalls.some(c => c.method === 'GET')).toBe(true);
 
       // 2. Plan (/plan) + offline external plugin graceful fallback
       await page.locator('.v1-nav button', { hasText: 'Plan' }).click();
@@ -138,9 +138,9 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
       await expect(actionBar).toContainText('In control');
       await expect(actionBar).toContainText('admin (you)');
 
-      // 2. Open Manual drawer, set 18 m AGL, click Take off -> POST /drones/drone1/takeoff { altitude: 18 }
+      // 2. Open Manual drawer, set 18 m above Home, click Take off -> POST /drones/drone1/takeoff { altitude: 18 }
       await page.getByRole('region', { name: 'Mission Progress' }).getByRole('button', { name: /Manual/i }).click();
-      const altInput = page.getByLabel('Manual altitude (m AGL)');
+      const altInput = page.getByLabel('Manual altitude (m above Home)');
       await altInput.fill('18');
       await page.locator('.v1-manual-drawer').getByRole('button', { name: 'Take off' }).click();
 
@@ -153,7 +153,7 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
         args: { altitude: 18 },
       });
 
-      // Push airborne state over WebSocket -> UI reflects 18 m AGL & 4.5 m/s speed & enabled flight buttons
+      // Push airborne state over WebSocket -> UI reflects 18 m above Home & 4.5 m/s speed & enabled flight buttons
       mock.updateDrone('drone1', {
         armed: true,
         mode: 'AUTO_TAKEOFF',
@@ -162,7 +162,7 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
         velocity: { north: 4.5, east: 0, down: 0 },
       });
       await expect(page.getByTestId('safety-speed')).toContainText('4.5');
-      await expect(telemetryBar).toContainText('18m AGL');
+      await expect(telemetryBar).toContainText('18m above Home');
       await expect(page.getByRole('region', { name: 'Fleet Rail' })).toContainText('FLYING');
 
       // 3. Hold -> POST /drones/drone1/hold {}
@@ -208,7 +208,7 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
       mock.updateDrone('drone1', {
         armed: false,
         mode: 'AUTO_LAND',
-        landed_state: 'ON_GROUND',
+        landed_state: 'LANDED',
         position: { north: 0, east: 0, altitude: 0 },
       });
       await expect(page.getByRole('region', { name: 'Mission Progress' })).toContainText('Idle on ground');
@@ -310,7 +310,7 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
       await page.mouse.move(armedBox!.x + armedBox!.width / 2, armedBox!.y + armedBox!.height / 2);
       await page.mouse.down();
       await page.waitForTimeout(800);
-      mock.updateDrone('drone1', { armed: false, landed_state: 'ON_GROUND' });
+      mock.updateDrone('drone1', { armed: false, landed_state: 'LANDED' });
       await page.waitForTimeout(1500);
       await page.mouse.up();
       expect(mock.commands.filter(c => c.command === 'kill')).toHaveLength(0);
@@ -571,6 +571,36 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
     }
   });
 
+  test("Plan patrol: switching the drone loads that drone's saved route, never the previous drone's", async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page, {
+      patrolRoutes: {
+        drone1: { points: [[20, 0], [20, 20]] },
+        drone2: { points: [[20, 20], [20, -20], [-20, -20], [-20, 20]] },
+      },
+    });
+
+    try {
+      await page.goto('/plan');
+      await page.locator('.ui-tile', { hasText: 'Patrol' }).click();
+      const waypoints = page.getByRole('region', { name: 'Mission Settings' }).locator('.v1-inline-pair .mono').first();
+      await expect(waypoints).toHaveText('2');
+
+      await page.getByLabel('Drone', { exact: true }).selectOption('drone2');
+      await expect(waypoints).toHaveText('4');
+
+      await page.getByLabel('Drone', { exact: true }).selectOption('drone3');
+      await expect(waypoints).toHaveText('0');
+
+      // Nothing wrote one drone's route to another
+      const puts = mock.requests.filter(r => r.method === 'PUT' && r.path.startsWith('/plugins/patrol/drones/'));
+      expect(puts).toEqual([]);
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
   test('Preflight patrol fallback: falls back to onboard patrol command when patrol plugin returns 503', async ({ page }) => {
     const errors = trackBrowserErrors(page, [503]);
     const mock = await installMockFleet(page, { patrolJobServiceDown: true });
@@ -646,6 +676,9 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
       mock.pushLog({ operator: 'traffic', drone: 'drone3', command: 'traffic_alert', args: { icao: 'ABC123', tier: 'warning' }, ok: false,
         message: 'warning: aircraft ABC123 400 m away, +10 m relative altitude' });
       mock.pushLog({ operator: 'test-op', drone: 'drone1', command: 'goto', args: {}, ok: false, message: 'refused: outside fence' });
+      mock.pushLog({ operator: 'onboard', drone: 'drone2', command: 'onboard_check_lost',
+        args: { problems: ['PX4 dropped the DAA arming check (no reply to 9 requests)'] }, ok: false,
+        message: 'PX4 dropped the DAA arming check (no reply to 9 requests)' });
 
       await expect(page.getByTestId('pilot-alert-text')).toContainText('GPS degraded in flight', { timeout: 10000 });
       await page.locator('.v1-topbar button[title="Open alerts"]').click();
@@ -654,6 +687,8 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
       await expect(body).toContainText('Command rejected: goto');
       await expect(body).not.toContainText('Command rejected: gps alert');
       await expect(body).not.toContainText('Command rejected: land');
+      await expect(body).toContainText('Onboard safety check dropped by PX4');
+      await expect(body).not.toContainText('Command rejected: onboard check lost');
       await expect(body).not.toContainText('traffic alert');
       expect(errors).toEqual([]);
     } finally {
@@ -1255,6 +1290,50 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
     }
   });
 
+  test('Review: pending ULog status renders WARN badge and log hash pending text, never ok', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+    mock.flights[0] = {
+      ...mock.flights[0],
+      verdict: 'WARNING',
+      version: {
+        ...mock.flights[0].version,
+        px4_log_id: 3,
+        px4_ulog_sha256: null,
+        px4_ulog_status: 'pending',
+      },
+      recording: {
+        ...mock.flights[0].recording,
+        px4_log_id: 3,
+        px4_ulog_sha256: null,
+        px4_ulog_bytes: 131072,
+        px4_ulog_status: 'pending',
+      },
+      findings: [
+        {
+          code: 'px4_ulog_status_warning',
+          severity: 'WARNING',
+          subsystem: 'Flight Recording (PX4 ULog)',
+          title: 'Log hash pending (131072 B downloaded)',
+          detail: 'Onboard PX4 .ulg download over MAVLink is still pending.',
+          recommendation: 'Wait for the companion MAVLink ULog download to finish.',
+        },
+      ],
+    };
+
+    try {
+      await page.goto('/review');
+      const summary = page.getByRole('region', { name: 'Flight Summary and Timeline' });
+      const ulogMetric = summary.locator('.ui-metric', { hasText: 'ULog' });
+      await expect(ulogMetric.locator('.ui-state--warn')).toHaveText('PENDING');
+      await expect(ulogMetric.locator('.ui-state--ok')).toHaveCount(0);
+      await expect(ulogMetric).toContainText(/log hash pending/i);
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
   test('Plan: fence band sets default altitude 40 m, flags 20 m and 46 m with plain reasons, and accepts 30 m', async ({ page }) => {
     const errors = trackBrowserErrors(page);
     const mock = await installMockFleet(page);
@@ -1311,40 +1390,640 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
     }
   });
 
-  test('Session cookie lifecycle: login and stored-key reload call POST /api/session; logout calls DELETE /api/session', async ({ page }) => {
-    const errors = trackBrowserErrors(page, [404]);
+  test('Session cookie lifecycle: the key is posted once at login, reload uses the session, logout calls DELETE /api/session', async ({ page }) => {
+    const errors = trackBrowserErrors(page, [401, 404]);
     const mock = await installMockFleet(page, { autoLogin: false });
 
     try {
       await page.goto('/fleet');
       const keyInput = page.locator('#operator-key');
       await expect(keyInput).toBeVisible();
-      expect(mock.sessionCalls).toEqual([]);
+      // (React's dev StrictMode runs the page-load check twice)
+      const loadChecks = mock.sessionCalls.length;
+      expect(loadChecks).toBeGreaterThan(0);
+      expect(mock.sessionCalls.every(c => c.method === 'GET' && c.authorization === '')).toBe(true);
 
-      // 1. Manual login sends POST /api/session with Bearer key before entering the app
+      // 1. Manual login posts the key once to /api/session and enters the app
       await keyInput.fill('operator-manual-token');
       await page.getByRole('button', { name: 'Log in' }).click();
-
       await expect(page.locator('.v1-topbar')).toBeVisible();
-      expect(mock.sessionCalls).toEqual([
+      expect(mock.sessionCalls.slice(loadChecks)).toEqual([
         { method: 'POST', authorization: 'Bearer operator-manual-token' },
       ]);
 
-      // 2. Reloading with a stored key refreshes POST /api/session automatically
+      // 2. Reload: the session cookie is enough; the key is never sent again
       await page.reload();
       await expect(page.locator('.v1-topbar')).toBeVisible();
-      expect(mock.sessionCalls).toEqual([
-        { method: 'POST', authorization: 'Bearer operator-manual-token' },
-        { method: 'POST', authorization: 'Bearer operator-manual-token' },
-      ]);
+      const afterReload = mock.sessionCalls.slice(loadChecks + 1);
+      expect(afterReload.length).toBeGreaterThan(0);
+      expect(afterReload.every(c => c.method === 'GET' && c.authorization === '')).toBe(true);
 
       // 3. Logging out calls DELETE /api/session and returns to the key screen
       await page.locator('.v1-user-menu button[title^="Signed in as"]').click();
       await page.getByRole('menuitem', { name: 'Log out' }).click();
-
       await expect(keyInput).toBeVisible();
-      await expect.poll(() => mock.sessionCalls.length).toBe(3);
-      expect(mock.sessionCalls[2]).toEqual({ method: 'DELETE', authorization: '' });
+      await expect.poll(() => mock.sessionCalls.filter(c => c.method === 'DELETE').length).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  for (const autoLogin of [true, false]) {
+    test(`No key in the browser after ${autoLogin ? 'auto-login' : 'key login'}: nothing in localStorage, no Authorization on API calls, no token in the socket URL`, async ({ page }) => {
+      const errors = trackBrowserErrors(page, [401, 404]);
+      const mock = await installMockFleet(page, { autoLogin });
+      try {
+        await page.goto('/fleet');
+        if (!autoLogin) {
+          await page.locator('#operator-key').fill('operator-manual-token');
+          await page.getByRole('button', { name: 'Log in' }).click();
+        }
+        await expect(page.locator('.v1-topbar')).toBeVisible();
+        await expect.poll(() => mock.requests.length).toBeGreaterThan(3);
+        await expect.poll(() => mock.socketUrls.length).toBeGreaterThan(0);
+        const stored = await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }));
+        expect(stored).not.toContain('operator-manual-token');
+        expect(await page.evaluate(() => localStorage.getItem('droneos_operator_key'))).toBeNull();
+        expect(mock.requests.filter(r => r.authorization !== '')).toEqual([]);
+        expect(mock.socketUrls.filter(u => /token/i.test(u))).toEqual([]);
+        expect(errors).toEqual([]);
+      } finally {
+        mock.dispose();
+      }
+    });
+  }
+
+  test('A key left in localStorage by an older version is moved into a session once and deleted', async ({ page }) => {
+    const errors = trackBrowserErrors(page, [401, 404]);
+    await page.addInitScript(() => {
+      if (!sessionStorage.getItem('seeded')) {
+        localStorage.setItem('droneos_operator_key', 'legacy-stored-key');
+        sessionStorage.setItem('seeded', '1');
+      }
+    });
+    const mock = await installMockFleet(page, { autoLogin: false });
+    try {
+      await page.goto('/fleet');
+      await expect(page.locator('.v1-topbar')).toBeVisible();
+      expect(await page.evaluate(() => localStorage.getItem('droneos_operator_key'))).toBeNull();
+      await page.reload();
+      await expect(page.locator('.v1-topbar')).toBeVisible();
+      expect(mock.sessionCalls.filter(c => c.method === 'POST')).toEqual([
+        { method: 'POST', authorization: 'Bearer legacy-stored-key' },
+      ]);
+      expect(mock.requests.filter(r => r.authorization !== '')).toEqual([]);
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('A warning shows 10 minutes before the session ends', async ({ page }) => {
+    const mock = await installMockFleet(page, { sessionExpiresInMs: 5 * 60 * 1000 });
+    try {
+      await page.goto('/fleet');
+      await expect(page.locator('.v1-topbar')).toBeVisible();
+      await expect(page.getByRole('status').filter({ hasText: 'Your session ends in 5 min' })).toBeVisible();
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Home: marker sits at PX4 Home from the API, map clicks are measured from it, height reads above Home', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+    const home = DRONE_HOMES.drone1;
+
+    try {
+      await page.goto('/fly/drone1');
+      const actionBar = page.getByRole('region', { name: 'Flight Action Bar' });
+      const telemetryBar = page.getByRole('region', { name: 'Telemetry Safety Bar' });
+      await actionBar.getByRole('button', { name: 'Take control' }).click();
+      await expect(actionBar).toContainText('In control');
+
+      // Airborne 40 m north / 30 m west of Home; the EKF origin (raw local 0,0) is elsewhere
+      mock.updateDrone('drone1', {
+        armed: true,
+        mode: 'AUTO_LOITER',
+        landed_state: 'AIRBORNE',
+        position: { north: 40, east: -30, altitude: 33.4 },
+      });
+      expect(mock.drones.drone1.raw?.local_x).not.toBe(40);
+      await expect(telemetryBar).toContainText('33m above Home');
+      await expect(telemetryBar).not.toContainText('AGL');
+
+      const marker = page.locator('.fm-home-wrap');
+      await expect(marker).toHaveCount(1);
+      await expect(marker).toHaveAttribute('data-lat', String(home.lat));
+      await expect(marker).toHaveAttribute('data-lon', String(home.lon));
+      await expect(marker).toHaveAttribute('title', 'drone1 PX4 Home');
+
+      // Go to: click right on the Home marker -> target is ~0 m north / 0 m east of Home
+      await page.getByRole('region', { name: 'Mission Progress' }).getByRole('button', { name: /Manual/i }).click();
+      await page.locator('.v1-manual-drawer').getByRole('button', { name: 'Go to' }).click();
+      await expect(page.locator('.v1-fly-screen')).toContainText('m above Home');
+      const box = (await marker.boundingBox())!;
+      const before = mock.commands.length;
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await expect.poll(() => mock.commands.length).toBe(before + 1);
+      const go = mock.commands[before];
+      expect(go.command).toBe('goto');
+      expect(Math.abs(go.args.north)).toBeLessThan(1.5);
+      expect(Math.abs(go.args.east)).toBeLessThan(1.5);
+
+      // PX4 re-sets Home (e.g. at the next arming): marker moves, clicks follow the new Home
+      const moved = { lat: home.lat + 60 / 111320, lon: home.lon };
+      mock.setHome('drone1', moved);
+      await expect(marker).toHaveAttribute('data-lat', String(moved.lat));
+      await page.locator('.v1-manual-drawer').getByRole('button', { name: 'Go to' }).click();
+      const box2 = (await marker.boundingBox())!;
+      const before2 = mock.commands.length;
+      await page.mouse.click(box2.x + box2.width / 2, box2.y + box2.height / 2);
+      await expect.poll(() => mock.commands.length).toBe(before2 + 1);
+      expect(Math.abs(mock.commands[before2].args.north)).toBeLessThan(1.5);
+      expect(Math.abs(mock.commands[before2].args.east)).toBeLessThan(1.5);
+
+      // Local position briefly unknown (north/east null) while Home is known: the marker stays on Home
+      mock.updateDrone('drone1', { position: { north: null, east: null } });
+      await expect(marker).toHaveAttribute('data-lat', String(moved.lat));
+      await expect(marker).toHaveAttribute('data-lon', String(moved.lon));
+
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Home unknown: no marker, no radius circle, height "—", go-to/orbit/plan disabled with the reason', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page, { noFence: true });
+
+    try {
+      await page.goto('/fly/drone1');
+      const actionBar = page.getByRole('region', { name: 'Flight Action Bar' });
+      const telemetryBar = page.getByRole('region', { name: 'Telemetry Safety Bar' });
+      await actionBar.getByRole('button', { name: 'Take control' }).click();
+      await expect(actionBar).toContainText('In control');
+      mock.updateDrone('drone1', {
+        armed: true,
+        mode: 'AUTO_LOITER',
+        landed_state: 'AIRBORNE',
+        position: { north: 40, east: -30, altitude: 30 },
+      });
+      await expect(page.locator('.fm-home-wrap')).toHaveCount(1);
+      await expect(page.locator('path.fm-fence-circle')).toHaveCount(1);
+      await page.getByRole('region', { name: 'Mission Progress' }).getByRole('button', { name: /Manual/i }).click();
+      const drawer = page.locator('.v1-manual-drawer');
+      await expect(drawer.getByRole('button', { name: 'Go to' })).toBeEnabled();
+      await drawer.getByRole('button', { name: 'Go to' }).click();
+
+      mock.setHome('drone1', null);
+      await expect(page.locator('.fm-home-wrap')).toHaveCount(0);
+      await expect(page.locator('path.fm-fence-circle')).toHaveCount(0);
+      const altCell = telemetryBar.locator('.v1-tele-cell', { hasText: 'Altitude' });
+      await expect(altCell).toContainText('—');
+      await expect(altCell).not.toContainText('above Home');
+      for (const name of ['Go to', 'Orbit']) {
+        const btn = drawer.getByRole('button', { name });
+        await expect(btn).toBeDisabled();
+        await expect(btn).toHaveAttribute('data-disabled-reason', 'PX4 Home not known yet');
+      }
+      // The pending go-to pick was dropped: a map click sends nothing
+      const before = mock.commands.length;
+      await page.mouse.click(700, 400);
+      await page.waitForTimeout(300);
+      expect(mock.commands.length).toBe(before);
+
+      // Plan cannot continue without Home
+      await page.locator('.v1-nav button', { hasText: 'Plan' }).click();
+      const cont = page.getByRole('button', { name: /Continue to preflight/i });
+      await expect(cont).toBeDisabled();
+      await expect(cont).toHaveAttribute('data-disabled-reason', 'PX4 Home not known yet');
+      await expect(page.locator('.fm-home-wrap')).toHaveCount(0);
+
+      // Home back: shown again right away
+      mock.setHome('drone1', DRONE_HOMES.drone1);
+      await expect(page.locator('.fm-home-wrap')).toHaveCount(1);
+      await expect(page.locator('.fm-home-label')).toHaveText('Home');
+
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Config: fence radius and altitude limit not pinned -> no radius circle and no ceiling shown', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page, { noFence: true, geofenceRadiusM: null, maxAltitudeM: null });
+
+    try {
+      await page.goto('/fly/drone1');
+      await expect(page.locator('.fm-home-wrap')).toHaveCount(1);
+      await expect(page.locator('path.fm-fence-circle')).toHaveCount(0);
+
+      await page.locator('.v1-nav button', { hasText: 'Plan' }).click();
+      await expect(page.locator('.fm-home-wrap')).toHaveCount(1);
+      await expect(page.locator('path.fm-fence-circle')).toHaveCount(0);
+      await expect(page.locator('.ui-chip', { hasText: 'above Home' })).toBeVisible();
+      await expect(page.getByText(/ceiling/)).toHaveCount(0);
+
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Failsafe text: NAV_DLL_ACT=3 shows the Land sentence with COM_FAIL_ACT_T; unknown params say so', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+    mock.setPx4Params('drone1', { NAV_DLL_ACT: 3, COM_DL_LOSS_T: 8, COM_FAIL_ACT_T: 4, GF_ACTION: 5 });
+
+    try {
+      await page.goto('/fly/drone1');
+      const linkLoss = page.getByTestId('failsafe-link_loss');
+      await expect(linkLoss).toHaveText(
+        'No GCS heartbeat for 8 s (COM_DL_LOSS_T) → Hold 4 s (COM_FAIL_ACT_T) → Land (NAV_DLL_ACT=3); not while landing'
+      );
+      await page.locator('.v1-fly-failsafes summary').click();
+      await expect(page.getByTestId('failsafe-rc_loss')).toHaveText('No RC configured (COM_RC_IN_MODE=4)');
+      await expect(page.getByTestId('failsafe-geofence')).toHaveText(
+        'Fence breach → Hold 4 s (COM_FAIL_ACT_T) → Land (GF_ACTION=5); PX4 limits 150 m from Home (GF_MAX_HOR_DIST), 120 m above Home (GF_MAX_VER_DIST)'
+      );
+      await expect(page.getByTestId('failsafe-low_battery')).toContainText('PX4 low 15% / critical 7% / emergency 5%');
+      await expect(page.getByTestId('failsafe-flight_time')).toContainText('No PX4 flight-time limit (COM_FLT_TIME_MAX=-1)');
+
+      // Terminate: no hold step, said plainly
+      mock.setPx4Params('drone1', { NAV_DLL_ACT: 5 });
+      await expect(linkLoss).toHaveText(
+        'No GCS heartbeat for 8 s (COM_DL_LOSS_T) → Terminate: motors off, vehicle falls (NAV_DLL_ACT=5); not while landing'
+      );
+
+      // Parameter no longer reported, or an older fleet API without the list
+      mock.setPx4Params('drone1', { NAV_DLL_ACT: null });
+      await expect(linkLoss).toHaveText('PX4 parameter not reported: NAV_DLL_ACT');
+      mock.updateDrone('drone1', { px4_failsafes: [] });
+      await expect(linkLoss).toHaveText('PX4 parameter not reported');
+
+      // Link-lost alert says what PX4 will do
+      mock.setPx4Params('drone2', { NAV_DLL_ACT: 2, COM_DL_LOSS_T: 10, COM_FAIL_ACT_T: 5 });
+      mock.pushAlert({ drone: 'drone2', kind: 'link_lost' });
+      await expect(page.locator('.v1-fly-alert-overlay')).toContainText(
+        'No GCS heartbeat for 10 s (COM_DL_LOSS_T) → Hold 5 s (COM_FAIL_ACT_T) → Return (NAV_DLL_ACT=2)'
+      );
+
+      // Settings shows the live GF_ACTION sentence, per drone while they differ
+      await page.getByRole('button', { name: 'Settings' }).click();
+      const fenceAction = page.getByLabel('If the fence is crossed');
+      const gfReturn =
+        'Fence breach → Hold 5 s (COM_FAIL_ACT_T) → Return (GF_ACTION=3); PX4 limits 150 m from Home (GF_MAX_HOR_DIST), 120 m above Home (GF_MAX_VER_DIST)';
+      await expect(fenceAction).toHaveValue(`drone1: PX4 parameter not reported; drone2: ${gfReturn}; drone3: ${gfReturn}`);
+      mock.setPx4Params('drone1', { NAV_DLL_ACT: 2, GF_ACTION: 3, COM_FAIL_ACT_T: 5 });
+      await expect(fenceAction).toHaveValue(gfReturn);
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Preflight: NAV_DLL_ACT=0 blocks the link-loss row in BVLOS mode and warns outside it', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+    mock.setPx4Params('drone1', { NAV_DLL_ACT: 0 });
+    mock.preflights.drone1 = { ...mock.preflights.drone1, bvlos_mode: true };
+
+    try {
+      await page.goto('/plan/preflight');
+      const row = page.locator('[data-check="link_loss"]');
+      await expect(row).toContainText('BLOCK');
+      await expect(row).toContainText('Disabled: PX4 does nothing on link loss (NAV_DLL_ACT=0)');
+      const startBtn = page.locator('.v1-pf-footer').getByRole('button', { name: /Authorize & start/i });
+      await expect(startBtn).toBeDisabled();
+
+      mock.preflights.drone1 = { ...mock.preflights.drone1, bvlos_mode: false };
+      await expect(row).toContainText('WARN');
+
+      mock.setPx4Params('drone1', { NAV_DLL_ACT: 2 });
+      await expect(row).toContainText('PASS');
+      await expect(row).toContainText('→ Return (NAV_DLL_ACT=2)');
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Battery: severity comes from PX4 battery.warning, not the percentage; thresholds come from live BAT_*', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+
+    try {
+      await page.goto('/fleet');
+      const card = page.getByRole('region', { name: 'Fleet List' }).locator('.ui-card', { hasText: 'drone1' });
+      const inspector = page.getByRole('region', { name: 'Selected Drone Details' });
+
+      // 18% but PX4 says nothing: not critical
+      mock.updateDrone('drone1', { battery: { percent: 18, warning: 'NONE', low_remaining_time: false } });
+      await expect(card).toContainText('18%');
+      await expect(card).toContainText('READY');
+      await expect(card).not.toContainText('CRIT');
+      await expect(card).not.toContainText('WARN');
+
+      // 30% with PX4 warning CRITICAL: critical
+      mock.updateDrone('drone1', { battery: { percent: 30, warning: 'CRITICAL' } });
+      await expect(card).toContainText('CRIT · BATTERY');
+      await expect(card).toContainText('PX4 battery warning CRITICAL');
+
+      // PX4 LOW: warning only
+      mock.updateDrone('drone1', { battery: { percent: 60, warning: 'LOW' } });
+      await expect(card).toContainText('WARN · BATTERY');
+
+      // Thresholds from live BAT_LOW_THR / BAT_CRIT_THR / BAT_EMERGEN_THR
+      mock.updateDrone('drone1', { battery: { percent: 94, warning: 'NONE' } });
+      await card.click();
+      const thresholds = inspector.getByTestId('battery-thresholds');
+      await expect(thresholds).toHaveText('PX4 low 15% / critical 7% / emergency 5%');
+      mock.setPx4Params('drone1', { BAT_LOW_THR: 0.2, BAT_CRIT_THR: 0.1 });
+      await expect(thresholds).toHaveText('PX4 low 20% / critical 10% / emergency 5%');
+      mock.setPx4Params('drone1', { BAT_EMERGEN_THR: null });
+      await expect(thresholds).toHaveText('PX4 low 20% / critical 10% / emergency not reported');
+      mock.setPx4Params('drone1', { BAT_LOW_THR: null, BAT_CRIT_THR: null });
+      await expect(thresholds).toHaveText('PX4 battery thresholds not reported');
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Landed state: disarmed in air only from the drone_core flag; armed touchdown and unknown landed state', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+
+    try {
+      await page.goto('/fleet');
+      const card = page.getByRole('region', { name: 'Fleet List' }).locator('.ui-card', { hasText: 'drone1' });
+
+      // Disarmed 3 m above Home (PX4 Home moved, or a lower landing spot) without the flag: landed
+      mock.updateDrone('drone1', { armed: false, disarmed_in_air: false, position: { altitude: 3 } });
+      await expect(card).toContainText('READY');
+      await expect(card).toContainText('Landed');
+      await expect(card).not.toContainText('DISARMED IN AIR');
+
+      // drone_core latched a disarm while PX4's land detector said in air
+      mock.updateDrone('drone1', { disarmed_in_air: true, last_disarm_reason: 'KILL_SWITCH', position: { altitude: 0 } });
+      await expect(card).toContainText('CRIT · DISARMED IN AIR');
+      await expect(card).toContainText('Disarmed in air (KILL_SWITCH)');
+
+      // Re-armed: the latch clears. Touchdown while still armed: waiting for PX4 to disarm
+      mock.updateDrone('drone1', { armed: true, disarmed_in_air: false, mode: 'AUTO_LAND', landed_state: 'LANDED' });
+      await expect(card).toContainText('Landed, waiting for PX4 to disarm');
+
+      // Armed and PX4's land detector not reporting
+      mock.updateDrone('drone1', { mode: 'AUTO_LOITER', landed_state: 'UNKNOWN' });
+      await expect(card).toContainText('WARN · LANDED STATE');
+      await expect(card).toContainText('Landed state unknown');
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Limits: manual altitude, fence radius, mission speed and site ceiling come from live PX4 parameters; out of range is refused', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page, { noFence: true });
+    mock.setPx4Params('drone1', { GF_MAX_VER_DIST: 50, GF_MAX_HOR_DIST: 80, MPC_XY_CRUISE: 5 });
+
+    try {
+      await page.goto('/fly/drone1');
+      const actionBar = page.getByRole('region', { name: 'Flight Action Bar' });
+      const telemetryBar = page.getByRole('region', { name: 'Telemetry Safety Bar' });
+      await actionBar.getByRole('button', { name: 'Take control' }).click();
+      await expect(actionBar).toContainText('In control');
+
+      // Fence radius from live GF_MAX_HOR_DIST (80 m), not the 150 m release pin
+      await expect(telemetryBar.locator('.v1-tele-cell', { hasText: 'Fence' })).toContainText('80');
+
+      // Above the live PX4 ceiling: refused with the reason, value kept as typed, nothing sent
+      await page.getByRole('region', { name: 'Mission Progress' }).getByRole('button', { name: /Manual/i }).click();
+      const altInput = page.getByLabel('Manual altitude (m above Home)');
+      await altInput.fill('60');
+      await expect(altInput).toHaveValue('60');
+      await expect(page.getByTestId('manual-alt-error')).toHaveText('60 m is above the 50 m PX4 ceiling (GF_MAX_VER_DIST)');
+      const takeoff = page.locator('.v1-manual-drawer').getByRole('button', { name: 'Take off' });
+      await expect(takeoff).toBeDisabled();
+      await altInput.fill('45');
+      await expect(page.getByTestId('manual-alt-error')).toHaveCount(0);
+      await expect(takeoff).toBeEnabled();
+
+      // PX4 ceiling off (0): DroneOS's own bound applies, named as such
+      mock.setPx4Params('drone1', { GF_MAX_VER_DIST: 0 });
+      await altInput.fill('130');
+      await expect(page.getByTestId('manual-alt-error')).toHaveText('130 m is above the 120 m DroneOS bound');
+      await takeoff.click({ force: true });
+      expect(mock.commands.filter(c => c.command === 'takeoff')).toHaveLength(0);
+
+      // Plan: patrol speed capped by PX4's MPC_XY_CRUISE, inspect speed by the release's max_speed_mps
+      await page.locator('.v1-nav button', { hasText: 'Plan' }).click();
+      const validationBar = page.getByRole('region', { name: 'Plan Validation and Actions' });
+      const settingsPanel = page.getByRole('region', { name: 'Mission Settings' });
+      // The plan is checked against the live 80 m limit (minus a 5 m margin)
+      await expect(validationBar).toContainText('Outside 75 m cylinder');
+      await settingsPanel.getByLabel('Speed (m/s)').fill('13');
+      await expect(settingsPanel.getByLabel('Speed (m/s)')).toHaveValue('13');
+      await expect(validationBar.locator('.ui-chip--crit', { hasText: 'Speed' })).toHaveText(
+        'Speed 13 m/s is above the 12 m/s release speed limit'
+      );
+      await expect(validationBar.getByRole('button', { name: /Continue to preflight/i })).toBeDisabled();
+      await page.locator('.ui-tile', { hasText: 'Patrol' }).click();
+      await settingsPanel.getByLabel('Speed (m/s)').fill('6');
+      await expect(validationBar.locator('.ui-chip--crit', { hasText: 'Speed' })).toHaveText(
+        'Speed 6 m/s is above the 5 m/s PX4 cruise speed (MPC_XY_CRUISE)'
+      );
+
+      // No PX4 horizontal limit: the plan is not held to an invented radius
+      mock.setPx4Params('drone1', { GF_MAX_HOR_DIST: 0 });
+      await page.locator('.ui-tile', { hasText: 'Inspect' }).click();
+      await expect(validationBar).toContainText('No PX4 distance limit');
+
+      // Settings: the site ceiling may not exceed the live PX4 ceiling
+      mock.setPx4Params('drone1', { GF_MAX_VER_DIST: 100 });
+      mock.setPx4Params('drone2', { GF_MAX_VER_DIST: 100 });
+      mock.setPx4Params('drone3', { GF_MAX_VER_DIST: 100 });
+      await page.getByRole('button', { name: 'Settings' }).click();
+      const rulesPanel = page.getByRole('region', { name: 'Site Rules' });
+      await rulesPanel.getByRole('button', { name: 'Create site' }).click();
+      const maxAltInput = rulesPanel.getByLabel('Max altitude');
+      await maxAltInput.fill('110');
+      await expect(maxAltInput).toHaveValue('110');
+      await expect(rulesPanel.getByTestId('max-alt-error')).toHaveText('110 m is above the 100 m PX4 ceiling (GF_MAX_VER_DIST)');
+      await expect(rulesPanel.getByRole('button', { name: 'Save site' })).toBeDisabled();
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Traffic: datum-labelled relative altitude, well-clear and CPA times, and onboard action taken', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+
+    try {
+      const home = DRONE_HOMES.drone1;
+      mock.updateDrone('drone1', { armed: true, mode: 'AUTO_LOITER', landed_state: 'AIRBORNE', position: { north: 0, east: 0, altitude: 30 } });
+      mock.setTraffic({
+        aircraft: [
+          {
+            icao: 'a1b2c3',
+            callsign: 'N123AB',
+            lat: home.lat + 1500 / 111320,
+            lon: home.lon,
+            alt_pressure_m: 360,
+            alt_hae_m: 330,
+            course_deg: 180,
+            ground_speed_mps: 60,
+            vertical_rate_mps: 0,
+            age_s: 0.4,
+            source: 'mock-adsb',
+          },
+          {
+            icao: 'd4e5f6',
+            callsign: 'N987XY',
+            lat: home.lat + 1800 / 111320,
+            lon: home.lon + 200 / 111320,
+            alt_pressure_m: null,
+            alt_hae_m: 457.2,
+            course_deg: 180,
+            ground_speed_mps: 55,
+            vertical_rate_mps: 0,
+            age_s: 0.5,
+            source: 'mock-adsb',
+          },
+        ],
+        conflicts: {
+          drone1: [
+            {
+              icao: 'a1b2c3',
+              callsign: 'N123AB',
+              tier: 'warning',
+              alt_datum: 'pressure',
+              range_m: 1500,
+              rel_alt_m: 60,
+              time_to_loss_of_wc_s: 14.8,
+              t_cpa_s: 25.0,
+              hmd_m: 0,
+            },
+            {
+              icao: 'd4e5f6',
+              callsign: 'N987XY',
+              tier: 'caution',
+              alt_datum: 'hae',
+              range_m: 1811,
+              rel_alt_m: 57.2,
+              time_to_loss_of_wc_s: 10.7,
+              t_cpa_s: 32.7,
+              hmd_m: 200,
+            },
+          ],
+        },
+      });
+      mock.pushLog({
+        operator: 'drone_core',
+        drone: 'drone1',
+        command: 'traffic_avoidance_triggered',
+        args: {
+          icao: 'a1b2c3',
+          callsign: 'N123AB',
+          phase: 'START',
+          action: 'DESCEND_HOLD',
+          result: 'accepted',
+          alt_datum: 'pressure',
+          prev_mode: 'AUTO_LOITER',
+          range_m: 1500,
+          rel_alt_m: 60,
+          target_alt_amsl_m: 22.0,
+        },
+        ok: true,
+        message: 'drone left AUTO_LOITER for DESCEND_HOLD to 22.0 m AMSL: aircraft N123AB',
+      });
+
+      await page.goto('/fly/drone1');
+      const alertsBtn = page.locator('.v1-topbar button[title="Open alerts"]');
+      await expect(alertsBtn).toContainText('3 alerts', { timeout: 10000 });
+      await alertsBtn.click();
+
+      const drawer = page.getByRole('dialog', { name: 'Active Alerts' });
+      await expect(drawer).toContainText('Traffic warning · N123AB');
+      await expect(drawer).toContainText('+60 m rel alt (pressure)');
+      await expect(drawer).toContainText('15 s to well-clear loss');
+      await expect(drawer).toContainText('25 s to CPA');
+      await expect(drawer).toContainText('Traffic advisory · N987XY');
+      await expect(drawer).toContainText('+57 m rel alt (HAE)');
+      await expect(drawer).toContainText('Autonomous traffic avoidance triggered · DESCEND_HOLD · pressure');
+
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Landing check: the onboard check shows on the alert surfaces with its overrides, which go to the drone', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+
+    try {
+      await page.goto('/fly/drone1');
+      mock.updateDrone('drone1', {
+        armed: true,
+        mode: 'EXTERNAL2',
+        landed_state: 'AIRBORNE',
+        position: { north: 0, east: 0, altitude: 25 },
+        landing_check: {
+          state: 'HOLDING', active: true, registered: true, pads_valid: true, pad_id: 'home', pad_name: 'Home',
+          outcome: 'occupied', alert: true, occupants: ['person 4.2 m'], tried_pads: ['home', 'rally-1'],
+          message: 'landing spot Home occupied (person 4.2 m): no clear landing spot left, holding above it for the pilot',
+          look_height_m: 25, occupied_pads: ['home'], occupied_text: ['Home: person 4.2 m'], detector_ok: true,
+          overrides: ['land_now', 'divert_to', 'cancel_check'],
+          pads: [{ id: 'home', name: 'Home' }, { id: 'rally-1', name: 'R1' }],
+        },
+      });
+      // the onboard event itself, as the fleet API logs it
+      mock.pushLog({
+        operator: 'landing-check',
+        drone: 'drone1',
+        command: 'landing_zone_occupied',
+        args: { pad: 'home', state: 'HOLDING', outcome: 'occupied', occupants: ['person 4.2 m'], tried: ['home', 'rally-1'],
+                action: 'no clear landing spot left, holding above it for the pilot' },
+        ok: false,
+        message: 'landing spot Home occupied (person 4.2 m): no clear landing spot left, holding above it for the pilot',
+      });
+
+      const alertsBtn = page.locator('.v1-topbar button[title="Open alerts"]');
+      await expect(alertsBtn).toContainText('2 alerts', { timeout: 10000 });
+      await alertsBtn.click();
+      const drawer = page.getByRole('dialog', { name: 'Active Alerts' });
+      const status = drawer.getByTestId('pilot-alert').filter({ hasText: 'Landing check · Home: holding: no clear landing spot' });
+      await expect(status).toHaveCount(1);
+      await expect(status).toHaveAttribute('data-level', 'warning');
+      await expect(status).toContainText('keeps holding above the spot until the pilot acts');
+      await expect(drawer.getByTestId('pilot-alert').filter({ hasText: 'Landing spot occupied' })).toHaveCount(1);
+      await expect(status.getByTestId('lz-land-now')).toBeVisible();
+      await expect(status.getByTestId('lz-divert-home')).toHaveCount(0);       // the pad it's over is not a divert target
+
+      await status.getByTestId('lz-divert-rally-1').click();
+      await expect.poll(() => mock.commands.length).toBe(1);
+      expect(mock.commands[0]).toMatchObject({
+        method: 'POST', path: '/drones/drone1/landing_check', command: 'landing_check',
+        args: { command: 'divert_to', pad_id: 'rally-1' },
+      });
+      await status.getByTestId('lz-cancel').click();
+      await expect.poll(() => mock.commands.length).toBe(2);
+      expect(mock.commands[1].args).toEqual({ command: 'cancel_check' });
+      await status.getByTestId('lz-land-now').click();
+      await expect.poll(() => mock.commands.length).toBe(3);
+      expect(mock.commands[2].args).toEqual({ command: 'land_now' });
+
+      // check over: the status alert goes away
+      mock.updateDrone('drone1', { landing_check: null });
+      await expect(drawer.getByTestId('pilot-alert').filter({ hasText: 'Landing check ·' })).toHaveCount(0, { timeout: 10000 });
       expect(errors).toEqual([]);
     } finally {
       mock.dispose();

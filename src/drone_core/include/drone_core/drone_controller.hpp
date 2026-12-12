@@ -10,6 +10,7 @@
 #include "drone_core/offboard_control.hpp"
 #include "drone_core/mission_manager.hpp"
 #include "drone_core/safety_helpers.hpp"
+#include <map>
 #include <memory>
 #include <chrono>
 #include "drone_core/utils/state_enums.hpp" // Used for state enums and potentially Command struct
@@ -27,8 +28,14 @@
 #include <drone_interfaces/srv/orbit.hpp>
 #include <drone_interfaces/msg/patrol_plan.hpp>
 #include <drone_interfaces/msg/patrol_status.hpp>
+#include <drone_interfaces/msg/lz_status.hpp>
+#include <drone_interfaces/msg/traffic_avoidance.hpp>
+#include <drone_interfaces/msg/traffic_conflict.hpp>
+#include <drone_interfaces/msg/traffic_status.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <mutex>
+#include <set>
 
 /**
  * @class DroneController
@@ -53,6 +60,12 @@ public:
      * Cleans up resources, like joining the agent thread.
      */
     ~DroneController();
+
+    /**
+     * @brief Live PX4 parameter, as read from PX4 by the companion probe (capabilities "px4_params").
+     * @return false when PX4 did not report it or the companion data is stale (> 15 s, kCompanionMaxAgeS).
+     */
+    bool px4_param(const std::string& name, double& value) const;
 
     /**
      * @brief Command the drone to takeoff
@@ -80,8 +93,8 @@ public:
      */
     ArmingState get_arming_state() const;
 
-    /** True in autonomous/job modes where an air-traffic conflict triggers an onboard abort. */
-    static bool traffic_abort_mode(uint8_t raw_nav);
+    /** Non-empty refusal message when an active traffic-avoidance episode locks out job/flight commands. */
+    std::string traffic_lockout_reason(const std::string& what) const;
 
 private:
     rclcpp::Node* node_;                    ///< Pointer to ROS2 node
@@ -180,6 +193,16 @@ private:
     bool patrol_fresh(drone_interfaces::msg::PatrolStatus* out = nullptr) const;  // heartbeat < 1 s old
     bool patrol_available(uint8_t& nav_state) const;  // fresh + registered with PX4
 
+    // --- drone_patrol / drone_landing dying in flight (safety::onboard_nodes_lost) ---
+    rclcpp::Subscription<drone_interfaces::msg::LzStatus>::SharedPtr lz_status_sub_;
+    rclcpp::TimerBase::SharedPtr onboard_watch_timer_;
+    std::chrono::steady_clock::time_point lz_rx_{};             // patrol_mutex_
+    std::chrono::steady_clock::time_point onboard_watch_since_{};
+    std::vector<std::pair<std::string, std::string>> onboard_nodes_lost_;   // patrol_mutex_; capabilities carry it
+    void onboard_node_watch();
+    double patrol_age_s() const;    // since drone_patrol's last status (since drone_core started if never)
+    double landing_age_s() const;   // same for drone_landing's lz_status
+
     // --- /<drone>/capabilities (std_msgs/String, JSON, transient_local) ---
     using CompanionStatus = drone_core::safety::CompanionData;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr capabilities_pub_;
@@ -192,29 +215,63 @@ private:
     std::string capabilities_last_;                       // last published content (without stamp)
     std::chrono::steady_clock::time_point capabilities_sent_{};
     std::string drone_core_image_digest_;
-    std::string px4_params_path_;
-    long long px4_params_mtime_ns_{-1};
-    std::string px4_params_json_;
-    std::chrono::steady_clock::time_point px4_params_rx_{};
-    int px4_params_com_arm_odid_{0};
+    std::string state_dir_;
     std::string px4_companion_path_;
+    mutable std::string px4_params_cache_json_;              // px4_param(): last parsed px4_params (companion_mutex_)
+    mutable std::map<std::string, double> px4_params_cache_;
     long long px4_companion_mtime_ns_{-1};
-    // --- detect-and-avoid override for EXTERNAL (PATROL) / OFFBOARD ---
-    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr traffic_conflict_sub_;
-    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr traffic_avoidance_pub_;
+    // --- Onboard detect-and-avoid decision, execution, episode recovery, and lockout ---
+    struct TrafficCommandContext {
+        uint32_t icao_address = 0;
+        std::string callsign;
+        std::string prev_nav_state;
+        float range_m = NAN;
+        float rel_alt_m = NAN;
+        uint8_t alt_datum = drone_interfaces::msg::TrafficConflict::DATUM_UNKNOWN;
+        bool from_warning = true;
+    };
+    rclcpp::Subscription<drone_interfaces::msg::TrafficStatus>::SharedPtr traffic_status_sub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr geofence_status_sub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr bvlos_mode_sub_;
+    rclcpp::Publisher<drone_interfaces::msg::TrafficAvoidance>::SharedPtr traffic_avoidance_pub_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr traffic_override_service_;
     rclcpp::TimerBase::SharedPtr traffic_episode_timer_;
     mutable std::mutex traffic_mutex_;
-    bool traffic_override_latched_{false};
-    bool traffic_override_in_progress_{false};
+    uint64_t traffic_episode_gen_{0};
+    bool traffic_episode_active_{false};
+    bool traffic_episode_recovering_{false};
+    bool traffic_manoeuvre_accepted_{false};
+    bool traffic_command_in_progress_{false};
+    uint8_t traffic_episode_action_{drone_interfaces::msg::TrafficAvoidance::ACTION_NONE};
+    uint32_t traffic_episode_icao_{0};
+    std::string traffic_episode_callsign_;
+    std::chrono::steady_clock::time_point traffic_clear_since_{};
+    bool traffic_starter_clear_ok_{false};
+    std::set<uint32_t> traffic_overridden_icaos_;
+    std::set<uint32_t> traffic_latest_warning_icaos_;
+    std::map<uint32_t, std::string> traffic_alerted_reasons_;  // icao -> last PHASE_ALERT_ONLY reason
+    bool traffic_status_received_{false};
+    drone_interfaces::msg::TrafficStatus traffic_last_status_;
+    std::chrono::steady_clock::time_point traffic_status_rx_{};
+    std::chrono::steady_clock::time_point traffic_airborne_since_{};
+    bool traffic_surveillance_lost_{false};
+    std::chrono::steady_clock::time_point traffic_surveillance_lost_since_{};
+    bool traffic_surveillance_alert_sent_{false};
+    bool traffic_surveillance_rtl_sent_{false};
+    bool geofence_floor_known_{false};
+    float geofence_floor_m_{NAN};
+    bool bvlos_mode_topic_{false};
     void setup_traffic_override();
-    void on_traffic_conflict(const std::string& json);
-    void attempt_traffic_land(const std::string& icao, const std::string& callsign,
-                              const std::string& range_m_json, const std::string& rel_alt_m_json,
-                              const std::string& prev_mode, const std::string& rtl_reason);
-    void finish_traffic_avoidance(const std::string& icao, const std::string& callsign,
-                                  const std::string& range_m_json, const std::string& rel_alt_m_json,
-                                  const std::string& prev_mode,
-                                  const drone_core::safety::TrafficAvoidanceOutcome& outcome);
+    void on_traffic_status(const drone_interfaces::msg::TrafficStatus& msg);
+    void on_geofence_status_json(const std::string& raw);
+    void traffic_periodic_check();
+    void clear_traffic_episode(const char* why);
+    void publish_traffic_avoidance(uint8_t phase, uint8_t action, uint8_t result,
+                                   float target_alt_amsl_m, const std::string& reason,
+                                   const TrafficCommandContext& ctx);
+    void send_traffic_manoeuvre(uint64_t gen, uint8_t phase, uint8_t action,
+                                float target_alt_amsl_m, const TrafficCommandContext& ctx,
+                                const std::string& reason);
     void setup_capabilities();
     void refresh_px4_params();
     void apply_companion_json(const std::string& raw, bool from_file = false, double wall_now_s = 0.0);
@@ -223,8 +280,21 @@ private:
     void publish_capabilities(bool force);
     // one job per drone; empty when a new mission (upload/START) may replace the current one
     std::string busy_reason(const char* what) const;
+    // "" when `what` may fly from the current state, else the refusal reason (PX4 landed state, DroneState table)
+    std::string airborne_problem(const std::string& what) const;   // goto/orbit: armed and AIRBORNE
+    std::string takeoff_problem(const std::string& what) const;    // takeoff_to: disarmed and LANDED
+    // "" when `height_m` above Home is within DroneOS's 120 m bound and PX4's live GF_MAX_VER_DIST (when > 0)
+    std::string height_limit_problem(const std::string& what, float height_m) const;
+    // The horizontal speed PX4 will fly for a DO_REPOSITION speed request, as text for the reply
+    std::string effective_speed_note(float requested_mps) const;
     bool patrol_start(bool is_start, std::string& message);
     void send_hold(const std::string& why);
+    // Disarmed in a mode PX4 won't arm in (safety::px4_mode_prevents_arming): select Hold, wait until
+    // vehicle_status shows it, then run `next`. Otherwise run `next` at once. `fail` gets the reason if PX4 refuses.
+    void leave_no_arm_mode(const std::string& what, std::function<void(bool, const std::string&)> fail,
+                           std::function<void()> next);
+    // "" unless `land` would only park a disarmed, grounded vehicle in Land mode (where PX4 refuses to arm)
+    std::string land_on_ground_problem() const;
     void external_mode_recovery();
     int command_effect_seen(const px4_msgs::msg::VehicleCommand& cmd) const;  // see DroneAgent::EffectChecker
     static std::string ack_to_string(uint8_t result);
@@ -232,6 +302,8 @@ private:
     void takeoff_to_callback(rclcpp::Service<drone_interfaces::srv::Takeoff>::SharedPtr service,
                              const std::shared_ptr<rmw_request_id_t> header,
                              const std::shared_ptr<drone_interfaces::srv::Takeoff::Request> request);
+    void takeoff_to_ready(const std::function<void(bool, const std::string&)>& reply,
+                          const std::shared_ptr<drone_interfaces::srv::Takeoff::Response>& resp, float requested_altitude);
     void takeoff_to_send(const std::function<void(bool, const std::string&)>& reply,
                          const std::shared_ptr<drone_interfaces::srv::Takeoff::Response>& resp,
                          float requested_altitude, float alt);

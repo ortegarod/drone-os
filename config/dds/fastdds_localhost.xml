@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  The one DDS transport config for every DroneOS ROS 2 process, host or container, sim or prod.
+  Set FASTRTPS_DEFAULT_PROFILES_FILE to this file (config/sim/scripts/run.sh, every compose service).
+
+  - UDPv4 only, whitelisted to 127.0.0.1: no socket on another interface, no RTPS packet leaves the box.
+    Discovery uses the default multicast group on loopback, as PX4's UXRCE_DDS_PTCFG=1 participant does.
+  - No shared memory. Fast DDS SHM segments in /dev/shm are created 0644 by whichever uid comes first,
+    so a root container and a non-root host process can't write to each other and silently lose each other.
+  - Do not also set ROS_LOCALHOST_ONLY=1: rmw_fastrtps (Humble) then appends its own UDP and SHM
+    transports after this profile is loaded, which brings SHM back.
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>droneos_udp_loopback</transport_id>
+      <type>UDPv4</type>
+      <interfaceWhiteList>
+        <address>127.0.0.1</address>
+      </interfaceWhiteList>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="droneos_localhost" is_default_profile="true">
+    <rtps>
+      <useBuiltinTransports>false</useBuiltinTransports>
+      <userTransports>
+        <transport_id>droneos_udp_loopback</transport_id>
+      </userTransports>
+    </rtps>
+  </participant>
+</profiles>

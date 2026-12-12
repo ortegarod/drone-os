@@ -14,3 +14,6 @@ bool mission_failed
 string failure_reason
 uint16 current_item
 uint16 total_items
+bool daa_check_registered      # the onboard DAA arming check is in force in PX4 (false before registration and while
+                               # PX4 has dropped it: it then no longer blocks arming)
+string registration_problem    # "" or why PATROL / the DAA check is not in force, e.g. "PX4 dropped the DAA arming check (no reply to 4 requests)"

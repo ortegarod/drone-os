@@ -1,7 +1,9 @@
 #include "drone_core/mission_manager.hpp"
 #include "drone_core/drone_state.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 
 using namespace std::chrono_literals;
@@ -90,6 +92,14 @@ bool MissionManager::upload_mission(const std::vector<drone_interfaces::msg::Way
         RCLCPP_ERROR(node_->get_logger(), "[%s][Mission] Upload refused: %s", namespace_.c_str(), why.c_str());
         return false;
     }
+    if (cruise_speed > 0.0f && !(cruise_speed >= MIN_CRUISE_SPEED && cruise_speed <= MAX_CRUISE_SPEED)) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "cruise speed %.1f m/s is outside DroneOS's %.0f-%.0f m/s patrol speed range",
+                      cruise_speed, MIN_CRUISE_SPEED, MAX_CRUISE_SPEED);
+        why = buf;
+        RCLCPP_ERROR(node_->get_logger(), "[%s][Mission] Upload refused: %s", namespace_.c_str(), why.c_str());
+        return false;
+    }
 
     // Assign mission ID
     mission_id = next_mission_id_++;
@@ -106,7 +116,7 @@ bool MissionManager::upload_mission(const std::vector<drone_interfaces::msg::Way
     current_mission_ = waypoints;
     delegated_ = false;
     mission_status_.mission_paused = false;
-    cruise_speed_ = (cruise_speed > 0.0f) ? std::clamp(cruise_speed, MIN_CRUISE_SPEED, MAX_CRUISE_SPEED) : DEFAULT_CRUISE_SPEED;
+    cruise_speed_ = (cruise_speed > 0.0f) ? cruise_speed : DEFAULT_CRUISE_SPEED;
     RCLCPP_INFO(node_->get_logger(), "[%s][Mission] Cruise speed %.1f m/s (requested %.1f)", namespace_.c_str(), cruise_speed_, cruise_speed);
     mission_status_.mission_id = mission_id;
     mission_status_.total_items = waypoints.size();
@@ -210,8 +220,8 @@ MissionStatus MissionManager::get_mission_status() const {
 // ---------------------------------------------------------------------------------------------------------------
 // delegation to the PX4 external mode PATROL (drone_patrol, px4-ros2-interface-lib 1.4.0)
 // ---------------------------------------------------------------------------------------------------------------
-bool MissionManager::start_delegated(bool resume, float home_alt_amsl, drone_interfaces::msg::PatrolPlan& plan,
-                                     std::string& why) {
+bool MissionManager::start_delegated(bool resume, float origin_alt_amsl, float mpc_xy_cruise,
+                                     drone_interfaces::msg::PatrolPlan& plan, std::string& why) {
     std::lock_guard<std::mutex> lock(status_mutex_);
     if (!mission_status_.mission_valid || current_mission_.empty()) {
         why = "no valid mission uploaded";
@@ -236,6 +246,8 @@ bool MissionManager::start_delegated(bool resume, float home_alt_amsl, drone_int
     plan.plan_seq = ++plan_seq_;
     plan.start_item = start;
     plan.cruise_speed = cruise_speed_;
+    plan.effective_cruise_speed = (std::isfinite(mpc_xy_cruise) && mpc_xy_cruise > 0.0f)
+                                      ? std::min(cruise_speed_, mpc_xy_cruise) : cruise_speed_;
     plan.max_vertical_speed = MAX_VERTICAL_SPEED;
     plan.timeout_multiplier = WAYPOINT_TIMEOUT_MULTIPLIER;
     for (const auto& wp : current_mission_) {
@@ -249,7 +261,7 @@ bool MissionManager::start_delegated(bool resume, float home_alt_amsl, drone_int
         p.hold_time = wp.hold_time;
         plan.points.push_back(p);
     }
-    plan.takeoff_altitude_amsl = std::isfinite(home_alt_amsl) ? home_alt_amsl - plan.points[start].z : NAN;
+    plan.takeoff_altitude_amsl = std::isfinite(origin_alt_amsl) ? origin_alt_amsl - plan.points[start].z : NAN;
     delegated_ = true;
     delegated_engaged_ = false;
     mission_status_.current_item = start;

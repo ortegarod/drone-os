@@ -1,0 +1,36 @@
+name: Compose DDS Smoke
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "docker/**"
+      - "Micro-XRCE-DDS-Agent"
+      - "src/**"
+      - "scripts/ci/compose_dds_smoke.sh"
+      - "scripts/fetch_models.sh"
+      - "models/**"
+      - ".github/workflows/compose-smoke.yml"
+  push:
+    branches: [main]
+    paths:
+      - "docker/**"
+      - "Micro-XRCE-DDS-Agent"
+      - "src/**"
+      - "scripts/ci/compose_dds_smoke.sh"
+      - "scripts/fetch_models.sh"
+      - "models/**"
+      - ".github/workflows/compose-smoke.yml"
+  workflow_dispatch:
+
+jobs:
+  compose-dds-smoke:
+    name: Localhost-only DDS Compose Smoke
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Run localhost-only DDS smoke test
+        run: bash scripts/ci/compose_dds_smoke.sh

@@ -39,10 +39,10 @@ No annotated image is published (bandwidth).
 - `camera.pitch_deg`: mount pitch, **positive = down**. `hfov_deg`, `width`, `height`: of the full frame.
 - `objects`: at most `max_objects` (10), highest score first. `box` = `[x1, y1, x2, y2]` **normalized to the full
   frame** (0..1, x right, y down), whatever tile it was found in.
-- `pose` (optional): drone_core state received closest to the frame, PX4 local NED metres from the EKF origin
-  (`north` = local_x, `east` = local_y, `alt` = -local_z, `heading_deg` 0 = north, clockwise). Omitted when no
-  state was received within `pose_max_age` (150 ms) of the frame; `age_ms` is that gap. `alt` is relative to the
-  EKF origin and can be off by a few metres (baro); prefer altitude above home from telemetry.
+- `pose` (optional): drone_core state received closest to the frame: `north` = local_x, `east` = local_y (PX4 local
+  NED metres from the EKF origin), `alt` = drone_core's `height_above_home` (m above PX4 Home; `null` while Home or
+  the local position is unknown, and then no ground spot is projected), `heading_deg` 0 = north, clockwise.
+  Omitted when no state was received within `pose_max_age` (150 ms) of the frame; `age_ms` is that gap.
   `roll_deg` / `pitch_deg`: body attitude from the same DroneState sample (drone_core
   `vehicle_attitude`, ZYX Euler of FRD -> NED, same as DroneState): **roll + = right side down, pitch + = nose up**.
   Omitted until drone_core has an attitude sample (never NaN). The camera pitch relative to the ground is then
@@ -128,7 +128,19 @@ ground spots that flicker (longest run 2 consecutive messages), so an "N in a ro
 | `camera_object_detector.py` | **the node** |
 | `../../docker/dev/object_detector.dev.Dockerfile` | image `dev-object_detector:humble-coral` |
 | `../../docker/dev/docker-compose.object_detector.yml` | drone1 instance |
-| `../../models/` | model files (not in git; see SETUP_GUIDE) and `coco_labels.txt` |
+| `../../models/` | `coco_labels.txt`, the Edge TPU model; `models.lock` pins the CPU model the image builds fetch (`../../scripts/fetch_models.sh`) |
 | `../../config/udev/99-coral-edgetpu.rules` | host udev rule for the Coral |
 | `../../config/sim/px4_models/` | sim camera mount (45 deg down) |
 | `edge_tpu_detector.py`, `simple_ros_detector.py`, other `*.py` | legacy PyCoral standalone tests (Python 3.9, not run by the image) |
+
+## Landing-pad occupancy (`lz_assessor.py`)
+
+`lz_assessor.py` is the onboard half of the landing-spot check (see the BVLOS safety page). It reads
+`/<drone>/detections`, PX4 Home from `/<drone>/drone_state` and the pads from `/<drone>/landing_pads` (fence loader),
+projects every box onto **each pad's own ground height** (pad `alt_m` relative to Home; a pad 20 m above Home ground
+would otherwise put a person ~20 m off at a 45° camera), tracks it (3 hits in 4 s confirm a track) and publishes one
+`drone_interfaces/LzAssessment` per pad on `/<drone>/lz_assessment`: occupied when a confirmed person or vehicle is
+within 8 m of the pad now or in the last 10 s, `UNKNOWN` when no detector frame with a pose arrived in 3 s (never
+"clear"), and `frame_saw_spot` when the pad centre was inside the camera view. The rule lives in `lz_rules.py`
+(no ROS; `pytest src/object_detector/test_lz_rules.py`). `docker/dev/docker-compose.object_detector.yml` runs one per
+drone (`lz_assessor*` services).

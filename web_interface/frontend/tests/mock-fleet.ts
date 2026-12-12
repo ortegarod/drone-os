@@ -5,7 +5,7 @@ import type { FenceInfo } from '../src/command/GeofenceAdmin';
 import type { FlightReport } from '../src/command/FlightReports';
 import type { PatrolStatus, PreflightData } from '../src/command/status';
 import type { Job } from '../src/command/apps/registry';
-import type { PluginInfo } from '../src/command/apps/external';
+import type { PluginInfo } from '../src/command/apps/sandbox';
 import type { LogEntry } from '../src/command/ActivityLog';
 import type { TrafficSnap } from '../src/command/traffic';
 
@@ -77,6 +77,10 @@ export interface RecordedRequest {
   query: string;
   body: any;
   timestamp: number;
+  /** Authorization header the page sent (the page must never send one: the web server adds the key). */
+  authorization: string;
+  /** X-DroneOS-UI-Plugin: the plugin UI the command center made this call for ('' = the page itself). */
+  uiPlugin: string;
 }
 
 export interface RecordedCommand {
@@ -90,19 +94,222 @@ export interface RecordedCommand {
 export interface MockFleetOptions {
   operator?: string;
   role?: 'admin' | 'pilot' | 'viewer';
-  /** Whether GET /api/auto-login succeeds (default true). Set false to test manual login screen. */
+  /** Whether POST /api/auto-login succeeds (default true). Set false to test manual login screen. */
   autoLogin?: boolean;
+  /** When the web-server session ends (ms from now; default 12 h). */
+  sessionExpiresInMs?: number;
   /** Return 503 on POST /drones/{name}/job for patrol to exercise low-level patrol fallback. */
   patrolJobServiceDown?: boolean;
   /** Include an external plugin whose UI endpoint returns 503 to test offline plugin handling. */
   includeOfflineExternalPlugin?: boolean;
+  /** Plugin UI modules (id -> ES module source) served at /plugins/<id>/ui/job.js; unknown ids are added as installed plugins. */
+  pluginUis?: Record<string, string>;
+  /** Saved patrol routes (GET /plugins/patrol/routes). */
+  patrolRoutes?: Record<string, { points: Array<[number, number]> }>;
+  /** Jobs already running when the page loads: drone -> job fields. */
+  activeJobs?: Record<string, Partial<Job> & { plugin: string }>;
+  /** Dispatch incidents (GET /plugins/dispatch/api/incidents); unset = dispatch service offline. */
+  incidents?: unknown[];
+  /** Start without a property fence (the map then falls back to the PX4 radius circle). */
+  noFence?: boolean;
+  /** GET /config geofence pins; null = not pinned in the release manifest. */
+  geofenceRadiusM?: number | null;
+  maxAltitudeM?: number | null;
+  /** GET /config max_speed_mps (the release's speed cap). */
+  maxSpeedMps?: number;
 }
 
-const DRONE_HOMES: Record<string, { lat: number; lon: number }> = {
+// PX4 Home of each drone (where it armed). The API reports position.north/east from it.
+export const DRONE_HOMES: Record<string, { lat: number; lon: number }> = {
   drone1: { lat: 37.4122, lon: -121.9989 },
   drone2: { lat: 37.4125, lon: -121.9985 },
   drone3: { lat: 37.4119, lon: -121.9993 },
 };
+const HOME_ALT_AMSL = 12.0;
+// PX4 Home in the local NED frame: the EKF origin (local 0,0) is 25 m south / 18 m east of Home,
+// so local_x/local_y in raw never equal the API's north/east.
+const HOME_LOCAL = { x: 25, y: -18, z: -0.4 };
+
+// Live PX4 parameters each mock drone reports (drone_core capabilities.px4_params); SITL-like values.
+const DEFAULT_PX4_PARAMS: Record<string, number> = {
+  NAV_DLL_ACT: 2,
+  COM_DL_LOSS_T: 10,
+  COM_FAIL_ACT_T: 5,
+  COM_RC_IN_MODE: 4,
+  NAV_RCL_ACT: 2,
+  COM_RCL_EXCEPT: 0,
+  COM_LOW_BAT_ACT: 3,
+  BAT_LOW_THR: 0.15,
+  BAT_CRIT_THR: 0.07,
+  BAT_EMERGEN_THR: 0.05,
+  GF_ACTION: 3,
+  GF_MAX_HOR_DIST: 150,
+  GF_MAX_VER_DIST: 120,
+  COM_FLT_TIME_MAX: -1,
+  COM_FLTT_LOW_ACT: 3,
+  COM_DISARM_LAND: 2,
+  MPC_XY_CRUISE: 5,
+  NAV_TRAFF_AVOID: 1,
+  NAV_TRAFF_A_HOR: 610,
+  NAV_TRAFF_A_VER: 76,
+  NAV_TRAFF_COLL_T: 45,
+  SENS_BARO_QNH: 1013.25,
+};
+
+type Px4Params = Record<string, number | null | undefined>;
+type Px4Failsafe = NonNullable<FleetDrone['px4_failsafes']>[number];
+
+// Same wording and rules as the fleet API's px4_failsafe_summary (fleet_api/fleet.py).
+const NAV_LOSS_ACTIONS: Record<number, string> = { 0: 'None', 1: 'Hold', 2: 'Return', 3: 'Land', 5: 'Terminate', 6: 'Disarm' };
+const GF_ACTIONS: Record<number, string> = { 0: 'None', 1: 'Warning', 2: 'Hold', 3: 'Return', 4: 'Terminate', 5: 'Land' };
+const LOW_BAT_ACTIONS: Record<number, [string, string]> = {
+  0: ['Warning', 'Warning only'],
+  1: ['Return', 'Return at critical'],
+  2: ['Land', 'Land at critical'],
+  3: ['Return', 'Return at critical, land at emergency'],
+};
+const FLTT_LOW_ACTIONS: Record<number, string> = { 0: 'None', 1: 'Warning', 3: 'Return' };
+const FAILSAFE_PARAMS: Record<string, string[]> = {
+  link_loss: ['NAV_DLL_ACT', 'COM_DL_LOSS_T', 'COM_FAIL_ACT_T'],
+  rc_loss: ['COM_RC_IN_MODE', 'NAV_RCL_ACT', 'COM_RCL_EXCEPT', 'COM_FAIL_ACT_T'],
+  low_battery: ['COM_LOW_BAT_ACT', 'BAT_LOW_THR', 'BAT_CRIT_THR', 'BAT_EMERGEN_THR'],
+  geofence: ['GF_ACTION', 'GF_MAX_HOR_DIST', 'GF_MAX_VER_DIST', 'COM_FAIL_ACT_T'],
+  flight_time: ['COM_FLT_TIME_MAX', 'COM_FLTT_LOW_ACT'],
+};
+
+const g = (v: number) => String(Number(v.toPrecision(6)));
+const pctText = (v: number) => `${g(Math.round(v * 1000) / 10)}%`;
+
+/** '→ Hold 5 s (COM_FAIL_ACT_T) → Return (NAV_DLL_ACT=2)'; no hold for Hold itself, Terminate and Disarm. */
+function actionSteps(action: string, valueLabel: string, failActT: number): string {
+  const what = action === 'Terminate' ? 'Terminate: motors off, vehicle falls' : action;
+  const hold = !['Hold', 'Terminate', 'Disarm'].includes(action) && failActT > 0.1 ? ` → Hold ${g(failActT)} s (COM_FAIL_ACT_T)` : '';
+  return `${hold} → ${what} (${valueLabel})`;
+}
+
+/** The five PX4 failsafe sentences the fleet API words from the live parameters. */
+export function px4FailsafesFor(p: Px4Params): Px4Failsafe[] {
+  const val = (n: string): number | null => (p[n] == null || !Number.isFinite(p[n]) ? null : (p[n] as number));
+  const out: Px4Failsafe[] = [];
+  const add = (trigger: string, action: string | null, text: string, needed: string[]) => {
+    const missing = needed.filter(n => val(n) == null);
+    out.push({
+      trigger,
+      known: missing.length === 0,
+      action,
+      text: missing.length ? `PX4 parameter not reported: ${missing.join(', ')}` : text,
+      params: Object.fromEntries(FAILSAFE_PARAMS[trigger].map(n => [n, val(n)])),
+    });
+  };
+
+  // Link loss
+  let act = val('NAV_DLL_ACT');
+  if (act == null) add('link_loss', null, '', ['NAV_DLL_ACT']);
+  else if (act === 0 || !(act in NAV_LOSS_ACTIONS)) {
+    add('link_loss', 'None', `Disabled: PX4 does nothing on link loss (NAV_DLL_ACT=${g(act)})`, []);
+  } else {
+    const a = NAV_LOSS_ACTIONS[act];
+    const lossT = val('COM_DL_LOSS_T');
+    const failT = val('COM_FAIL_ACT_T');
+    const text =
+      lossT != null && failT != null
+        ? `No GCS heartbeat for ${g(lossT)} s (COM_DL_LOSS_T)${actionSteps(a, `NAV_DLL_ACT=${g(act)}`, failT)}; not while landing`
+        : '';
+    add('link_loss', a, text, ['COM_DL_LOSS_T', ...(['Hold', 'Terminate', 'Disarm'].includes(a) ? [] : ['COM_FAIL_ACT_T'])]);
+  }
+
+  // RC loss
+  const mode = val('COM_RC_IN_MODE');
+  act = val('NAV_RCL_ACT');
+  if (mode == null) add('rc_loss', null, '', ['COM_RC_IN_MODE', ...(act == null ? ['NAV_RCL_ACT'] : [])]);
+  else if (mode === 4) add('rc_loss', 'None', 'No RC configured (COM_RC_IN_MODE=4)', []);
+  else if (act == null) add('rc_loss', null, '', ['NAV_RCL_ACT']);
+  else if (act === 0 || !(act in NAV_LOSS_ACTIONS)) {
+    add('rc_loss', 'None', `Disabled: PX4 does nothing on RC loss (NAV_RCL_ACT=${g(act)})`, []);
+  } else {
+    const a = NAV_LOSS_ACTIONS[act];
+    const failT = val('COM_FAIL_ACT_T');
+    let text = '';
+    if (failT != null) {
+      text = `RC signal lost (COM_RC_IN_MODE=${g(mode)})${actionSteps(a, `NAV_RCL_ACT=${g(act)}`, failT)}`;
+      const exc = val('COM_RCL_EXCEPT');
+      const modes = ([[1, 'Mission'], [2, 'Hold'], [4, 'Offboard']] as const)
+        .filter(([bit]) => exc != null && (exc & bit) !== 0)
+        .map(([, m]) => m);
+      if (modes.length) text += `; not in ${modes.join(', ')} (COM_RCL_EXCEPT=${g(exc!)})`;
+    }
+    add('rc_loss', a, text, ['Hold', 'Terminate', 'Disarm'].includes(a) ? [] : ['COM_FAIL_ACT_T']);
+  }
+
+  // Low battery
+  act = val('COM_LOW_BAT_ACT');
+  const [batAction, batWhat] =
+    act == null ? [null, ''] : LOW_BAT_ACTIONS[act] ?? ['Warning', `Warning only (COM_LOW_BAT_ACT=${g(act)} is not a PX4 action)`];
+  const lo = val('BAT_LOW_THR');
+  const cr = val('BAT_CRIT_THR');
+  const em = val('BAT_EMERGEN_THR');
+  add(
+    'low_battery',
+    batAction,
+    act != null && lo != null && cr != null && em != null
+      ? `${batWhat} (COM_LOW_BAT_ACT=${g(act)}); PX4 low ${pctText(lo)} / critical ${pctText(cr)} / emergency ${pctText(em)} ` +
+          '(BAT_LOW_THR/BAT_CRIT_THR/BAT_EMERGEN_THR)'
+      : '',
+    ['COM_LOW_BAT_ACT', 'BAT_LOW_THR', 'BAT_CRIT_THR', 'BAT_EMERGEN_THR']
+  );
+
+  // Geofence breach
+  act = val('GF_ACTION');
+  if (act == null) add('geofence', null, '', ['GF_ACTION']);
+  else {
+    const a = GF_ACTIONS[act] ?? 'Warning';
+    const what = a === 'None' ? 'no action' : a === 'Warning' ? 'warning only' : null;
+    const failT = val('COM_FAIL_ACT_T');
+    let text = what
+      ? `Fence breach → ${what} (GF_ACTION=${g(act)})`
+      : `Fence breach${actionSteps(a, `GF_ACTION=${g(act)}`, failT ?? 0)}`;
+    const hor = val('GF_MAX_HOR_DIST');
+    const ver = val('GF_MAX_VER_DIST');
+    const lims = [
+      ...(hor != null && hor > 0 ? [`${g(hor)} m from Home (GF_MAX_HOR_DIST)`] : []),
+      ...(ver != null && ver > 0 ? [`${g(ver)} m above Home (GF_MAX_VER_DIST)`] : []),
+    ];
+    if (lims.length) text += `; PX4 limits ${lims.join(', ')}`;
+    add('geofence', a, text, a === 'Return' || a === 'Land' ? ['COM_FAIL_ACT_T'] : []);
+  }
+
+  // Flight time
+  const tmax = val('COM_FLT_TIME_MAX');
+  const low = val('COM_FLTT_LOW_ACT');
+  if (tmax == null || low == null) add('flight_time', null, '', ['COM_FLT_TIME_MAX', 'COM_FLTT_LOW_ACT']);
+  else {
+    const head =
+      tmax > 0
+        ? `Return after ${g(Math.round((tmax / 60) * 10) / 10)} min of flight (COM_FLT_TIME_MAX)`
+        : `No PX4 flight-time limit (COM_FLT_TIME_MAX=${g(tmax)})`;
+    add(
+      'flight_time',
+      tmax > 0 ? 'Return' : 'None',
+      `${head}; remaining flight time low → ${FLTT_LOW_ACTIONS[low] ?? 'None'} (COM_FLTT_LOW_ACT=${g(low)})`,
+      []
+    );
+  }
+  return out;
+}
+
+/** Fleet API fields derived from the live PX4 parameters (failsafe sentences, limits, battery thresholds). */
+function px4Derived(params: Px4Params | null | undefined) {
+  const p = params || {};
+  return {
+    px4_failsafes: px4FailsafesFor(p),
+    limits: {
+      gf_max_hor_dist: p.GF_MAX_HOR_DIST ?? null,
+      gf_max_ver_dist: p.GF_MAX_VER_DIST ?? null,
+      mpc_xy_cruise: p.MPC_XY_CRUISE ?? null,
+    },
+    thresholds: { low: p.BAT_LOW_THR ?? null, crit: p.BAT_CRIT_THR ?? null, emergency: p.BAT_EMERGEN_THR ?? null },
+  };
+}
 
 function makeCannedDrone(
   name: string,
@@ -110,17 +317,24 @@ function makeCannedDrone(
   batteryPct: number,
   sats: number,
   heading: number,
-  stampSec: number
+  stampSec: number,
+  px4Params: Record<string, number>
 ): FleetDrone {
+  const derived = px4Derived(px4Params);
   return {
     name,
     online: true,
     armed: false,
     mode: 'AUTO_LOITER',
-    landed_state: 'ON_GROUND',
+    // drone_core reports LANDED whenever PX4 is disarmed
+    landed_state: 'LANDED',
+    landed_state_valid: true,
+    disarmed_in_air: false,
+    last_disarm_reason: null,
     failsafe: false,
     failsafe_reasons: [],
     home_valid: true,
+    home: { lat: home.lat, lon: home.lon, alt_amsl: HOME_ALT_AMSL, valid: true },
     position: { north: 0, east: 0, altitude: 0.1, heading, valid: true },
     gps: {
       lat: home.lat,
@@ -136,7 +350,10 @@ function makeCannedDrone(
       voltage: Number((14.0 + (batteryPct / 100) * 2.6).toFixed(2)),
       warning: 'NONE',
       low_remaining_time: false,
+      thresholds: derived.thresholds,
     },
+    limits: derived.limits,
+    px4_failsafes: derived.px4_failsafes,
     health: {
       score: 100,
       warnings: [],
@@ -158,7 +375,7 @@ function makeCannedDrone(
         px4_firmware_version: 'v1.15.4',
         onboard_logger_ok: true,
         remote_id: { status_ok: true, com_arm_odid: 1 },
-        px4_params: { NAV_DLL_ACT: 2, COM_DL_LOSS_T: 10, NAV_TRAFF_A_HOR: 500 },
+        px4_params: { ...px4Params },
       } as any),
     },
     job: null,
@@ -167,6 +384,11 @@ function makeCannedDrone(
       header: { stamp: { sec: stampSec, nanosec: 0 } },
       arming_state: 'DISARMED',
       nav_state: 'AUTO_LOITER',
+      local_x: HOME_LOCAL.x,
+      local_y: HOME_LOCAL.y,
+      home_x: HOME_LOCAL.x,
+      home_y: HOME_LOCAL.y,
+      home_z: HOME_LOCAL.z,
     },
   };
 }
@@ -265,7 +487,7 @@ function makeDefaultFlights(): FlightReport[] {
       airborne_s: 172,
       samples_count: 925,
       verdict: 'NOMINAL',
-      headline: 'North Yard Inspection · 45 m peak AGL',
+      headline: 'North Yard Inspection · 45 m peak above Home',
       altitude: {
         commanded_agl_m: 45,
         reported_max_agl_m: 45.2,
@@ -313,7 +535,7 @@ function makeDefaultFlights(): FlightReport[] {
           severity: 'OK',
           subsystem: 'Altitude',
           title: 'Stayed within 90 m ceiling',
-          detail: 'Peak 45.2 m AGL vs 90 m site ceiling.',
+          detail: 'Peak 45.2 m above Home vs 90 m site ceiling.',
           recommendation: 'None',
         },
       ],
@@ -381,16 +603,24 @@ export interface MockFleetController {
   requests: RecordedRequest[];
   commands: RecordedCommand[];
   sessionCalls: RecordedSessionCall[];
+  /** URLs the page opened the telemetry WebSocket with. */
+  socketUrls: string[];
   drones: Record<string, FleetDrone>;
   preflights: Record<string, PreflightData>;
   fenceInfo: FenceInfo;
   flights: FlightReport[];
   pushTelemetry: () => void;
   updateDrone: (name: string, patch: DronePatch) => void;
+  /** Move PX4 Home (it re-sets at arming) or make it unknown (null): north/east/altitude go null like the API. */
+  setHome: (name: string, home: { lat: number; lon: number } | null) => void;
   setTelemetryFrozen: (name: string, frozen: boolean) => void;
+  /** Change live PX4 parameters (null = no longer reported); failsafe texts, limits and thresholds follow. */
+  setPx4Params: (name: string, params: Record<string, number | null>) => void;
   setCommandResponse: (cmd: string, response: CommandResponseOverride | null) => void;
   queuePreflightOnce: (name: string, response: PreflightData | 'error') => void;
   pushAlert: (opts?: { drone?: string; kind?: 'geofence' | 'battery' | 'link_lost'; message?: string }) => void;
+  /** Replace aircraft/conflicts/feed on GET /traffic. */
+  setTraffic: (patch: Partial<TrafficSnap>) => void;
   /** Add an entry to GET /log (newest first), stamped now unless time is given. */
   pushLog: (entry: Omit<LogEntry, 'time'> & { time?: string }) => void;
   clearRequests: () => void;
@@ -405,10 +635,16 @@ export async function installMockFleet(
   const role = options.role ?? 'admin';
 
   let stampSec = Math.floor(Date.now() / 1000);
+  // The fence pins in GET /config match the live PX4 values; "not pinned" here means PX4's limit is off (0).
+  const px4Params: Record<string, number> = {
+    ...DEFAULT_PX4_PARAMS,
+    GF_MAX_HOR_DIST: options.geofenceRadiusM === undefined ? 150 : options.geofenceRadiusM ?? 0,
+    GF_MAX_VER_DIST: options.maxAltitudeM === undefined ? 120 : options.maxAltitudeM ?? 0,
+  };
   const drones: Record<string, FleetDrone> = {
-    drone1: makeCannedDrone('drone1', DRONE_HOMES.drone1, 94, 14, 0, stampSec),
-    drone2: makeCannedDrone('drone2', DRONE_HOMES.drone2, 82, 12, 90, stampSec),
-    drone3: makeCannedDrone('drone3', DRONE_HOMES.drone3, 88, 15, 180, stampSec),
+    drone1: makeCannedDrone('drone1', DRONE_HOMES.drone1, 94, 14, 0, stampSec, px4Params),
+    drone2: makeCannedDrone('drone2', DRONE_HOMES.drone2, 82, 12, 90, stampSec, px4Params),
+    drone3: makeCannedDrone('drone3', DRONE_HOMES.drone3, 88, 15, 180, stampSec, px4Params),
   };
 
   const preflights: Record<string, PreflightData> = {
@@ -424,6 +660,7 @@ export async function installMockFleet(
   };
 
   const fenceInfo: FenceInfo = makeDefaultFence();
+  if (options.noFence) fenceInfo.fence = null;
   const flights: FlightReport[] = makeDefaultFlights();
   const activeJobs: Record<string, Job> = {};
   const jobsHistory: Job[] = [];
@@ -449,9 +686,22 @@ export async function installMockFleet(
     },
   ];
 
+  for (const id of Object.keys(options.pluginUis || {})) {
+    const known = plugins.find(p => p.id === id);
+    if (known) known.ui = '/ui/job.js';
+    else plugins.push({ id, name: id[0].toUpperCase() + id.slice(1), version: '1.0.0', ui: '/ui/job.js', source: 'installed', operator: `plugin:${id}` });
+  }
+  for (const [droneName, j] of Object.entries(options.activeJobs || {})) {
+    activeJobs[droneName] = {
+      id: `job-seed-${droneName}`, drone: droneName, operator: 'pilot1', args: {}, status: 'running', result: null,
+      reason: '', text: `Executing ${j.plugin} mission`, started: new Date().toISOString(), ended: null, links: {}, ...j,
+    };
+  }
+
   const requests: RecordedRequest[] = [];
   const commands: RecordedCommand[] = [];
   const sessionCalls: RecordedSessionCall[] = [];
+  const socketUrls: string[] = [];
   const wsClients = new Set<WebSocketRoute>();
   const frozenTelemetry = new Set<string>();
   const preflightQueue: Record<string, Array<PreflightData | 'error'>> = {};
@@ -492,13 +742,18 @@ export async function installMockFleet(
     const cur = drones[name];
     if (!cur) throw new Error(`Unknown mock drone: ${name}`);
     const nextPos = patch.position ? { ...cur.position, ...patch.position } : cur.position;
-    const home = DRONE_HOMES[name] || { lat: cur.gps.lat ?? 37.4122, lon: cur.gps.lon ?? -121.9989 };
-    const computedLat = home.lat + nextPos.north / M_PER_DEG;
-    const computedLon = home.lon + nextPos.east / (M_PER_DEG * Math.cos((home.lat * Math.PI) / 180));
+    const home = patch.home ?? cur.home;
+    // GPS follows the position from Home; without Home (or north/east) the drone stays where it is.
+    const placed =
+      home?.valid && home.lat != null && home.lon != null && nextPos.north != null && nextPos.east != null
+        ? {
+            lat: home.lat + nextPos.north / M_PER_DEG,
+            lon: home.lon + nextPos.east / (M_PER_DEG * Math.cos((home.lat * Math.PI) / 180)),
+          }
+        : {};
     const nextGps = {
       ...cur.gps,
-      lat: computedLat,
-      lon: computedLon,
+      ...placed,
       ...(patch.gps || {}),
     };
     const nextBat = patch.battery ? { ...cur.battery, ...patch.battery } : cur.battery;
@@ -511,13 +766,62 @@ export async function installMockFleet(
       battery: nextBat,
       velocity: nextVel,
     };
+    // Like drone_core: disarmed is always LANDED; arming without a landed state given means it took off.
+    if (patch.landed_state === undefined && patch.armed !== undefined && patch.armed !== cur.armed) {
+      merged.landed_state = patch.armed ? 'AIRBORNE' : 'LANDED';
+    }
+    if (patch.armed === true && !cur.armed && patch.disarmed_in_air === undefined) merged.disarmed_in_air = false;
+    // Failsafe sentences, limits and battery thresholds follow the live PX4 parameters unless the patch sets them.
+    const derived = px4Derived((merged.capabilities as any)?.px4_params);
+    if (patch.px4_failsafes === undefined) merged.px4_failsafes = derived.px4_failsafes;
+    if (patch.limits === undefined) merged.limits = derived.limits;
+    if (patch.battery?.thresholds === undefined) merged.battery = { ...merged.battery, thresholds: derived.thresholds };
     merged.raw = {
       ...(merged.raw || {}),
       arming_state: merged.armed ? 'ARMED' : 'DISARMED',
       nav_state: merged.mode || 'AUTO_LOITER',
     };
+    if (nextPos.north != null && nextPos.east != null) {
+      merged.raw.local_x = Number(merged.raw.home_x ?? HOME_LOCAL.x) + nextPos.north;
+      merged.raw.local_y = Number(merged.raw.home_y ?? HOME_LOCAL.y) + nextPos.east;
+    }
     drones[name] = merged;
     pushTelemetry();
+  };
+
+  const setPx4Params: MockFleetController['setPx4Params'] = (name, params) => {
+    const cur = drones[name];
+    if (!cur) throw new Error(`Unknown mock drone: ${name}`);
+    const next: Record<string, number> = { ...((cur.capabilities as any)?.px4_params || {}) };
+    for (const [k, v] of Object.entries(params)) {
+      if (v == null) delete next[k];
+      else next[k] = v;
+    }
+    updateDrone(name, { capabilities: { ...(cur.capabilities as any), px4_params: next } });
+  };
+
+  const setHome: MockFleetController['setHome'] = (name, home) => {
+    const cur = drones[name];
+    if (!cur) throw new Error(`Unknown mock drone: ${name}`);
+    if (!home) {
+      updateDrone(name, {
+        home_valid: false,
+        home: { lat: null, lon: null, alt_amsl: null, valid: false },
+        position: { north: null, east: null, altitude: null },
+      });
+      return;
+    }
+    // Keep the drone where it is; its north/east are now measured from the new Home.
+    const lat = cur.gps.lat ?? home.lat;
+    const lon = cur.gps.lon ?? home.lon;
+    const north = (lat - home.lat) * M_PER_DEG;
+    const east = (lon - home.lon) * M_PER_DEG * Math.cos((home.lat * Math.PI) / 180);
+    updateDrone(name, {
+      home_valid: true,
+      home: { lat: home.lat, lon: home.lon, alt_amsl: HOME_ALT_AMSL, valid: true },
+      position: { north, east, altitude: cur.position.altitude ?? 0.1 },
+      gps: { lat, lon },
+    });
   };
 
   const pushAlert: MockFleetController['pushAlert'] = (opts = {}) => {
@@ -564,8 +868,19 @@ export async function installMockFleet(
     route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG })
   );
 
-  // Intercept auto-login so LoginGate signs in immediately unless disabled for manual login tests.
+  // The web server's login endpoints: a session cookie stands for the key, which the page never keeps.
+  let sessionActive = false;
+  const sessionInfo = () => ({
+    operator,
+    role,
+    expires_at: new Date(Date.now() + (options.sessionExpiresInMs ?? 12 * 3600 * 1000)).toISOString(),
+  });
+
+  // Auto-login (POST only) signs the page in immediately unless disabled for manual login tests.
   await page.route('**/api/auto-login', route => {
+    if (route.request().method().toUpperCase() !== 'POST') {
+      return route.fulfill({ status: 405, contentType: 'application/json', body: JSON.stringify({ detail: 'method not allowed' }) });
+    }
     if (options.autoLogin === false) {
       return route.fulfill({
         status: 404,
@@ -573,30 +888,30 @@ export async function installMockFleet(
         body: JSON.stringify({ detail: 'auto-login off' }),
       });
     }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ key: 'mock-test-token' }),
-    });
+    sessionActive = true;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(sessionInfo()) });
   });
 
-  // Intercept camera session cookie endpoint (/api/session).
+  // /api/session: POST logs in with a key, GET is the current session, DELETE logs out.
   await page.route('**/api/session', route => {
     const req = route.request();
     const method = req.method().toUpperCase();
     const authorization = req.headers()['authorization'] || '';
     sessionCalls.push({ method, authorization });
+    const json = (status: number, data: unknown) =>
+      route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
     if (method === 'POST') {
       if (!authorization.startsWith('Bearer ') || authorization.slice('Bearer '.length).trim() === '') {
-        return route.fulfill({
-          status: 401,
-          contentType: 'application/json',
-          body: JSON.stringify({ detail: 'unauthorized' }),
-        });
+        return json(401, { detail: 'invalid key' });
       }
-      return route.fulfill({ status: 204, body: '' });
+      sessionActive = true;
+      return json(200, sessionInfo());
+    }
+    if (method === 'GET') {
+      return json(200, sessionActive ? sessionInfo() : { operator: null, role: null });
     }
     if (method === 'DELETE') {
+      sessionActive = false;
       return route.fulfill({ status: 204, body: '' });
     }
     return route.fulfill({ status: 405, body: '' });
@@ -604,6 +919,7 @@ export async function installMockFleet(
 
   // Intercept WebSocket /api/v1/telemetry (5 Hz live fleet telemetry stream).
   await page.routeWebSocket(/\/api\/v1\/telemetry/, ws => {
+    socketUrls.push(ws.url());
     wsClients.add(ws);
     ws.onClose(() => {
       wsClients.delete(ws);
@@ -634,6 +950,8 @@ export async function installMockFleet(
       query: url.search,
       body,
       timestamp: Date.now(),
+      authorization: req.headers()['authorization'] || '',
+      uiPlugin: req.headers()['x-droneos-ui-plugin'] || '',
     });
 
     const json = (status: number, data: unknown) =>
@@ -650,7 +968,16 @@ export async function installMockFleet(
       return json(200, { operator, role });
     }
     if (method === 'GET' && apiPath === '/config') {
-      return json(200, { geofence: { radius_m: 150, max_altitude_m: 120 }, max_speed_mps: 12 });
+      const pinned = {
+        radius_m: options.geofenceRadiusM === undefined ? 150 : options.geofenceRadiusM,
+        max_altitude_m: options.maxAltitudeM === undefined ? 120 : options.maxAltitudeM,
+      };
+      return json(200, {
+        geofence: pinned,
+        pinned,
+        live: Object.fromEntries(Object.values(drones).map(d => [d.name, d.limits ?? null])),
+        max_speed_mps: options.maxSpeedMps ?? 12,
+      });
     }
     if (method === 'GET' && apiPath === '/traffic') {
       return json(200, trafficSnap);
@@ -714,8 +1041,12 @@ export async function installMockFleet(
     if (method === 'GET' && apiPath === '/plugins') {
       return json(200, plugins);
     }
+    const uiMatch = apiPath.match(/^\/plugins\/([^/]+)\/ui\/job\.js$/);
+    if (method === 'GET' && uiMatch && options.pluginUis?.[uiMatch[1]] !== undefined) {
+      return route.fulfill({ status: 200, contentType: 'text/javascript', body: options.pluginUis[uiMatch[1]] });
+    }
     if (method === 'GET' && apiPath === '/plugins/patrol/routes') {
-      return json(200, {});
+      return json(200, options.patrolRoutes || {});
     }
     if (method === 'PUT' && apiPath.startsWith('/plugins/patrol/drones/')) {
       return json(200, { ok: true });
@@ -723,8 +1054,18 @@ export async function installMockFleet(
     if (method === 'GET' && apiPath === '/plugins/inspect/reports') {
       return json(200, []);
     }
+    if (apiPath.startsWith('/plugins/dispatch/') && options.incidents) {
+      if (method === 'GET' && apiPath === '/plugins/dispatch/api/incidents') return json(200, options.incidents);
+      if (method === 'POST' && apiPath.startsWith('/plugins/dispatch/api/dispatch/resolve/')) return json(200, { ok: true });
+    }
     if (apiPath.startsWith('/plugins/dispatch/')) {
       return json(503, { detail: 'Plugin service offline' });
+    }
+    const ownMatch = apiPath.match(/^\/plugins\/([^/]+)\//);
+    if (ownMatch && options.pluginUis?.[ownMatch[1]] !== undefined) {
+      // A plugin service of its own can answer 401 (it isn't the operator's session that failed)
+      if (apiPath.endsWith('/unauthorized')) return json(401, { detail: 'plugin says no' });
+      return json(200, { ok: true, path: apiPath });
     }
     if (method === 'GET' && apiPath === '/jobs/active') {
       return json(200, activeJobs);
@@ -928,12 +1269,15 @@ export async function installMockFleet(
     requests,
     commands,
     sessionCalls,
+    socketUrls,
     drones,
     preflights,
     fenceInfo,
     flights,
     pushTelemetry,
     updateDrone,
+    setHome,
+    setPx4Params,
     setTelemetryFrozen: (name: string, frozen: boolean) => {
       if (frozen) frozenTelemetry.add(name);
       else frozenTelemetry.delete(name);
@@ -947,6 +1291,11 @@ export async function installMockFleet(
       preflightQueue[name].push(response);
     },
     pushAlert,
+    setTraffic: patch => {
+      if (patch.feed) Object.assign(trafficSnap.feed, patch.feed);
+      if (patch.aircraft !== undefined) trafficSnap.aircraft = patch.aircraft;
+      if (patch.conflicts !== undefined) trafficSnap.conflicts = patch.conflicts;
+    },
     pushLog: entry => {
       log.unshift({ time: new Date().toISOString(), ...entry });
     },

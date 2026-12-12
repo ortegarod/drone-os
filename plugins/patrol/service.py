@@ -45,7 +45,7 @@ class ApiFleet:
             v = self.c.request("GET", f"/api/v1/drones/{drone}?raw=1", timeout=5)
         except DroneError:
             return None
-        return v.get("raw") or {}, bool(v.get("online")), float(v.get("home_z") or 0.0)
+        return v.get("raw") or {}, bool(v.get("online")), v.get("home")
 
     def mission_status(self, drone):
         return self.c.request("GET", f"/api/v1/drones/{drone}/patrol?raw=1", timeout=5)
@@ -55,7 +55,7 @@ RESULT = {"completed": "completed", "aborted": "stopped", "failed": "failed"}
 
 
 class RouteStore:
-    """One shared patrol route per drone: [[north, east], ...] meters from home. Kept on disk."""
+    """One shared patrol route per drone: [[north, east], ...] meters from PX4 Home. Kept on disk."""
 
     def __init__(self, path=None):
         self.path = Path(path).expanduser() if path else None
@@ -137,12 +137,15 @@ def create_app(client=None, fleet=None, reports_dir=None, routes_path=None, fetc
     def listen():
         """Follow the fleet API event stream (reconnects on its own)."""
         import websockets
-        url = client.api.replace("http", "ws", 1) + "/api/v1/events?token=" + client._token
+        url = client.api.replace("http", "ws", 1) + "/api/v1/events"
+        # The token goes in a header: a query string ends up in the fleet API's access log.
+        hdrs = {"Authorization": f"Bearer {client._token}"}
+        hdr_kw = {"additional_headers": hdrs} if int(websockets.__version__.split(".")[0]) >= 14 else {"extra_headers": hdrs}
 
         async def run():
             while not stop.is_set():
                 try:
-                    async with websockets.connect(url, open_timeout=10, ping_interval=20) as ws:
+                    async with websockets.connect(url, open_timeout=10, ping_interval=20, **hdr_kw) as ws:
                         log.info("listening to fleet API events")
                         async for msg in ws:
                             on_event(json.loads(msg))
@@ -168,6 +171,7 @@ def create_app(client=None, fleet=None, reports_dir=None, routes_path=None, fetc
 
     app = FastAPI(title="DroneOS patrol plugin", version="1.0", lifespan=lifespan)
     app.state.recorder, app.state.routes, app.state.on_event = rec, routes, on_event
+    app.state.listen, app.state.stop = listen, stop
 
     def who(x_droneos_operator: str | None):
         if not x_droneos_operator:
@@ -187,6 +191,11 @@ def create_app(client=None, fleet=None, reports_dir=None, routes_path=None, fetc
             raise HTTPException(422, str(e))
         if len(route) < 2:
             raise HTTPException(422, f"{drone} has no route: draw one on the map (2+ points) or pass one")
+        # Route points are metres from PX4 Home and the altitude is above it: without Home they mean nothing.
+        snap = fleet.snapshot(drone)
+        if snap is None or not (snap[2] or {}).get("valid"):
+            raise HTTPException(422, f"{drone}: PX4 Home is not known, so the route (metres from Home) can't be flown;"
+                                     " wait for Home (GPS fix) and try again")
         try:
             fence = fence_helper.fence_for(drone)
             min_alt, max_alt, def_alt = altitude_band(fence, default_cap=30.0)

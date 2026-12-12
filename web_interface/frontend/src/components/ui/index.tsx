@@ -638,7 +638,7 @@ export const Segments: React.FC<{ total: number; done: number; active?: boolean;
   </div>
 );
 
-/** Input box pairing a field with a trailing muted unit label (e.g. m AGL, m/s). */
+/** Input box pairing a field with a trailing muted unit label (e.g. m above Home, m/s). */
 export interface UnitInputProps extends Omit<React.InputHTMLAttributes<HTMLInputElement>, 'size'> {
   unit?: React.ReactNode;
   mono?: boolean;

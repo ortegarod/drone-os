@@ -46,14 +46,17 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Use bash for RUN commands
 SHELL ["/bin/bash", "-c"]
 
-# Install runtime dependencies (same as builder for now, plus pymavlink for onboard flight_spooler)
+# Install runtime dependencies (including pymavlink for onboard flight_spooler and
+# rosbridge-suite / web-video-server for docker-compose.web.yml so no container runs apt at start)
 RUN apt-get update && apt-get install -y \
     python3-colcon-common-extensions \
     python3-pip \
     ros-humble-rmw-fastrtps-cpp \
+    ros-humble-rosbridge-suite \
+    ros-humble-web-video-server \
     build-essential \
     git \
-    && pip3 install --no-cache-dir pymavlink \
+    && pip3 install --no-cache-dir pymavlink==2.4.43 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy pre-built px4_msgs from builder stage
@@ -73,6 +76,8 @@ COPY src/px4-ros2-interface-lib /root/ws_droneOS/src/px4-ros2-interface-lib
 COPY src/drone_interfaces /root/ws_droneOS/src/drone_interfaces
 COPY src/drone_core /root/ws_droneOS/src/drone_core
 COPY src/drone_patrol /root/ws_droneOS/src/drone_patrol
+COPY src/drone_landing /root/ws_droneOS/src/drone_landing
+COPY src/object_detector/lz_rules.py src/object_detector/lz_assessor.py /root/ws_droneOS/lz_assessor/
 COPY src/flight_spooler /root/ws_droneOS/src/flight_spooler
 COPY src/geofence_loader /root/ws_droneOS/src/geofence_loader
 COPY src/traffic_bridge /root/ws_droneOS/src/traffic_bridge
@@ -83,7 +88,7 @@ COPY src/traffic_bridge /root/ws_droneOS/src/traffic_bridge
 RUN . /opt/ros/humble/setup.bash && \
     . /opt/px4_install/setup.bash && \
     rm -rf build install log && \
-    colcon build --packages-select drone_interfaces px4_ros2_cpp drone_core drone_patrol flight_spooler geofence_loader traffic_bridge --cmake-args -DDRONE_CORE_GIT_SHA=${DRONE_CORE_GIT_SHA}
+    colcon build --packages-select drone_interfaces px4_ros2_cpp drone_core drone_patrol drone_landing flight_spooler geofence_loader traffic_bridge --cmake-args -DDRONE_CORE_GIT_SHA=${DRONE_CORE_GIT_SHA}
 
 # Copy and set the entrypoint
 COPY docker/prod/ros_entrypoint.sh /ros_entrypoint.sh

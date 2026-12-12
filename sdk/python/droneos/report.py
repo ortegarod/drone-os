@@ -65,7 +65,7 @@ def _latlon(p):
 
 
 def _map_svg(photos, size=360, pad=28):
-    """Top-down plot of photo positions (north up), home marked H. Empty string if none are known."""
+    """Top-down plot of photo positions (north up), PX4 Home marked H. Empty string if none are known."""
     pts = [(int(p["n"]), float(p["north"]), float(p["east"])) for p in photos
            if p.get("north") is not None and p.get("east") is not None]
     if not pts:
@@ -153,7 +153,7 @@ def render_html(report, photos_dir=None):
 
     cards = [(len(photos), "photos"), (f"{tagged}/{len(photos)}", "with GPS position"),
              (len(findings), "findings" + (f" ({major} major or urgent)" if major else "")),
-             (_duration(r) or "—", "job time"), (_num(max(alts), 0, " m") if alts else "—", "highest photo, above home")]
+             (_duration(r) or "—", "job time"), (_num(max(alts), 0, " m") if alts else "—", "highest photo, above Home")]
     h.append('<div class="overview"><div class="summary">')
     if r.get("summary"):
         h.append(f"<p>{_e(r['summary'])}</p>")
@@ -161,7 +161,7 @@ def render_html(report, photos_dir=None):
                                               for v, k in cards) + "</div></div>")
     svg = _map_svg(photos)
     if svg:
-        h.append(f'<div>{svg}<div class="muted" style="font-size:12px">Photo positions from home (H), north up.</div></div>')
+        h.append(f'<div>{svg}<div class="muted" style="font-size:12px">Photo positions from PX4 Home (H), north up.</div></div>')
     h.append("</div>")
 
     h.append("<h2>Findings</h2>")
@@ -191,7 +191,7 @@ def render_html(report, photos_dir=None):
             extra = "".join(f"<br>{_e(k)}: {_e(v)}" for k, v in p.items() if k not in _STD_PHOTO_KEYS)
             h.append(f'<figure id="photo-{n}"><img loading="lazy" src="{_img_src(n, photos_dir)}" alt="Photo {n}">'
                      f"<figcaption><b>#{n}</b> · {_when(p.get('time'), True)}<br>{where}<br>"
-                     f"{_num(p.get('altitude'), 1, ' m')} above home · heading {_num(p.get('heading'), 0, '°')}"
+                     f"{_num(p.get('altitude'), 1, ' m')} above Home · heading {_num(p.get('heading'), 0, '°')}"
                      f"{extra}</figcaption></figure>")
         h.append("</div>")
     else:

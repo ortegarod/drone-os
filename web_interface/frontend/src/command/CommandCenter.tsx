@@ -18,6 +18,8 @@ import { VideoStatus } from './CameraView';
 import { LogEntry } from './ActivityLog';
 import { FenceInfo } from './GeofenceAdmin';
 import {
+  ceilingOf,
+  fenceRadiusOf,
   PatrolStatus,
   PreflightData,
   useDroneFreshness,
@@ -26,12 +28,12 @@ import {
 import { distance, homeOf } from './geo';
 import { trafficShapes, useTraffic } from './traffic';
 import { JOBS as BUILTIN_JOBS, AppCtx, Job, JobType, Shape } from './apps/registry';
-import { loadPluginUi, PluginInfo } from './apps/external';
+import { loadPluginUi, PluginInfo } from './apps/sandbox';
 import './CommandCenter.css';
 
 interface Config {
-  geofence: { radius_m: number; max_altitude_m: number };
-  max_speed_mps: number;
+  geofence: { radius_m: number | null; max_altitude_m: number | null };   // PX4 fence pins; null when not pinned
+  max_speed_mps: number | null;
 }
 
 const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
@@ -320,6 +322,9 @@ const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
   const d: FleetDrone | undefined = fleet.drones[selected];
   const home = homeOf(d);
   const activeJob: Job | null = (selected && jobs[selected]) || null;
+  // The selected drone's live PX4 fence radius and ceiling; the release pins only when it does not report them
+  const fenceRadiusM = fenceRadiusOf(d, config?.geofence.radius_m);
+  const ceilingM = ceilingOf(d, config?.geofence.max_altitude_m);
   const patrol: PatrolStatus | null = (selected && patrols[selected]) || null;
 
   const appCtx: AppCtx = useMemo(
@@ -340,15 +345,22 @@ const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
         draw: () => {},
       },
       api,
-      geofenceRadius: config?.geofence.radius_m ?? null,
+      geofenceRadius: fenceRadiusM,
     }),
-    [selected, d, home, operator, busy, run, patrol, activeJob, config]
+    [selected, d, home, operator, busy, run, patrol, activeJob, fenceRadiusM]
   );
+
+  // The active job's plugin UI runs in a hidden frame that reports its overlay(ctx)
+  const activeJobPlugin = activeJob ? JOBS.find(j => j.id === activeJob.plugin) || null : null;
+  const [frameOverlay, setFrameOverlay] = useState<{ key: string; shapes: Shape[] }>({ key: '', shapes: [] });
+  const overlayKey = activeJobPlugin ? `${activeJobPlugin.id}|${selected}` : '';
+  const onFrameOverlay = useCallback((shapes: Shape[]) => setFrameOverlay({ key: overlayKey, shapes }), [overlayKey]);
 
   // Overlays for Fleet & Fly maps (active job route, object detections, ADS-B traffic)
   const liveOverlays = useMemo<Shape[]>(() => {
-    const activeJobPlugin = activeJob ? JOBS.find(j => j.id === activeJob.plugin) : null;
-    const jobShapes = (activeJobPlugin?.overlay && activeJobPlugin.overlay(appCtx)) || [];
+    const jobShapes = activeJobPlugin?.overlay
+      ? activeJobPlugin.overlay(appCtx) || []
+      : frameOverlay.key === overlayKey ? frameOverlay.shapes : [];
 
     const DET_COLOR: Record<string, string> = {
       person: 'var(--status-danger-solid)',
@@ -366,11 +378,11 @@ const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
         label: `${t.label} ${Math.round(t.score * 100)}%, seen ${t.seen}x (${selected})`,
       }));
 
-    const aHor = Number((d as any)?.capabilities?.px4_params?.NAV_TRAFF_A_HOR) || 500;
+    const aHor = Number((d as any)?.capabilities?.px4_params?.NAV_TRAFF_A_HOR) || 610;
     const airShapes = trafficShapes(traffic.snap, home, selected, d?.position, !!d?.armed, aHor);
 
     return [...jobShapes, ...seen, ...airShapes];
-  }, [JOBS, activeJob, appCtx, d, traffic.snap, home, selected]);
+  }, [activeJobPlugin, frameOverlay, overlayKey, appCtx, d, traffic.snap, home, selected]);
 
   const dronePositions = useMemo(
     () =>
@@ -396,8 +408,10 @@ const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
     [tab, param, navigate]
   );
 
+  const JobBackground = activeJobPlugin?.Background;
   return (
     <>
+      {JobBackground && <JobBackground key={overlayKey} ctx={appCtx} onOverlay={onFrameOverlay} />}
       <AppShell
         operator={operator}
         role={role}
@@ -423,7 +437,7 @@ const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
             preflightByDrone={preflightByDrone}
             videoByDrone={videoByDrone}
             fenceInfo={fenceInfo}
-            geofenceRadiusM={config?.geofence.radius_m ?? null}
+            geofenceRadiusM={fenceRadiusM}
             overlays={liveOverlays}
             flownTracks={flownTracks}
             log={log}
@@ -443,8 +457,9 @@ const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
             plugins={pluginList}
             externalJobs={external}
             fenceInfo={fenceInfo}
-            geofenceRadiusM={config?.geofence.radius_m ?? null}
-            maxAltitudeConfigM={config?.geofence.max_altitude_m ?? null}
+            geofenceRadiusM={fenceRadiusM}
+            maxAltitudeConfigM={ceilingM}
+            maxSpeedMps={config?.max_speed_mps ?? null}
             busy={busy}
             appCtx={appCtx}
             plannedMission={plannedMission}
@@ -464,7 +479,7 @@ const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
             onRefreshPreflight={refreshPreflight}
             fenceInfo={fenceInfo}
             onRefreshFence={loadFence}
-            geofenceRadiusM={config?.geofence.radius_m ?? null}
+            geofenceRadiusM={fenceRadiusM}
             plannedMission={plannedMission}
             busy={busy}
             run={run}
@@ -489,7 +504,8 @@ const CommandCenter: React.FC<{ operator: string }> = ({ operator }) => {
             videoByDrone={videoByDrone}
             onVideoStatusChange={handleVideoStatus}
             fenceInfo={fenceInfo}
-            geofenceRadiusM={config?.geofence.radius_m ?? null}
+            geofenceRadiusM={fenceRadiusM}
+            ceilingM={ceilingM}
             overlays={liveOverlays}
             flownTracks={flownTracks}
             unackAlerts={unacknowledged}

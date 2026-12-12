@@ -2,7 +2,7 @@
 // Installing returns the plugin's own operator token once; the plugin's service needs it.
 import React, { useState } from 'react';
 import { api } from '../api/fleet';
-import type { PluginInfo } from './apps/external';
+import type { PluginInfo } from './apps/sandbox';
 import { Badge, Button, EmptyState, Section } from '../components/ui';
 
 const EXAMPLE = `{

@@ -18,7 +18,14 @@ class FakeFleet:
         self.status = {}
 
     def snapshot(self, name):
-        return (dict(self.states[name]), True, 0.0) if name in self.states else None
+        """(raw DroneState, online, the API's "home"). Home is at the EKF origin unless a test sets one;
+        height_above_home follows local_z like drone_core's."""
+        if name not in self.states:
+            return None
+        st = {"home_valid": True, "home_x": 0.0, "home_y": 0.0, "home_z": 0.0, **self.states[name]}
+        if st["home_valid"] and isinstance(st.get("local_z"), (int, float)):
+            st["height_above_home"] = st["home_z"] - st["local_z"]
+        return st, True, {"valid": bool(st["home_valid"])}
 
     def mission_status(self, name):
         return dict(self.status)

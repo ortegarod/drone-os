@@ -1,0 +1,11 @@
+# DroneOS sim (config/sim/README.md). Installed by config/sim/install.sh; instance = SIM_NAME-N (drone N).
+[Unit]
+Description=DroneOS sim PX4 Home publisher (%i)
+
+[Service]
+ExecStart=@SIM_DIR@/scripts/run.sh home %i
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

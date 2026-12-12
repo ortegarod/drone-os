@@ -44,23 +44,86 @@ The exact integration details depend on your platform, but the architecture stay
 
 ## Prerequisites
 
-Before deploying DroneOS on the companion computer, verify:
+Before deploying DroneOS on the companion computer, you need:
 
-1. **Pixhawk Flight Controller (PX4 v1.15.4)** wired from `TELEM2` to the Raspberry Pi 5 (via FTDI USB-to-serial adapter or UART).
-2. **PX4 uXRCE-DDS Parameters** (set once in QGroundControl, then reboot the Pixhawk):
-   ```ini
-   MAV_1_CONFIG = 0          # Disable MAVLink on TELEM2
-   UXRCE_DDS_CFG = 102       # Enable uXRCE-DDS client on TELEM2
-   SER_TEL2_BAUD = 921600    # Match MicroXRCEAgent baud rate
-   ```
-3. **Raspberry Pi 5 (Ubuntu 22.04+)** with Docker, Docker Compose, and VPN connected.
-4. **Serial permissions and udev symlink** on the Raspberry Pi:
-   ```bash
-   sudo usermod -a -G tty,dialout $USER
-   echo 'SUBSYSTEM=="tty", ATTRS{idVendor}=="26ac", ATTRS{idProduct}=="0011", SYMLINK+="pixhawk-telem2"' | sudo tee /etc/udev/rules.d/99-pixhawk.rules
-   sudo udevadm control --reload-rules && sudo udevadm trigger
-   ls -l /dev/pixhawk-telem2
-   ```
+1. **Pixhawk flight controller running PX4 v1.15.4** (the X500 v2 kit ships a Pixhawk 6C).
+2. **Raspberry Pi 5 (Ubuntu 22.04+)** with Docker, Docker Compose and the VPN connected.
+3. **Two serial links** from the Pixhawk to the Pi, wired as below.
+4. **Serial permissions** on the Pi: `sudo usermod -a -G dialout $USER`, then log out and back in.
+
+## Wiring the PX4 Links
+
+DroneOS talks to PX4 over two protocols, and PX4 runs one service per serial port, so each gets its own UART. This is the layout the PX4 companion-computer guide describes, with MAVLink on TELEM1:
+
+| Pixhawk port | Service | Baud | Companion device | Used by |
+|---|---|---|---|---|
+| `TELEM2` | uXRCE-DDS client | 921600 | `/dev/px4-dds` | `micro_agent` (all `/fmu/*` topics: drone_core, PATROL) |
+| `TELEM1` | MAVLink, Onboard mode, RTS/CTS | 921600 | `/dev/px4-mavlink` | `mavlink_router`: PX4 Home, traffic (DAA) to PX4, geofence/rally/param writes, the live-param probe, flight log download |
+| `TELEM3` | MAVLink, Normal mode | 57600 | — | ground telemetry radio, if one is fitted |
+| `USB` | MAVLink | — | `/dev/px4-usb` | **bench only**: QGroundControl, parameters, firmware |
+
+Wire `TELEM1` and `TELEM2` with all five signals: TX, RX, CTS, RTS and GND (TX to the adapter's RX and back, RTS to CTS and back). The Pixhawk 6C has RTS/CTS on `TELEM1` and `TELEM2` but not on `TELEM3`, which is why the radio moves there: a 57600 radio link doesn't need flow control, while the 921600 companion links do. See the [Holybro Pixhawk 6C ports page](https://docs.holybro.com/autopilot/pixhawk-6c/pixhawk-6c-ports) for the JST-GH pinouts.
+
+On the companion side either of these works:
+
+- **USB-UART adapters with RTS/CTS** (for example FTDI FT232R/FT232H boards with 3.3 V logic), one per link. FTDI adapters have unique serial numbers, so they can be matched by serial instead of by USB port.
+- **Raspberry Pi 5 GPIO UARTs** with RTS/CTS, enabled with the `uartN-pi5` overlays and their `ctsrts` option in `/boot/firmware/config.txt` (for example `dtoverlay=uart2-pi5,ctsrts` and `dtoverlay=uart3-pi5,ctsrts`, which appear as `/dev/ttyAMA2` and `/dev/ttyAMA3`). Check the pin numbers in `/boot/firmware/overlays/README` on your image and make sure the pins aren't used by another overlay.
+
+Both links are 3.3 V logic. If you only have adapters without RTS/CTS, the hub can run without flow control (`PX4_MAVLINK_FLOW=` below), but expect lost bytes during flight log downloads at 921600.
+
+## PX4 Parameters
+
+Load [`config/px4/x500_companion.params`](https://github.com/ortegarod/drone-os/blob/main/config/px4/x500_companion.params) in QGroundControl over USB (*Vehicle Setup > Parameters > Tools > Load from file*) and reboot the flight controller. It sets:
+
+```ini
+UXRCE_DDS_CFG   = 102     # uXRCE-DDS client on TELEM2
+SER_TEL2_BAUD   = 921600
+UXRCE_DDS_PTCFG = 1       # PX4's DDS participant on the companion is localhost-only
+MAV_1_CONFIG    = 0       # no MAVLink on TELEM2 (PX4 default)
+MAV_0_CONFIG    = 101     # MAVLink instance 0 on TELEM1, for the companion
+MAV_0_MODE      = 2       # Onboard: the same stream set as the simulator's companion link
+SER_TEL1_BAUD   = 921600
+MAV_0_RATE      = 0       # streams get baud/20 = 46080 B/s; the rest is left for log download
+MAV_0_FORWARD   = 0       # companion traffic is not forwarded to the radio
+MAV_0_FLOW_CTRL = 2       # auto: on while RTS/CTS work (check it stays on, see the bench checklist)
+MAV_2_CONFIG    = 103     # radio on TELEM3 (harmless if no radio is fitted)
+MAV_2_MODE      = 0
+MAV_2_RATE      = 1200
+SER_TEL3_BAUD   = 57600
+CBRK_USB_CHK    = 0       # PX4 refuses to arm with USB plugged in
+```
+
+`UXRCE_DDS_PTCFG` and `CBRK_USB_CHK` are also pinned in `config/bvlos_release.json`, so the preflight check fails if they are not set. The port parameters exist only on the flight controller, so they are checked by hand in the bench checklist below.
+
+### USB is for the bench only
+
+PX4 treats a USB connection in flight as unsafe: with `CBRK_USB_CHK = 0` it refuses to arm while USB is attached ("Flying with USB is not safe"). Use USB for QGroundControl, parameters and firmware on the bench, then unplug it. Nothing in the DroneOS containers uses `/dev/px4-usb`.
+
+## Device Names (udev)
+
+The containers use fixed names, `/dev/px4-dds` and `/dev/px4-mavlink`. Create them with the script in the repo, after cloning (step 1 below):
+
+```bash
+# List the serial devices; plug the adapters in one at a time to see which is which
+scripts/hw/write_udev_rules.sh
+# Write /etc/udev/rules.d/99-droneos-px4.rules and reload udev
+sudo scripts/hw/write_udev_rules.sh --dds /dev/ttyUSB0 --mavlink /dev/ttyUSB1
+#   add --match serial to match FTDI adapters by serial number instead of USB port
+#   Pi GPIO UARTs: --dds /dev/ttyAMA2 --mavlink /dev/ttyAMA3
+ls -l /dev/px4-dds /dev/px4-mavlink /dev/px4-usb
+```
+
+The rules file in the repo is [`config/udev/99-droneos-px4.rules`](https://github.com/ortegarod/drone-os/blob/main/config/udev/99-droneos-px4.rules); the script adds this unit's two UARTs to it. It also offers to remove rule files for the older `/dev/pixhawk-*` names.
+
+If your devices have other names, set them in `docker/prod/.env` instead:
+
+```ini
+PX4_DDS_DEV=/dev/px4-dds
+PX4_DDS_BAUD=921600
+PX4_MAVLINK_DEV=/dev/px4-mavlink
+PX4_MAVLINK_BAUD=921600
+PX4_MAVLINK_FLOW=rtscts   # empty = no hardware flow control
+```
 
 ## 1. Clone DroneOS on the Companion Computer
 
@@ -86,7 +149,7 @@ DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose -f docker/pro
 DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose -f docker/prod/docker-compose.yml up -d camera_service
 ```
 
-After the images are built, start services (keep `DRONE_CORE_GIT_SHA` exported or in `docker/prod/.env` alongside `DISCOVERY_SERVER`):
+After the images are built, start services (keep `DRONE_CORE_GIT_SHA` exported or in `docker/prod/.env`):
 
 ```bash
 DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose -f docker/prod/docker-compose.yml -f docker/prod/docker-compose.web.yml up -d
@@ -94,10 +157,11 @@ DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose -f docker/pro
 
 ## 3. Verify Onboard Connection
 
-Check that `micro_agent` is receiving uORB topics over `/dev/pixhawk-telem2`, `drone_core` registered the `/drone1/*` services, and `patrol_node` shows `registered 'PATROL'` with PX4 (required for autonomous missions):
+Check that `micro_agent` has a session with PX4 over `/dev/px4-dds`, `mavlink_router_service` reports `PX4 link ok` for `/dev/px4-mavlink`, `drone_core` registered the `/drone1/*` services, and `patrol_node` shows `registered 'PATROL'` with PX4 (required for autonomous missions):
 
 ```bash
 docker logs --tail 30 micro_agent_service
+docker logs --tail 5 mavlink_router_service
 docker logs --tail 30 drone_core_node
 docker logs --tail 20 patrol_node
 ```
@@ -123,6 +187,29 @@ droneos land drone1
     PX4 reference wiring for the X500 power module, ESCs, and Pixhawk controller. Source: <a href="https://docs.px4.io/main/en/frames_multicopter/holybro_x500v2_pixhawk6c#power">PX4 User Guide</a>, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>.
   </figcaption>
 </figure>
+
+## Bench Qualification Checklist
+
+Run this once per airframe, and again after rewiring or a PX4 upgrade. Props off, battery or bench supply connected, GPS lock for the log steps (PX4 dates its logs from GPS time). Record the measured values in the table at the end.
+
+1. **Wiring.** `TELEM2` and `TELEM1` each wired with TX, RX, CTS, RTS and GND to their adapter or Pi UART; the radio, if any, on `TELEM3`. Photograph the connectors.
+2. **Device names.** Run `scripts/hw/write_udev_rules.sh` as above. `ls -l /dev/px4-dds /dev/px4-mavlink` resolve. Unplug and replug both adapters: the names come back the same.
+3. **Parameters.** Load `config/px4/x500_companion.params` over USB and reboot. In QGroundControl check `MAV_0_CONFIG=101`, `MAV_0_MODE=2`, `SER_TEL1_BAUD=921600`, `UXRCE_DDS_CFG=102`, `SER_TEL2_BAUD=921600`, `UXRCE_DDS_PTCFG=1`, `CBRK_USB_CHK=0`. **Unplug USB.**
+4. **DDS link.** Start the stack. `docker logs micro_agent_service` shows the session established. In the MAVLink console (QGroundControl over the radio), `uxrce_dds_client status` shows the agent connected with few or no errors after 10 minutes. From the `rosbridge_server_prod` container, `ros2 topic hz /fmu/out/vehicle_odometry` stays steady for 10 minutes.
+5. **MAVLink link.** In the MAVLink console, `mavlink status` lists the `TELEM1` instance in Onboard mode with a 46080 B/s rate, **flow control on**, and no transmit errors after 10 minutes. `docker logs mavlink_router_service` shows `PX4 link ok` every 10 s. `mavlink_rx_age_s` in `/drone1/capabilities` stays under 1.5 s. Home becomes valid after GPS lock.
+6. **USB check.** With USB plugged in, arming is refused with "Flying with USB is not safe". With USB unplugged, arming works.
+7. **Flight log download.** Arm for 5 minutes (props off), then disarm. The flight record shows `px4_ulog_status` `pending` until the download finishes, then `ok`. Record `px4_ulog_size`, `px4_ulog_download_s` and `px4_ulog_rate_Bps`. Expect roughly 10-15 MB in 2.5-5 minutes at 921600 (about 50-70 kB/s of log data). Pull the same log from the SD card or with QGroundControl's log download and check its SHA-256 equals `px4_ulog_sha256`. If the measured rate is far below 45 kB/s, check flow control (step 5) before anything else.
+8. **Cable pull.** Disarmed, pull the `TELEM1` connector: within 5 s the preflight check fails with "PX4 MAVLink link stale" and Home goes invalid; plug it back in and both clear within 10 s. Pull the `TELEM2` connector: drone_core reports the PX4 link stale and QGroundControl (over the radio) shows the datalink lost.
+9. **Power cycle.** Reboot the Pi and the flight controller, in either order, three times. Both links come back without manual steps.
+10. **DDS stays on the drone.** On the Pi, `ss -ulpn | grep -E ':7[4-9][0-9]{2}\b'` shows DDS sockets only on `127.0.0.1` (and the `239.255.0.1` multicast group), none on `0.0.0.0`. `sudo timeout 120 tcpdump -ni <interface> 'udp and portrange 7400-7700'` captures 0 packets on Wi-Fi, cellular and VPN interfaces while the stack runs.
+11. **Faster TELEM1 (optional).** Repeat step 7 at `SER_TEL1_BAUD=1500000` and `3000000` and keep the higher rate only if `mavlink status` shows no errors for 30 minutes.
+
+| Measured | Value |
+|---|---|
+| Log size for 5 min armed | _to be measured_ |
+| Download time / rate at 921600 | _to be measured_ |
+| `uxrce_dds_client status` errors after 10 min | _to be measured_ |
+| TELEM1 `mavlink status` tx errors after 10 min | _to be measured_ |
 
 ## How It Differs From Simulation
 

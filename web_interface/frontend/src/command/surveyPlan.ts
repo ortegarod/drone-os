@@ -202,7 +202,11 @@ export function checkPointsAgainstFence(
     };
   }
 
-  const maxR = radiusFallbackM ? radiusFallbackM - 5 : 290;
+  // PX4's live horizontal limit (GF_MAX_HOR_DIST) minus a margin; no limit when PX4 has none or does not report it
+  if (!radiusFallbackM || radiusFallbackM <= 0) {
+    return { ok: true, state: 'ok', label: 'No PX4 distance limit', marginM: null };
+  }
+  const maxR = radiusFallbackM - 5;
   let minMargin = Infinity;
   for (const pt of pointsNE) {
     const d = Math.hypot(pt[0], pt[1]);

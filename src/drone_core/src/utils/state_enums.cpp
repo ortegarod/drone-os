@@ -32,11 +32,8 @@ std::string nav_state_enum_to_string(NavState state) {
 std::string landing_state_enum_to_string(LandingState state) {
     switch (state) {
         case LandingState::AIRBORNE: return "AIRBORNE";
-        case LandingState::GROUND_CONTACT: return "GROUND_CONTACT";
         case LandingState::ON_GROUND: return "ON_GROUND";
-        case LandingState::MAYBE_LANDED: return "MAYBE_LANDED";
         case LandingState::LANDED: return "LANDED";
-        case LandingState::FREEFALL: return "FREEFALL";
         case LandingState::UNKNOWN: // Fall through
         default: return "UNKNOWN";
     }

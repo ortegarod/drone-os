@@ -37,15 +37,12 @@ On real hardware, the responsibilities are split across devices. The drone carri
 ### On the drone
 
 - **Companion computer** — Raspberry Pi 5 (recommended) with Ubuntu Server. Runs DroneOS services in Docker
-- **Flight controller** — Pixhawk (or compatible) running PX4, connected to the companion computer via Serial/USB
+- **Flight controller** — Pixhawk (or compatible) running PX4, connected to the companion computer by two serial links: `TELEM2` for uXRCE-DDS and `TELEM1` for MAVLink, both at 921600 with RTS/CTS. USB is for the bench only
+- **Two UARTs on the companion** — USB-UART adapters with RTS/CTS (for example FTDI-based) or the Raspberry Pi 5 GPIO UARTs
 - **Mesh VPN** — Installed on the companion computer for remote access over 4G/VPN
 - **Serial access** — `sudo usermod -a -G dialout $USER` (reboot after)
-- **udev rule** for stable device naming:
-
-```bash
-# /etc/udev/rules.d/99-pixhawk.rules
-SUBSYSTEM=="tty", ATTRS{idVendor}=="26ac", ATTRS{idProduct}=="0011", SYMLINK+="pixhawk-telem2"
-```
+- **udev rules** for stable device names (`/dev/px4-dds`, `/dev/px4-mavlink`, `/dev/px4-usb`), written by `scripts/hw/write_udev_rules.sh` from `config/udev/99-droneos-px4.rules`
+- **PX4 parameters** from `config/px4/x500_companion.params`, loaded once in QGroundControl
 
 ### On your machine
 

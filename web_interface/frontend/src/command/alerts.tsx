@@ -2,9 +2,19 @@
 // Wires real ADS-B traffic alerts + client-side derived alerts (telemetry/link stale,
 // GPS degraded, battery low/reserve, geofence breach/sync, video lost, Remote ID, rejected commands).
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { command, FleetSnapshot } from '../api/fleet';
+import { command, FleetSnapshot, LandingCheck, landingCheck } from '../api/fleet';
 import { Button, EmptyState, Glass, Icons, Section, SemanticState, StatusBadge } from '../components/ui';
-import { DroneFreshness, DroneReadiness, fmt, PreflightData, reasonText } from './status';
+import {
+  batteryLevel,
+  batteryThresholdsText,
+  batteryWhy,
+  DroneFreshness,
+  DroneReadiness,
+  fmt,
+  PreflightData,
+  px4Failsafe,
+  reasonText,
+} from './status';
 import { TrafficSnap, LogEvent } from './traffic';
 import { FenceInfo } from './GeofenceAdmin';
 import { insidePolygon } from './geo';
@@ -22,7 +32,9 @@ export interface AlertItem {
   /** What the drone will do if nobody acts ("—" when the API does not provide it). */
   whatNext: string;
   rawDetails?: string;
-  actions: Array<'return_home' | 'hold' | 'descend_floor'>;
+  actions: Array<'return_home' | 'hold' | 'descend_floor' | 'lz_land_now' | 'lz_divert' | 'lz_cancel_check'>;
+  /** Pads the pilot can divert the onboard landing check to (lz_divert). */
+  divertPads?: Array<{ id: string; name: string }>;
 }
 
 export interface AlertAck {
@@ -52,9 +64,39 @@ function chime(severity: 'crit' | 'warn') {
   }
 }
 
-// Entries the Fleet API / PX4 / traffic monitor log on their own are events, not refused pilot commands.
+// Entries the Fleet API / PX4 / onboard drone_core / traffic monitor log on their own are events, not refused pilot commands.
 function isSystemOperator(op?: string): boolean {
-  return op === 'px4' || op === 'fleet-api' || op === 'traffic';
+  return op === 'px4' || op === 'fleet-api' || op === 'traffic' || op === 'drone_core' || op === 'onboard' ||
+    op === 'landing-check';
+}
+
+const LZ_STATE_TEXT: Record<string, string> = {
+  STANDOFF: 'flying to the look point',
+  LOOK: 'looking for people and vehicles',
+  RETURN: 'returning over the spot to land',
+  DIVERT: 'diverting',
+  HOLDING: 'holding: no clear landing spot',
+  LANDING: 'landing',
+};
+
+/** Headline of the running onboard landing check, e.g. "Landing check · Home: looking for people and vehicles". */
+export function landingCheckHeadline(lz: LandingCheck): string {
+  const what = LZ_STATE_TEXT[lz.state] || lz.state.toLowerCase();
+  return `Landing check${lz.pad_name ? ` · ${lz.pad_name}` : ''}: ${what}`;
+}
+
+/** What the drone does by itself next (it never needs the ground link for it). */
+export function landingCheckNext(lz: LandingCheck): string {
+  switch (lz.state) {
+    case 'HOLDING':
+      return 'keeps holding above the spot until the pilot acts or a PX4 battery failsafe ends it';
+    case 'DIVERT':
+      return 'checks the next spot from its look point, then lands there if clear';
+    case 'LANDING':
+      return 'lands';
+    default:
+      return 'lands if the spot is clear, diverts to the next clear spot if not';
+  }
 }
 
 type SystemAlert = { severity: 'crit' | 'warn'; headline: string; whatNext?: string; actions?: AlertItem['actions'] };
@@ -70,14 +112,38 @@ export function systemEventAlert(entry: LogEntry): SystemAlert | null {
         whatNext: 'PX4 falls back to its GPS-loss failsafe if the position estimate is lost.',
         actions: ['return_home', 'hold'],
       };
-    case 'traffic_alert':
-      return null; // live conflict from GET /traffic already raises the alert
-    case 'traffic_avoidance_triggered':
-      if (!entry.ok) return null; // paired traffic_avoidance_failed entry raises the alert
+    case 'onboard_check_lost':
+      // PX4 dropped the onboard DAA arming check / PATROL / LZ_CHECK; the drone registers them again once disarmed
       return {
         severity: 'crit',
-        headline: 'Autonomous traffic avoidance triggered',
+        headline: 'Onboard safety check dropped by PX4',
+        whatNext: entry.message?.trim() || undefined,
+        actions: ['return_home', 'hold'],
+      };
+    case 'traffic_alert':
+      return null; // live conflict from GET /traffic already raises the alert
+    case 'traffic_avoidance_triggered': {
+      if (!entry.ok) return null; // paired traffic_avoidance_failed entry raises the alert
+      const act = typeof a.action === 'string' && a.action ? ` · ${a.action}` : '';
+      return {
+        severity: 'crit',
+        headline: `Autonomous traffic avoidance triggered${act}`,
         actions: ['hold', 'return_home'],
+      };
+    }
+    case 'traffic_avoidance_escalating':
+      return {
+        severity: 'warn',
+        headline: `Traffic avoidance escalating${a.action ? ` (${a.action} refused)` : ''}`,
+        whatNext: entry.message?.trim() || undefined,
+        actions: ['hold', 'return_home'],
+      };
+    case 'traffic_avoidance_alert':
+      return {
+        severity: 'crit',
+        headline: 'Traffic surveillance degraded',
+        whatNext: entry.message?.trim() || undefined,
+        actions: ['return_home', 'hold'],
       };
     case 'traffic_avoidance_failed':
       return {
@@ -100,6 +166,10 @@ export function systemEventAlert(entry: LogEntry): SystemAlert | null {
       };
     }
     case 'landing_zone_check':
+      if (a.landing_zone === 'not_checked' && entry.operator === 'landing-check') {
+        // the onboard check could not look (no detector output, pad never in view, no look point): it lands anyway
+        return { severity: 'warn', headline: 'Landing without a landing-spot check', whatNext: 'lands anyway' };
+      }
       if (a.landing_zone === 'not_checked') {
         const reasons = Array.isArray(a.reasons)
           ? a.reasons.filter(Boolean).map((r: unknown) => reasonText(String(r)))
@@ -186,6 +256,20 @@ export function useAlerts({
           const id = `traffic:${drone}:${c.icao}:${c.tier}`;
           const st = stampFor(id);
           const sev: 'crit' | 'warn' = c.tier === 'warning' ? 'crit' : 'warn';
+          const datumLabel = c.alt_datum === 'pressure' ? 'pressure' : c.alt_datum === 'hae' ? 'HAE' : 'datum unknown';
+          const relAltPart =
+            c.rel_alt_m != null && Number.isFinite(c.rel_alt_m) && c.alt_datum && c.alt_datum !== 'unknown'
+              ? `${c.rel_alt_m >= 0 ? '+' : ''}${Math.round(c.rel_alt_m)} m rel alt (${datumLabel})`
+              : c.rel_alt_m != null && Number.isFinite(c.rel_alt_m) && !c.alt_datum
+              ? `${c.rel_alt_m >= 0 ? '+' : ''}${Math.round(c.rel_alt_m)} m rel alt`
+              : 'co-altitude (datum unknown)';
+          const lowc = c.time_to_loss_of_wc_s ?? c.ttc_s;
+          const lowcPart =
+            lowc != null && Number.isFinite(lowc) ? ` · ${Math.round(lowc)} s to well-clear loss` : '';
+          const cpaPart =
+            c.t_cpa_s != null && Number.isFinite(c.t_cpa_s) && c.t_cpa_s > 0
+              ? ` · ${Math.round(c.t_cpa_s)} s to CPA`
+              : '';
           out.push({
             id,
             severity: sev,
@@ -193,7 +277,7 @@ export function useAlerts({
             timeIso: st.iso,
             createdAtMs: st.ms,
             headline: `${c.tier === 'warning' ? 'Traffic warning' : 'Traffic advisory'} · ${c.callsign || c.icao}`,
-            cause: `${Math.round(c.range_m)} m away · ${c.rel_alt_m >= 0 ? '+' : ''}${Math.round(c.rel_alt_m)} m rel alt${c.ttc_s != null ? ` · ${Math.round(c.ttc_s)} s to CPA` : ''}`,
+            cause: `${Math.round(c.range_m)} m away · ${relAltPart}${lowcPart}${cpaPart}`,
             whatNext: '—',
             rawDetails: JSON.stringify(c, null, 2),
             actions: ['hold', 'descend_floor', 'return_home'],
@@ -242,17 +326,24 @@ export function useAlerts({
         e.command === 'traffic_avoidance_triggered' &&
         rawOk !== false &&
         e.args?.result !== 'failed' &&
+        e.args?.result !== 'rejected' &&
+        e.args?.result !== 'no_ack' &&
+        e.args?.result !== 'not_sent' &&
         e.args?.action !== 'NONE'
       ) {
         const id = `event:${e.drone}:${e.command}:${e.time}`;
         const st = stampFor(id, e.time);
+        const actName = typeof e.args?.action === 'string' && e.args.action ? ` · ${e.args.action}` : '';
+        const datumRaw = typeof e.args?.alt_datum === 'string' ? e.args.alt_datum : '';
+        const datumPart =
+          datumRaw && datumRaw !== 'unknown' ? ` · ${datumRaw === 'hae' ? 'HAE' : datumRaw}` : '';
         out.push({
           id,
           severity: 'crit',
           drone: e.drone,
           timeIso: st.iso,
           createdAtMs: st.ms,
-          headline: 'Autonomous traffic avoidance triggered',
+          headline: `Autonomous traffic avoidance triggered${actName}${datumPart}`,
           cause: e.message || e.command,
           whatNext: '—',
           rawDetails: JSON.stringify(e, null, 2),
@@ -267,6 +358,25 @@ export function useAlerts({
       if (!d) return;
       const fr = freshness[name];
 
+      const lz = d.landing_check;
+      if (lz?.active) {
+        const id = `lz:${name}`;
+        const st = stampFor(id);
+        out.push({
+          id,
+          severity: lz.alert ? 'crit' : 'warn',
+          drone: name,
+          timeIso: st.iso,
+          createdAtMs: st.ms,
+          headline: landingCheckHeadline(lz),
+          cause: lz.message || 'Onboard landing-spot check running',
+          whatNext: landingCheckNext(lz),
+          rawDetails: JSON.stringify(lz, null, 2),
+          actions: ['lz_land_now', 'lz_divert', 'lz_cancel_check'],
+          divertPads: (lz.pads || []).filter(p => p.id !== lz.pad_id),
+        });
+      }
+
       if (d.failsafe && (d.failsafe_reasons || []).includes('gcs_connection_lost')) {
         const id = `link-fs:${name}`;
         const st = stampFor(id);
@@ -278,7 +388,7 @@ export function useAlerts({
           createdAtMs: st.ms,
           headline: 'Ground control link lost (PX4 failsafe)',
           cause: 'PX4 asserted gcs_connection_lost failsafe.',
-          whatNext: '—',
+          whatNext: px4Failsafe(d, 'link_loss').text,
           rawDetails: JSON.stringify({ failsafe_reasons: d.failsafe_reasons }, null, 2),
           actions: ['return_home', 'hold'],
         });
@@ -302,8 +412,9 @@ export function useAlerts({
 
       if (d.online) {
         const pct = d.battery.percent;
-        const batCrit = d.battery.low_remaining_time || (d.battery.warning && d.battery.warning !== 'NONE') || (pct != null && pct <= 20);
-        const batWarn = !batCrit && pct != null && pct <= 35;
+        const batLevel = batteryLevel(d);
+        const batCrit = batLevel === 'crit';
+        const batWarn = batLevel === 'warn';
         if (batCrit || batWarn) {
           const id = `battery:${name}:${batCrit ? 'crit' : 'warn'}`;
           const st = stampFor(id);
@@ -314,8 +425,8 @@ export function useAlerts({
             timeIso: st.iso,
             createdAtMs: st.ms,
             headline: batCrit ? `Battery critical (${fmt(pct, 0)}%)` : `Battery low (${fmt(pct, 0)}%)`,
-            cause: `Battery ${fmt(pct, 0)}%${d.battery.voltage != null ? ` (${d.battery.voltage.toFixed(1)} V)` : ''}${d.battery.warning && d.battery.warning !== 'NONE' ? ` · PX4 warning: ${d.battery.warning}` : ''}`,
-            whatNext: '—',
+            cause: `Battery ${fmt(pct, 0)}%${d.battery.voltage != null ? ` (${d.battery.voltage.toFixed(1)} V)` : ''} · ${batteryWhy(d)} · ${batteryThresholdsText(d)}`,
+            whatNext: px4Failsafe(d, 'low_battery').text,
             rawDetails: JSON.stringify(d.battery, null, 2),
             actions: d.armed ? ['return_home', 'hold'] : [],
           });
@@ -367,7 +478,7 @@ export function useAlerts({
             cause: fenceBreached
               ? `PX4 reported ${(d.failsafe_reasons || []).filter(r => r.includes('geofence')).map(reasonText).join(', ')}`
               : 'GPS position is outside the configured geofence boundary.',
-            whatNext: '—',
+            whatNext: px4Failsafe(d, 'geofence').text,
             actions: ['return_home', 'hold'],
           });
         }
@@ -557,9 +668,11 @@ export const AlertCard: React.FC<AlertCardProps> = ({
     }
   };
 
+  const lzActions = canAct && alert.actions.includes('lz_land_now');
   const hasQuickActions =
     canAct &&
-    (alert.actions.includes('return_home') ||
+    (lzActions ||
+      alert.actions.includes('return_home') ||
       alert.actions.includes('hold') ||
       (alert.actions.includes('descend_floor') && floorM > 0 && dronePos?.north != null && dronePos?.east != null));
 
@@ -616,6 +729,38 @@ export const AlertCard: React.FC<AlertCardProps> = ({
 
       {(hasQuickActions || (!compact && alert.rawDetails)) && (
         <div className="v1-alert-actions">
+          {lzActions && (
+            <Button
+              size="sm"
+              variant="accent"
+              data-testid="lz-land-now"
+              title="Land where the drone is now, without the landing-spot check"
+              onClick={() => execAction('Land now', () => landingCheck(alert.drone, 'land_now'))}
+            >
+              Land now
+            </Button>
+          )}
+          {lzActions && alert.actions.includes('lz_divert') &&
+            (alert.divertPads || []).map(p => (
+              <Button
+                key={p.id}
+                size="sm"
+                data-testid={`lz-divert-${p.id}`}
+                onClick={() => execAction(`Divert to ${p.name}`, () => landingCheck(alert.drone, 'divert_to', p.id))}
+              >
+                Divert to {p.name}
+              </Button>
+            ))}
+          {lzActions && alert.actions.includes('lz_cancel_check') && (
+            <Button
+              size="sm"
+              data-testid="lz-cancel"
+              title="Stop the landing-spot check and hold where the drone is"
+              onClick={() => execAction('Cancel check', () => landingCheck(alert.drone, 'cancel_check'))}
+            >
+              Cancel check (Hold)
+            </Button>
+          )}
           {canAct && alert.actions.includes('return_home') && (
             <Button
               size="sm"

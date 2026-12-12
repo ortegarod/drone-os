@@ -25,19 +25,28 @@ import struct
 import threading
 import time
 
-# Wire contract: 32 safety-critical params (covers every key pinned in config/bvlos_release.json).
+# Wire contract: 47 safety-critical params (covers every key pinned in config/bvlos_release.json, plus the
+# values drone_core, fleet_api and the Command Center use instead of their own constants).
 CONTRACT_PARAMS = (
     "NAV_DLL_ACT", "COM_DL_LOSS_T", "COM_FAIL_ACT_T", "COM_OBL_RC_ACT", "COM_LOW_BAT_ACT",
     "GF_ACTION", "GF_MAX_HOR_DIST", "GF_MAX_VER_DIST", "GF_PREDICT", "RTL_TYPE", "RTL_RETURN_ALT",
-    "RTL_MIN_DIST", "RTL_CONE_ANG",
+    "RTL_MIN_DIST", "RTL_CONE_ANG", "RTL_DESCEND_ALT", "RTL_LAND_DELAY",
     "EKF2_HGT_REF", "EKF2_BARO_CTRL", "EKF2_BARO_NOISE", "EKF2_NOAID_TOUT",
     "COM_ARM_WO_GPS", "COM_POSCTL_NAVL", "COM_POS_FS_EPH", "COM_POS_FS_DELAY", "MPC_LAND_SPEED",
     "MPC_XY_VEL_MAX", "MPC_ACC_HOR", "MPC_JERK_AUTO", "MPC_Z_VEL_MAX_UP", "MPC_ACC_DOWN_MAX",
-    "NAV_TRAFF_AVOID", "NAV_TRAFF_A_HOR", "NAV_TRAFF_A_VER", "NAV_TRAFF_COLL_T", "COM_ARM_ODID",
+    "NAV_TRAFF_AVOID", "NAV_TRAFF_A_HOR", "NAV_TRAFF_A_VER", "NAV_TRAFF_COLL_T", "SENS_BARO_QNH", "COM_ARM_ODID",
+    # RC loss (commander_params.c:181, :668) and the auto-disarm delay after landing (:209)
+    "COM_RC_IN_MODE", "NAV_RCL_ACT", "COM_RCL_EXCEPT", "COM_DISARM_LAND",
+    # battery_status.warning thresholds (battery_params_common.c:55, :71, :87)
+    "BAT_LOW_THR", "BAT_CRIT_THR", "BAT_EMERGEN_THR",
+    # flight time limit (commander_params.c:923, :1046) and auto-mode cruise speed (multicopter_autonomous_params.c:46)
+    "COM_FLT_TIME_MAX", "COM_FLTT_LOW_ACT", "MPC_XY_CRUISE",
+    # companion DDS participant scope (uxrce_dds_client) and the USB-attached arming check (circuit breaker)
+    "UXRCE_DDS_PTCFG", "CBRK_USB_CHK",
 )
 # Read for health only (not published in px4_params).
 HEALTH_PARAMS = ("SDLOG_MODE",)
-WATCHED_TYPES = ["AUTOPILOT_VERSION", "PARAM_VALUE", "OPEN_DRONE_ID_ARM_STATUS"]
+WATCHED_TYPES = ["HEARTBEAT", "AUTOPILOT_VERSION", "PARAM_VALUE", "OPEN_DRONE_ID_ARM_STATUS"]
 
 MAVLINK_MSG_ID_AUTOPILOT_VERSION = 148
 MAV_CMD_REQUEST_MESSAGE = 512
@@ -46,6 +55,7 @@ _INT_PARAM_TYPES = {1: "<B", 2: "<b", 3: "<H", 4: "<h", 5: "<I", 6: "<i"}
 
 MIN_DISK_FREE_MB = 64.0
 ODID_FRESH_S = 5.0
+MAVLINK_FRESH_S = 5.0
 # No AUTOPILOT_VERSION/PARAM_VALUE from PX4 for this long -> firmware fields go null (fail closed for the pre-flight gate).
 LINK_STALE_S = 30.0
 
@@ -129,6 +139,7 @@ class CompanionState:
         self.odid_status_ok = False
         self.odid_error = ""
         self.last_rx_mono = None
+        self.mavlink_rx_mono = None
 
     def reset_px4_cache(self):
         """Drop cached PX4 version and params so reconnects re-read live values from the current boot."""
@@ -137,6 +148,7 @@ class CompanionState:
         self.params.clear()
         self.health_params.clear()
         self.last_rx_mono = None
+        self.mavlink_rx_mono = None
         self.odid_rx_mono = None
         self.odid_status_ok = False
         self.odid_error = ""
@@ -152,6 +164,12 @@ class CompanionState:
     def handle(self, msg):
         t = msg.get_type()
         now = self.clock()
+        if t == "HEARTBEAT":
+            # MAV_AUTOPILOT_INVALID == 8 (ignore non-autopilot heartbeats on the same sysid)
+            if getattr(msg, "autopilot", 12) == 8:
+                return False
+            self.mavlink_rx_mono = now
+            return True
         if t in ("AUTOPILOT_VERSION", "PARAM_VALUE"):
             if self.last_rx_mono is not None and (now - self.last_rx_mono) > LINK_STALE_S:
                 self.fw_version = None
@@ -166,8 +184,10 @@ class CompanionState:
             if sha:
                 self.git_sha = sha
             self.last_rx_mono = now
+            self.mavlink_rx_mono = now
             return True
         if t == "PARAM_VALUE":
+            self.mavlink_rx_mono = now
             name = _cstr(msg.param_id)
             if name not in CONTRACT_PARAMS and name not in HEALTH_PARAMS:
                 return False
@@ -182,6 +202,7 @@ class CompanionState:
             self.odid_status_ok = int(getattr(msg, "status", 1)) == 0
             self.odid_error = _cstr(getattr(msg, "error", ""))
             self.odid_rx_mono = now
+            self.mavlink_rx_mono = now
             return True
         return False
 
@@ -191,7 +212,8 @@ class CompanionState:
     def missing_params(self):
         if self.link_stale():
             return list(CONTRACT_PARAMS + HEALTH_PARAMS)
-        return [p for p in CONTRACT_PARAMS + HEALTH_PARAMS if p not in self.params and p not in self.health_params]
+        return [p for p in CONTRACT_PARAMS + HEALTH_PARAMS
+                if p not in self.params and p not in self.health_params]
 
     def payload(self, wall_now=None):
         now = self.clock()
@@ -238,12 +260,15 @@ class CompanionState:
             "odid_mav_status_ok": bool(odid_fresh and self.odid_status_ok),
             "odid_mav_error": self.odid_error if odid_fresh else "",
             "px4_link_age_s": None if self.last_rx_mono is None else round(now - self.last_rx_mono, 1),
+            "mavlink_rx_age_s": None if self.mavlink_rx_mono is None else round(max(0.0, now - self.mavlink_rx_mono), 1),
             "stamp": round(time.time() if wall_now is None else wall_now, 3),
         }
         return out
 
     def fingerprint(self):
         p = self.payload(wall_now=0)
+        mav_age = p.pop("mavlink_rx_age_s", None)
+        p["_mavlink_fresh"] = mav_age is not None and mav_age <= MAVLINK_FRESH_S
         p.pop("px4_link_age_s", None)
         p.pop("onboard_disk_free_mb", None)
         return json.dumps(p, sort_keys=True)
@@ -252,7 +277,7 @@ class CompanionState:
 class Px4CompanionProbe:
     """Background thread: requests AUTOPILOT_VERSION + params; on_payload(dict) on change or every publish period."""
 
-    def __init__(self, mavlink_url, sysid, spool_dir, on_payload, param_period_s=10.0, publish_period_s=5.0,
+    def __init__(self, mavlink_url, sysid, spool_dir, on_payload, param_period_s=10.0, publish_period_s=2.0,
                  logger=None, conn_factory=None):
         self.url = mavlink_url
         self.sysid = int(sysid)

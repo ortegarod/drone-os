@@ -1,0 +1,7 @@
+# Model files that aren't in git, fetched by scripts/fetch_models.sh (detector image builds in dev, prod and CI).
+# One per line: sha256, file name, URL. Pin the URL to a commit or release, never a branch.
+#
+# ssd_mobilenet_v2_coco_quant_postprocess.tflite: the detector's CPU model (the Edge TPU build of the same model is in
+# git). From google-coral/test_data at a fixed commit; that repository is Apache License 2.0 (its LICENSE file), and
+# the model is TensorFlow's SSD MobileNet v2 COCO, also Apache 2.0.
+42fb3d70ffb7bb37dd518f730f7be784b831c2078f30c497d0019cc2e987fa26  ssd_mobilenet_v2_coco_quant_postprocess.tflite  https://raw.githubusercontent.com/google-coral/test_data/104342d2d3480b3e66203073dac24f4e2dbb4c41/ssd_mobilenet_v2_coco_quant_postprocess.tflite

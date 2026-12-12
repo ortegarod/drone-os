@@ -1,62 +1,84 @@
 # === Production drone-side bridges ===
 #
 # rosbridge (the fleet API on the command center reaches drone_core through it)
-# and the camera stream. The UI itself runs in the command center, not on the drone.
-# Intended for use with existing drone_core and micro_agent services
+# and the camera stream. Both run from the built drone_core image (with drone_interfaces,
+# rosbridge_server, and web_video_server pre-installed — no runtime apt-get) and discover
+# onboard ROS 2 nodes over localhost only (config/dds/fastdds_localhost.xml + ipc: host).
 #
 # Usage:
-#   docker compose -f docker-compose.yml -f docker-compose.web.yml up -d
+#   DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) \
+#     docker compose -f docker/prod/docker-compose.yml -f docker/prod/docker-compose.web.yml up -d
 #
+
+# Clean stop (docker stop -> exit 0 well inside the 10 s timeout): every ROS service has `init: true` and its command
+# ends by exec-ing the node itself, never `ros2 run` (that Python wrapper ignores SIGTERM as PID 1 and doesn't pass it
+# on, so Docker SIGKILLs after 10 s: exit 137). `ros2 launch` stops cleanly only on SIGINT (stop_signal), and
+# MicroXRCEAgent has no signal handler at all, so it runs under a shell that turns SIGTERM into a clean exit.
+# Checked by scripts/ci/test_compose_invariants.py.
+# The one DDS transport profile (config/dds/fastdds_localhost.xml): UDPv4 on 127.0.0.1 only, no shared memory.
+# Long-syntax bind so a missing file stops the service instead of falling back to Fast DDS's default transports.
+x-dds-profile: &dds_profile
+  type: bind
+  source: ../../config/dds/fastdds_localhost.xml
+  target: /etc/droneos/fastdds_localhost.xml
+  read_only: true
+  bind:
+    create_host_path: false
 
 services:
   # --- rosbridge WebSocket Service ---
-  # Provides WebSocket communication between web frontend and ROS2
+  # Provides WebSocket communication between the fleet API / command center and onboard ROS 2
   rosbridge_server:
-    image: ros:humble
+    build:
+      context: ../..
+      dockerfile: docker/prod/drone_core.Dockerfile
+      args:
+        DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
     container_name: rosbridge_server_prod
     network_mode: "host"
+    ipc: "host"
     restart: unless-stopped
-    environment:
-      - ROS_DOMAIN_ID=0
-      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-      - FASTRTPS_DEFAULT_PROFILES_FILE=/root/ws_droneOS/fastdds_config.xml
-      - FASTRTPS_WHITELIST_INTERFACES=tailscale0
+    init: true
     volumes:
-      - ../fastdds_config_drone.xml:/root/ws_droneOS/fastdds_config.xml
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=0
     depends_on:
       - drone_core
-    command: >
-      bash -c "
-        source /opt/ros/humble/setup.bash &&
-        apt-get update &&
-        apt-get install -y ros-humble-rosbridge-suite &&
-        echo 'Starting rosbridge on port 9090 with DroneOS interfaces...' &&
-        ros2 launch rosbridge_server rosbridge_websocket_launch.xml port:=9090
-      "
+    stop_signal: SIGINT              # ros2 launch exits 137 on SIGTERM, 0 on SIGINT
+    command: [
+      "ros2", "launch", "rosbridge_server", "rosbridge_websocket_launch.xml",
+      "port:=9090"
+    ]
 
   # --- Video Streaming Service ---
-  # Provides HTTP video streaming for camera feeds
+  # The drone's only HTTP camera stream, port 8080 (camera_proxy / the Command Center's camera view, plugin snapshots):
+  # /stream?topic=/drone1/camera&type=mjpeg&width=..&height=..&quality=.. ; size and quality are chosen per request.
   video_stream:
-    image: ros:humble
+    build:
+      context: ../..
+      dockerfile: docker/prod/drone_core.Dockerfile
+      args:
+        DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
     container_name: video_stream_prod
     network_mode: "host"
+    ipc: "host"
     restart: unless-stopped
-    ports:
-      - "8080:8080"
-    environment:
-      - ROS_DOMAIN_ID=0
-      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-      - FASTRTPS_DEFAULT_PROFILES_FILE=/root/ws_droneOS/fastdds_config.xml
-      - FASTRTPS_WHITELIST_INTERFACES=tailscale0
+    init: true
     volumes:
-      - ../fastdds_config_drone.xml:/root/ws_droneOS/fastdds_config.xml
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=0
     depends_on:
       - camera_service
-    command: >
-      bash -c "
-        source /opt/ros/humble/setup.bash &&
-        apt-get update &&
-        apt-get install -y ros-humble-web-video-server &&
-        echo 'Starting video streaming server on port 8080...' &&
-        ros2 run web_video_server web_video_server --ros-args -p port:=8080
-      "
+    command: [
+      "/opt/ros/humble/lib/web_video_server/web_video_server",
+      "--ros-args",
+      "--log-level", "${ROS_LOG_LEVEL:-info}",
+      "-p", "port:=8080",
+      "-p", "default_stream_type:=${STREAM_TYPE:-ros_compressed}"
+    ]

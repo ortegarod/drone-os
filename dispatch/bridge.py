@@ -1,29 +1,43 @@
 #!/usr/bin/env python3
 """
-Dispatch Bridge — connects the CAD system to the AI agent (OpenClaw).
+Dispatch Bridge — connects the CAD system to an AI dispatcher.
 
-Polls for new incidents → sends to AI via gateway → updates status.
-Has pause/resume control via REST API on :8082.
+Polls for new incidents → sends each to an OpenAI-compatible chat endpoint (an AI gateway)
+→ updates status. Has pause/resume control via REST API on :8082 (localhost).
+
+It holds exactly two credentials, and stays paused with a reason until both are right:
+- the AI token, read from one file (DISPATCH_AI_TOKEN_FILE);
+- a fleet API credential that must belong to a viewer account (checked with /api/v1/me).
 """
 
 import asyncio
 import json
 import os
+import re
 import time
 import logging
+from pathlib import Path
+from urllib.parse import urlparse
+
 import aiohttp
 from aiohttp import web
 
 # --- Dispatch logger (end-to-end tracing) ---
-DISPATCH_LOG = os.environ.get("DISPATCH_LOG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dispatch.log"))
+STATE_DIR = Path(os.environ.get("DRONEOS_STATE_DIR", "~/.local/state/droneos")).expanduser()
+DISPATCH_LOG = os.environ.get("DISPATCH_LOG", str(STATE_DIR / "dispatch_bridge.log"))
 dispatch_logger = logging.getLogger("dispatch_trace")
 dispatch_logger.setLevel(logging.DEBUG)
-_fh = logging.FileHandler(DISPATCH_LOG, mode='a')
-_fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
-dispatch_logger.addHandler(_fh)
-_sh = logging.StreamHandler()
-_sh.setFormatter(logging.Formatter("%(asctime)s [DISPATCH] %(message)s"))
-dispatch_logger.addHandler(_sh)
+
+
+def setup_logging():
+    """Trace to DISPATCH_LOG (in the state dir by default) and to stderr."""
+    Path(DISPATCH_LOG).expanduser().parent.mkdir(parents=True, exist_ok=True)
+    fh = logging.FileHandler(Path(DISPATCH_LOG).expanduser(), mode='a')
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    dispatch_logger.addHandler(fh)
+    sh = logging.StreamHandler()
+    sh.setFormatter(logging.Formatter("%(asctime)s [DISPATCH] %(message)s"))
+    dispatch_logger.addHandler(sh)
 
 # --- Prompt template (loaded from file, editable without code changes) ---
 PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dispatch-prompt.md")
@@ -34,26 +48,52 @@ def load_prompt_template():
 
 # --- Config (all overridable via env vars) ---
 DISPATCH_API = os.environ.get("DISPATCH_API_URL", "http://localhost:8081")
-POLL_INTERVAL = int(os.environ.get("DISPATCH_POLL_INTERVAL", "2"))
+POLL_INTERVAL = float(os.environ.get("DISPATCH_POLL_INTERVAL", "2"))
 BRIDGE_PORT = int(os.environ.get("DISPATCH_BRIDGE_PORT", "8082"))
-# The AI dispatcher is the operator's own OpenClaw agent, in its own session per incident.
-DISPATCH_AGENT = os.environ.get("DISPATCH_AGENT", "main")
+# While paused for a reason (config, fleet credential), re-check this often.
+RECHECK_INTERVAL = float(os.environ.get("DISPATCH_RECHECK_INTERVAL", "30"))
+DEFAULT_AI_TOKEN_FILE = "/run/secrets/dispatch_ai_token"
 
-# --- Gateway config ---
-GATEWAY_WS = os.environ.get("OPENCLAW_GATEWAY_WS_URL", "ws://127.0.0.1:18789")
 
-def _load_gateway_token():
-    """Load the gateway auth token from openclaw.json or env var."""
+def load_ai_config(env=None):
+    """AI endpoint config from DISPATCH_AI_* only. Returns (config, None) or (None, reason)."""
+    env = os.environ if env is None else env
+    url = (env.get("DISPATCH_AI_URL") or "").strip().rstrip("/")
+    if not url:
+        return None, "DISPATCH_AI_URL is not set (the OpenAI-compatible base URL, e.g. http://127.0.0.1:<port>/v1)"
+    model = (env.get("DISPATCH_AI_MODEL") or "").strip()
+    if not model:
+        return None, "DISPATCH_AI_MODEL is not set"
+    token_file = (env.get("DISPATCH_AI_TOKEN_FILE") or "").strip() or DEFAULT_AI_TOKEN_FILE
+    token = None
     try:
-        cfg_path = os.path.expanduser("~/.openclaw/openclaw.json")
-        with open(cfg_path, "r") as f:
-            cfg = json.load(f)
-        t = (((cfg.get("gateway") or {}).get("auth") or {}).get("token"))
-        if isinstance(t, str) and t.strip():
-            return t.strip()
-    except Exception:
+        token = Path(token_file).read_text().strip() or None
+    except OSError:
         pass
-    return os.environ.get("OPENCLAW_GATEWAY_TOKEN", "").strip() or None
+    if not token and env.get("DISPATCH_AI_ALLOW_NO_TOKEN") != "1":
+        return None, (f"no AI token: DISPATCH_AI_TOKEN_FILE ({token_file}) is missing or empty "
+                      "(set DISPATCH_AI_ALLOW_NO_TOKEN=1 for an endpoint without auth)")
+    return {
+        "url": url,
+        "model": model,
+        "token": token,
+        "session_header": (env.get("DISPATCH_AI_SESSION_HEADER") or "").strip() or None,
+    }, None
+
+
+def make_fleet_client():
+    """Fleet API client: DRONEOS_TOKEN_FILE if set, else the SDK's own config (env, client.json)."""
+    from droneos import Client, DroneError
+    token_file = os.environ.get("DRONEOS_TOKEN_FILE")
+    if token_file:
+        try:
+            token = Path(token_file).read_text().strip()
+        except OSError:
+            token = ""
+        if not token:
+            raise DroneError(f"DRONEOS_TOKEN_FILE ({token_file}) is missing or empty")
+        return Client(api=(os.environ.get("DRONEOS_API") or "http://127.0.0.1:8090").rstrip("/"), key=token)
+    return Client()
 
 
 class DispatchBridge:
@@ -62,6 +102,13 @@ class DispatchBridge:
         self.running = False
         self.seen_incidents = set()
         self.activity_log = []
+        # Why the bridge can't run (config or fleet credential); None once ready.
+        self.reason = "starting: checking config and fleet credential"
+        self.ai = None
+        self.fleet_client = None
+        self.fleet_operator = None
+        self.fleet_role = None
+        self._next_check = 0.0
 
     def log(self, msg: str):
         entry = {"time": time.time(), "message": msg}
@@ -70,27 +117,58 @@ class DispatchBridge:
             self.activity_log = self.activity_log[-50:]
         print(f"[bridge] {msg}")
 
+    def _block(self, reason: str):
+        if reason != self.reason:
+            self.log(f"AI DISPATCH PAUSED: {reason}")
+            dispatch_logger.warning(f"bridge paused: {reason}")
+        self.reason = reason
+        return False
+
+    async def check_ready(self) -> bool:
+        """Load the AI config and confirm the fleet credential is a viewer. Sets self.reason."""
+        from droneos import DroneError
+        self._next_check = time.monotonic() + RECHECK_INTERVAL
+        ai, reason = load_ai_config()
+        if reason:
+            return self._block(reason)
+        try:
+            client = make_fleet_client()
+            me = await asyncio.to_thread(client.request, "GET", "/api/v1/me", None, 10)
+        except DroneError as e:
+            return self._block(f"fleet API /api/v1/me failed: {e}")
+        except Exception as e:
+            return self._block(f"fleet credential unusable: {e}")
+        me = me if isinstance(me, dict) else {}
+        self.fleet_operator, self.fleet_role = me.get("operator"), me.get("role")
+        if self.fleet_role != "viewer":
+            return self._block(
+                f"fleet credential '{self.fleet_operator}' has role '{self.fleet_role}'; the bridge only "
+                "polls with a viewer account (droneos operators add <name> --role viewer)")
+        self.ai, self.fleet_client = ai, client
+        if self.reason is not None:
+            self.log(f"AI DISPATCH READY (model {ai['model']}, fleet operator {self.fleet_operator})")
+        self.reason = None
+        return True
+
     async def send_to_ai(self, message: str, incident_id: str = None, on_text=None) -> str | None:
-        """Send a message to AI via OpenClaw Chat Completions API with streaming.
-        
-        Uses x-openclaw-session-key for session persistence (inspectable transcripts).
-        Streams response and calls on_text callback for real-time tag parsing.
+        """Send a message to the AI via an OpenAI-compatible Chat Completions endpoint, streaming.
+
+        If DISPATCH_AI_SESSION_HEADER is set, that header carries `dispatch:<incident>` so the
+        endpoint can keep one session per incident. Calls on_text for real-time tag parsing.
         """
-        token = _load_gateway_token()
-        gateway_http = GATEWAY_WS.replace("ws://", "http://").replace("wss://", "https://")
-        url = f"{gateway_http}/v1/chat/completions"
+        ai = self.ai
+        if not ai:
+            return None
+        url = f"{ai['url']}/chat/completions"
 
-        session_key = f"dispatch:{incident_id}" if incident_id else "dispatch"
-
-        headers = {
-            "Content-Type": "application/json",
-            "x-openclaw-session-key": session_key,
-        }
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
+        headers = {"Content-Type": "application/json"}
+        if ai["session_header"]:
+            headers[ai["session_header"]] = f"dispatch:{incident_id}" if incident_id else "dispatch"
+        if ai["token"]:
+            headers["Authorization"] = f"Bearer {ai['token']}"
 
         body = {
-            "model": f"openclaw:{DISPATCH_AGENT}",
+            "model": ai["model"],
             "messages": [{"role": "user", "content": message}],
             "stream": bool(on_text),
         }
@@ -98,6 +176,14 @@ class DispatchBridge:
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(url, json=body, headers=headers, timeout=aiohttp.ClientTimeout(total=300)) as resp:
+                    if resp.status in (401, 403):
+                        # Status only: the body may echo request details.
+                        self.log(f"AI endpoint refused the token (HTTP {resp.status})")
+                        dispatch_logger.error(f"[{incident_id}] AI endpoint refused the token (HTTP {resp.status})")
+                        # Stop sending incidents until the next check re-reads the token file
+                        self._block(f"AI endpoint refused the token (HTTP {resp.status})")
+                        self._next_check = time.monotonic() + RECHECK_INTERVAL
+                        return None
                     if resp.status != 200:
                         error_text = await resp.text()
                         self.log(f"HTTP API error {resp.status}: {error_text[:200]}")
@@ -133,8 +219,8 @@ class DispatchBridge:
                         return None
 
         except Exception as e:
-            self.log(f"Gateway HTTP error: {e}")
-            dispatch_logger.error(f"[{incident_id}] Gateway HTTP error: {e}")
+            self.log(f"AI endpoint error: {e}")
+            dispatch_logger.error(f"[{incident_id}] AI endpoint error: {e}")
             return None
 
     async def get_active_incidents(self) -> list:
@@ -165,7 +251,7 @@ class DispatchBridge:
             pass
 
         try:
-            all_drones = fleet()
+            all_drones = fleet(self.fleet_client)
         except DroneError as e:
             return f"  Fleet API unavailable: {e}"
 
@@ -282,7 +368,6 @@ class DispatchBridge:
         dispatched_drone = [None]
 
         async def on_streaming_text(accumulated_text: str):
-            import re
             match = re.search(r'dispatched\s*:\s*(drone\d+)', accumulated_text.lower())
             if match and not dispatched_drone[0]:
                 dispatched_drone[0] = match.group(1)
@@ -299,7 +384,6 @@ class DispatchBridge:
 
             # Final pass if streaming missed it
             if not dispatched_drone[0]:
-                import re
                 match = re.search(r'dispatched\s*:\s*(drone\d+)', response.lower())
                 if match:
                     dispatched_drone[0] = match.group(1)
@@ -325,7 +409,11 @@ class DispatchBridge:
         self.log("AI DISPATCH ONLINE")
 
         while self.running:
-            if not self.paused:
+            # Re-checked while running too: a rotated token or a credential that is no longer a
+            # viewer stops the polling within RECHECK_INTERVAL.
+            if time.monotonic() >= self._next_check:
+                await self.check_ready()
+            if not self.paused and self.reason is None:
                 incidents = await self.get_active_incidents()
                 new_incidents = [
                     inc for inc in incidents
@@ -350,13 +438,31 @@ class DispatchBridge:
 
 
 # --- Control API on :8082 (localhost: stop/start AI dispatch, see what it did) ---
-def create_control_api(bridge: DispatchBridge) -> web.Application:
+def create_control_api(bridge: DispatchBridge, port: int = BRIDGE_PORT) -> web.Application:
+    # Only these Host values: a page on another site that rebinds its name to 127.0.0.1 gets 421.
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    @web.middleware
+    async def host_check(request, handler):
+        if request.headers.get("Host", "").lower() not in allowed_hosts:
+            return web.json_response({"error": "misdirected request"}, status=421)
+        return await handler(request)
 
     async def get_status(request):
+        ai_url = (bridge.ai or {}).get("url") or (os.environ.get("DISPATCH_AI_URL") or "").strip()
+        parsed = urlparse(ai_url) if ai_url else None
+        ai_url_host = None
+        if parsed and parsed.hostname:
+            ai_url_host = parsed.hostname + (f":{parsed.port}" if parsed.port else "")
+        reason = bridge.reason or ("paused from the control API" if bridge.paused else None)
         return web.json_response({
-            "paused": bridge.paused,
+            "paused": bridge.paused or bridge.reason is not None,
+            "reason": reason,
+            "ai_url_host": ai_url_host,
+            "model": (bridge.ai or {}).get("model") or (os.environ.get("DISPATCH_AI_MODEL") or None),
+            "fleet_operator": bridge.fleet_operator,
+            "fleet_role": bridge.fleet_role,
             "running": bridge.running,
-            "agent": f"openclaw:{DISPATCH_AGENT}",
             "seen_count": len(bridge.seen_incidents),
             "activity_log": bridge.activity_log[-20:],
         })
@@ -369,9 +475,9 @@ def create_control_api(bridge: DispatchBridge) -> web.Application:
     async def post_resume(request):
         bridge.paused = False
         bridge.log("AI DISPATCH RESUMED")
-        return web.json_response({"paused": False})
+        return web.json_response({"paused": bridge.reason is not None, "reason": bridge.reason})
 
-    app = web.Application()
+    app = web.Application(middlewares=[host_check])
     app.router.add_get("/api/bridge/status", get_status)
     app.router.add_post("/api/bridge/pause", post_pause)
     app.router.add_post("/api/bridge/resume", post_resume)
@@ -379,15 +485,16 @@ def create_control_api(bridge: DispatchBridge) -> web.Application:
 
 
 async def main():
+    setup_logging()
     bridge = DispatchBridge()
 
-    app = create_control_api(bridge)
+    app = create_control_api(bridge, BRIDGE_PORT)
     runner = web.AppRunner(app)
     await runner.setup()
     # Localhost only.
     site = web.TCPSite(runner, os.environ.get("DISPATCH_BRIDGE_BIND", "127.0.0.1"), BRIDGE_PORT)
     await site.start()
-    print("[bridge] Control API running on :8082")
+    print(f"[bridge] Control API running on :{BRIDGE_PORT}")
 
     try:
         await bridge.poll_loop()

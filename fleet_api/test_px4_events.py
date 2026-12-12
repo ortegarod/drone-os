@@ -13,19 +13,19 @@ def test_mode_completed_goes_to_log(env):
 def test_target_in_view():
     s = {"target_valid": True, "target_lat": 37.4, "target_lon": -122.0, "target_alt": 70.0,
          "target_type": "LOITER", "target_loiter_radius": 20.0, "next_valid": False}
-    v = fleetmod.summarize("d", s, True, 0.0)
+    v = fleetmod.summarize("d", s, True)
     assert v["target"] == {"lat": 37.4, "lon": -122.0, "alt_msl": 70.0, "type": "LOITER", "loiter_radius": 20.0}
     assert v["next"] is None
-    assert fleetmod.summarize("d", {"target_valid": True, "target_type": "IDLE"}, True, 0.0)["target"] is None
-    assert fleetmod.summarize("d", {}, True, 0.0)["target"] is None
+    assert fleetmod.summarize("d", {"target_valid": True, "target_type": "IDLE"}, True)["target"] is None
+    assert fleetmod.summarize("d", {}, True)["target"] is None
 
 
 def test_attitude_and_position_health():
     s = {"roll_deg": 3.14159, "pitch_deg": None, "position_trusted": False, "estimator_warnings": ["gps_glitch"]}
-    v = fleetmod.summarize("d", s, True, 0.0)
+    v = fleetmod.summarize("d", s, True)
     assert v["attitude"] == {"roll": 3.1, "pitch": None}
     assert v["position_health"] == {"trusted": False, "warnings": ["gps_glitch"]}
-    assert fleetmod.summarize("d", {}, True, 0.0)["position_health"] == {"trusted": None, "warnings": []}
+    assert fleetmod.summarize("d", {}, True)["position_health"] == {"trusted": None, "warnings": []}
 
 
 def test_pause_resume_commands(env):

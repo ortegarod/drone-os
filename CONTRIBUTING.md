@@ -36,8 +36,7 @@ drone-os/
 ├── sdk/python/            # droneos Python client + CLI
 ├── dispatch/              # AI dispatch service + bridge
 ├── web_interface/         # React/TypeScript ground station
-│   ├── frontend/          # React app
-│   └── backend/           # Python backend (OpenClaw proxy)
+│   └── frontend/          # React app and its web server (login, API proxy)
 ├── plugins/               # Job plugins (patrol, inspect, search, follow, dispatch)
 ├── docs/                  # Project site and documentation (droneos.dev)
 ├── docker/                # Docker Compose files (dev + prod)

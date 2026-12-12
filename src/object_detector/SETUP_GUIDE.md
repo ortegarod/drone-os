@@ -5,21 +5,20 @@ when one is plugged in. The old Ubuntu 20.04 / ROS 2 Galactic / PyCoral setup is
 
 ## 1. Models
 
-Into `ws_droneOS/models/` (not in git), from google-coral/test_data:
+The Edge TPU model and `coco_labels.txt` are in git (`models/`). The CPU model isn't: the image build fetches it from
+the URL pinned in `models/models.lock` and checks its SHA-256 (a mismatch fails the build), into
+`/opt/droneos/models` in the dev image and `/workspace/models` in the prod one. For a copy in `models/` (tools run on
+the host), the same check:
 
 ```bash
-cd ~/ws_droneOS/models
-B=https://raw.githubusercontent.com/google-coral/test_data/master
-curl -fLO $B/ssd_mobilenet_v2_coco_quant_postprocess.tflite          # CPU, 6.2 MB
-curl -fLO $B/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite  # Edge TPU, 6.9 MB
-# coco_labels.txt is already in the repo
+cd ~/ws_droneOS && scripts/fetch_models.sh
 ```
 
 ## 2. Image
 
 ```bash
 cd ~/ws_droneOS
-docker build -t dev-object_detector:humble-coral -f docker/dev/object_detector.dev.Dockerfile docker/dev
+docker build -t dev-object_detector:humble-coral -f docker/dev/object_detector.dev.Dockerfile .
 ```
 
 What it installs (`ros:humble` base):

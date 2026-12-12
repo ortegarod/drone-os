@@ -51,7 +51,7 @@ CSV_COLUMNS = [
     "latitude",
     "longitude",
     "altitude_amsl_m",
-    "agl_m",
+    "height_above_home_m",
     "local_x_m",
     "local_y_m",
     "local_z_m",
@@ -369,6 +369,13 @@ def build_version_stamp(
 
 
 
+def _hah(s):
+    """A sample's height above PX4 Home in m, or None. Rows recorded before PX4 Home was used (fleet API and
+    onboard recorder alike) carry it as "agl" (above the disarmed ground height)."""
+    v = s.get("height_above_home")
+    return v if v is not None else s.get("agl")
+
+
 def _f(v, d=None):
     try:
         x = float(v)
@@ -480,10 +487,29 @@ def merge_flight_samples(cloud_samples, onboard_samples, onboard_complete=False,
 
 
 RALLY_MIN_DIST_M = 10.0   # PX4 rtl.cpp: safe points closer than this to Home are not used (MAX_DIST_FROM_HOME_FOR_LAND_APPROACHES)
-LINK_LOSS_RETURN_MAX_S = 15.0  # NFR-002: link loss to start of return/land <= 15 s
+# AMSL drift tolerance (ground AMSL at disarm minus ground AMSL at arm, same pad). DroneOS flies EKF2_HGT_REF=1
+# (GNSS height reference, config/sim/px4_params.txt, config/bvlos_release.json), so EKF2's AMSL height converges to
+# GNSS height; the barometer is only an aiding source whose offset EKF2 tracks with its baro bias estimator
+# (PX4 v1.15.4 src/modules/ekf2/EKF/baro_height_control.cpp:106-111), so EKF2_BARO_NOISE (3.5 m) does not bound the
+# AMSL reference. EKF2 fuses GNSS height with std dev max(receiver vacc, 1.5 * EKF2_GPS_P_NOISE)
+# (ekf2/EKF/gnss_height_control.cpp:53; EKF2_GPS_P_NOISE default 0.5 m, ekf2/module.yaml:289-297). The arm and the
+# disarm ground heights are two such estimates, so their difference has std dev sqrt(s_arm^2 + s_disarm^2): with
+# PX4 SITL's vacc of 1.78 m (simulation/sensor_gps_sim/SensorGpsSim.cpp:138) that is 2.52 m. Report a drift only
+# beyond 2 std devs (5.0 m in SITL; WARNING) and call it CRITICAL beyond 3 (7.6 m in SITL). Inside that band the
+# drift is GNSS height noise PX4 itself accepts (EKF2_REQ_EPV 5 m, ekf2/module.yaml:164-168), not an estimator fault.
+AMSL_DRIFT_WARN_SIGMAS = 2.0
+AMSL_DRIFT_CRIT_SIGMAS = 3.0
+GNSS_VACC_PER_P_NOISE = 1.5        # gnss_height_control.cpp:53, "1.5 as a typical ratio of vacc/hacc"
+EKF2_GPS_P_NOISE_DEFAULT_M = 0.5   # ekf2/module.yaml:289-297 (PX4 v1.15.4 default)
+# Link loss to start of return/land when the flight stamp has no COM_DL_LOSS_T / COM_FAIL_ACT_T (NFR-002: <= 15 s).
+# With them, the window is PX4's own timeline (link_loss_window).
+LINK_LOSS_RETURN_MAX_S = 15.0
+LINK_LOSS_REACTION_S = 2.0     # sampling (about 4 Hz) and PX4's mode switch on top of the COM_FAIL_ACT_T hold
 DAA_ABORT_MAX_S = 3.0          # NFR-003: predicted traffic conflict to abort <= 3 s
 DAA_RESPONSE_WINDOW_S = 15.0   # max window after a traffic warning to attribute a mode switch without an explicit avoidance event
-_AIRBORNE = ("IN_AIR", "AIRBORNE", "TAKING_OFF", "LANDING")
+# drone_core landing_state: UNKNOWN | ON_GROUND (armed, not yet taken off) | AIRBORNE | LANDED (disarmed, or touched
+# down and waiting for PX4's auto-disarm). UNKNOWN is neither airborne nor landed.
+_AIRBORNE = ("AIRBORNE",)
 _SYSTEM_OPERATORS = frozenset({"traffic", "fleet-api", "onboard", "px4", "unknown", "detector", ""})
 _SEVERITY_RANK = {"CRITICAL": 0, "WARNING": 1, "INFO": 2, "OK": 3}
 _GPS_FIX_RANK = {
@@ -502,7 +528,25 @@ _GPS_FIX_RANK = {
 
 
 def _landed(s):
-    return s.get("landing_state") in ("LANDED", "ON_GROUND", "MAYBE_LANDED") or s.get("arming_state") == "DISARMED"
+    return s.get("landing_state") in ("LANDED", "ON_GROUND") or s.get("arming_state") == "DISARMED"
+
+
+def link_loss_window(params):
+    """(limit_s, basis): how long after the first sample flagged gcs_connection_lost a link-loss Return/Land may
+    start. PX4 sets that flag COM_DL_LOSS_T after the last GCS heartbeat (Commander.cpp:2789-2793), then holds
+    COM_FAIL_ACT_T when that is > 0.1 s (failsafe/framework.cpp:333-344) before the action, so from the flag the
+    window is COM_FAIL_ACT_T + LINK_LOSS_REACTION_S. Without both stamped params: LINK_LOSS_RETURN_MAX_S."""
+    p = params if isinstance(params, dict) else {}
+    loss_t, fail_t = _f(p.get("COM_DL_LOSS_T")), _f(p.get("COM_FAIL_ACT_T"))
+    if isinstance(p.get("COM_DL_LOSS_T"), bool) or isinstance(p.get("COM_FAIL_ACT_T"), bool):
+        loss_t = fail_t = None
+    if loss_t is None or fail_t is None or loss_t < 0 or fail_t < 0:
+        return LINK_LOSS_RETURN_MAX_S, (f"{LINK_LOSS_RETURN_MAX_S:g} s: COM_DL_LOSS_T/COM_FAIL_ACT_T "
+                                        "not in the flight stamp")
+    hold = fail_t if fail_t > 0.1 else 0.0
+    return hold + LINK_LOSS_REACTION_S, (f"{hold + LINK_LOSS_REACTION_S:g} s: PX4 declares the link lost "
+                                         f"{loss_t:g} s after the last heartbeat (COM_DL_LOSS_T), then holds "
+                                         f"{hold:g} s (COM_FAIL_ACT_T), plus {LINK_LOSS_REACTION_S:g} s")
 
 
 def _event_time_s(e):
@@ -602,6 +646,7 @@ def classify_bvlos_events(samples, ver=None, events=None):
     if not samples:
         return out
     params = (ver or {}).get("px4_params") or {}
+    ll_limit_s, ll_basis = link_loss_window(params)
     rtl_alt = _f(params.get("RTL_RETURN_ALT"))
     raw_gf_act = params.get("GF_ACTION")
     try:
@@ -663,14 +708,15 @@ def classify_bvlos_events(samples, ver=None, events=None):
             dt_ret = round(max(0.0, _f(samples[iret].get("t"), t_loss) - t_loss), 2)
             touched_down = any(_landed(s) for s in samples[iret:])
             td_note = "touched down" if touched_down else "did not touch down before end of log"
-            if dt_ret > LINK_LOSS_RETURN_MAX_S:
+            if dt_ret > ll_limit_s:
                 out.append({
                     "code": "link_loss_failsafe",
                     "severity": "WARNING",
                     "subsystem": "Lost-link failsafe (PX4 onboard, NAV_DLL_ACT)",
-                    "title": f"Link-loss {ret_mode} started {dt_ret:.1f} s after loss (> {LINK_LOSS_RETURN_MAX_S:g} s limit)",
-                    "detail": f"GCS/data link lost at +{t_loss - t_first:.1f} s{loiter_note}; {ret_mode} after {dt_ret:.1f} s; {td_note}.",
-                    "recommendation": "Check COM_DL_LOSS_T and COM_FAIL_ACT_T so return or landing starts within 15 s of link loss.",
+                    "title": f"Link-loss {ret_mode} started {dt_ret:.1f} s after loss (> {ll_limit_s:g} s limit)",
+                    "detail": f"GCS/data link lost at +{t_loss - t_first:.1f} s{loiter_note}; {ret_mode} after {dt_ret:.1f} s; "
+                              f"{td_note}. Limit {ll_basis}.",
+                    "recommendation": "Check COM_DL_LOSS_T and COM_FAIL_ACT_T and whether a mode change delayed PX4's failsafe.",
                 })
             elif not touched_down:
                 out.append({
@@ -698,7 +744,7 @@ def classify_bvlos_events(samples, ver=None, events=None):
         if ir is not None:
             mode = samples[ir].get("nav_state")
             t_react = round(max(0.0, _f(samples[ir].get("t"), 0.0) - _f(samples[ib].get("t"), 0.0)), 2)
-            agls_after = [_f(s.get("agl")) for s in samples[ir:] if _f(s.get("agl")) is not None]
+            agls_after = [_f(_hah(s)) for s in samples[ir:] if _f(_hah(s)) is not None]
             peak = max(agls_after) if agls_after else None
             differs = (
                 (gf_action == 3 and mode != "AUTO_RTL")
@@ -708,7 +754,7 @@ def classify_bvlos_events(samples, ver=None, events=None):
             sev = "INFO" if (ended_landed and not differs) else "WARNING"
             mismatch_note = f" (differs from recorded GF_ACTION={gf_action})" if differs else ""
             peak_note = (
-                f"; peak {peak:.1f} m AGL" + (f" (RTL_RETURN_ALT {rtl_alt:g} m)" if (rtl_alt is not None and mode == "AUTO_RTL") else "")
+                f"; peak {peak:.1f} m above Home" + (f" (RTL_RETURN_ALT {rtl_alt:g} m)" if (rtl_alt is not None and mode == "AUTO_RTL") else "")
                 if peak is not None else ""
             )
             out.append({
@@ -740,22 +786,22 @@ def classify_bvlos_events(samples, ver=None, events=None):
     if ir is not None and ended_landed:
         start_cands = [
             s for s in samples[: ir + 1]
-            if (_landed(s) or _f(s.get("agl"), 99.0) <= 2.0) and (_has_valid_local_xy(s) or _has_valid_latlon(s))
+            if (_landed(s) or _f(_hah(s), 99.0) <= 2.0) and (_has_valid_local_xy(s) or _has_valid_latlon(s))
         ]
         start_pos = start_cands[0] if start_cands else (samples[0] if (_has_valid_local_xy(samples[0]) or _has_valid_latlon(samples[0])) else None)
         valid_end = [
             s for s in samples[ir:]
-            if (_landed(s) or _f(s.get("agl"), 99.0) <= 2.0) and (_has_valid_local_xy(s) or _has_valid_latlon(s))
+            if (_landed(s) or _f(_hah(s), 99.0) <= 2.0) and (_has_valid_local_xy(s) or _has_valid_latlon(s))
         ]
         off = _horizontal_offset_m(start_pos, valid_end[-1]) if (start_pos is not None and valid_end) else None
         if off is not None:
             end_pos = valid_end[-1]
             d_home = math.hypot(off[0], off[1])
             if d_home > RALLY_MIN_DIST_M:
-                agls_rtl = [_f(s.get("agl")) for s in samples[ir:] if _f(s.get("agl")) is not None]
+                agls_rtl = [_f(_hah(s)) for s in samples[ir:] if _f(_hah(s)) is not None]
                 peak = max(agls_rtl) if agls_rtl else None
                 peak_txt = (
-                    f"AUTO_RTL climbed to {peak:.1f} m AGL"
+                    f"AUTO_RTL climbed to {peak:.1f} m above Home"
                     + (f" (RTL_RETURN_ALT {rtl_alt:g} m)" if rtl_alt is not None else "")
                     if peak is not None else "AUTO_RTL completed"
                 )
@@ -822,23 +868,23 @@ def classify_bvlos_events(samples, ver=None, events=None):
     def gps_lost(s):
         return s.get("gps_fix_type") == "NONE" or (s.get("gps_satellites_used") is not None and int(s.get("gps_satellites_used") or 0) == 0)
 
-    ig = idx(lambda s: gps_lost(s) and (_f(s.get("agl"), 0.0) > 2.0 or s.get("landing_state") in _AIRBORNE))
+    ig = idx(lambda s: gps_lost(s) and (_f(_hah(s), 0.0) > 2.0 or s.get("landing_state") in _AIRBORNE))
     if ig is not None:
-        loss_agl = _f(samples[ig].get("agl"), 0.0)
+        loss_agl = _f(_hah(samples[ig]), 0.0)
         idsc = idx(lambda s: s.get("nav_state") == "AUTO_DESCEND", ig)
         if idsc is not None:
-            itd = idx(lambda s: _landed(s) or _f(s.get("agl"), 99.0) < 0.6, idsc)
-            peak_after = max(_f(s.get("agl"), 0.0) for s in samples[ig:])
+            itd = idx(lambda s: _landed(s) or _f(_hah(s), 99.0) < 0.6, idsc)
+            peak_after = max(_f(_hah(s), 0.0) for s in samples[ig:])
             runaway = peak_after - loss_agl
             t0 = _f(samples[ig].get("t"), 0.0)
             if itd is not None:
-                a0, a1 = _f(samples[idsc].get("agl"), 0.0), _f(samples[itd].get("agl"), 0.0)
+                a0, a1 = _f(_hah(samples[idsc]), 0.0), _f(_hah(samples[itd]), 0.0)
                 dt = max(0.1, _f(samples[itd].get("t"), 0.0) - _f(samples[idsc].get("t"), 0.0))
                 rate = (a0 - a1) / dt
                 ok = ended_landed and runaway <= 2.0 and 0.3 <= rate <= 1.5
                 out.append({"code": "gps_loss_controlled_descent", "severity": "INFO" if ok else "WARNING",
                             "subsystem": "Navigation / GPS loss (EKF2 baro height, AUTO_DESCEND)",
-                            "title": f"GPS lost at {loss_agl:.1f} m AGL: AUTO_DESCEND at {rate:.2f} m/s to touchdown",
+                            "title": f"GPS lost at {loss_agl:.1f} m above Home: AUTO_DESCEND at {rate:.2f} m/s to touchdown",
                             "detail": f"AUTO_DESCEND {(_f(samples[idsc].get('t'), 0.0) - t0):.1f} s after GPS loss; "
                                       f"climb after loss {max(0.0, runaway):.2f} m; touchdown {(_f(samples[itd].get('t'), 0.0) - t0):.1f} s after loss"
                                       + ("; disarmed." if last.get("arming_state") == "DISARMED" else "."),
@@ -847,19 +893,28 @@ def classify_bvlos_events(samples, ver=None, events=None):
             else:
                 out.append({"code": "gps_loss_controlled_descent", "severity": "CRITICAL",
                             "subsystem": "Navigation / GPS loss (EKF2 baro height, AUTO_DESCEND)",
-                            "title": f"GPS lost at {loss_agl:.1f} m AGL: AUTO_DESCEND did not reach the ground in the log",
+                            "title": f"GPS lost at {loss_agl:.1f} m above Home: AUTO_DESCEND did not reach the ground in the log",
                             "detail": "PX4 entered AUTO_DESCEND but the log ends before touchdown.",
                             "recommendation": "Check the onboard log (.ulg) for the rest of the descent."})
-        elif not ended_landed or max(_f(s.get("agl"), 0.0) for s in samples[ig:]) > 2.0:
+        elif not ended_landed or max(_f(_hah(s), 0.0) for s in samples[ig:]) > 2.0:
             out.append({"code": "gps_loss_controlled_descent", "severity": "CRITICAL",
                         "subsystem": "Navigation / GPS loss (EKF2 baro height, AUTO_DESCEND)",
-                        "title": f"GPS lost at {loss_agl:.1f} m AGL without AUTO_DESCEND",
+                        "title": f"GPS lost at {loss_agl:.1f} m above Home without AUTO_DESCEND",
                         "detail": "GPS fix went to NONE in the air and PX4 never entered AUTO_DESCEND.",
                         "recommendation": "Check COM_POS_FS_* and EKF2_NOAID_TOUT."})
     return out
 
 
-DAA_EVENTS = ("traffic_alert", "traffic_avoidance_triggered", "landing_zone_occupied")
+DAA_EVENTS = (
+    "traffic_alert",
+    "traffic_warning_cleared",
+    "traffic_avoidance_triggered",
+    "traffic_avoidance_escalating",
+    "traffic_avoidance_cleared",
+    "traffic_avoidance_alert",
+    "landing_zone_occupied",
+)
+DAA_ACTIONS = ("HOLD", "DESCEND_HOLD", "LAND", "RTL", "ALERT_ONLY")
 
 
 def _norm_icao(v):
@@ -868,7 +923,7 @@ def _norm_icao(v):
 
 def daa_summary(events, samples=None):
     """Detect-and-avoid audit for one flight from its command-log events: counts, closest aircraft,
-    per-warning post-warning response check + measured delay, and a compact timeline."""
+    per-warning action/datum/warning_time/response_time check + measured delay, and a compact timeline."""
     all_evs = [e for e in (events or []) if isinstance(e, dict)]
     evs = [e for e in all_evs if e.get("command") in DAA_EVENTS]
     alerts = [e for e in evs if e.get("command") == "traffic_alert"]
@@ -876,6 +931,7 @@ def daa_summary(events, samples=None):
     warning = [e for e in alerts if (e.get("args") or {}).get("tier") == "warning"]
     avoid_all = [e for e in evs if e.get("command") == "traffic_avoidance_triggered"]
     avoid_ok = [e for e in avoid_all if e.get("ok") is not False]
+    alert_only_ok = [e for e in evs if e.get("command") == "traffic_avoidance_alert" and e.get("ok") is not False]
     lz = [e for e in evs if e.get("command") == "landing_zone_occupied"]
     ranges = [_f((e.get("args") or {}).get("range_m")) for e in alerts + avoid_all if _f((e.get("args") or {}).get("range_m")) is not None]
     icaos = sorted({str((e.get("args") or {}).get("icao")) for e in alerts + avoid_all if (e.get("args") or {}).get("icao")})
@@ -883,8 +939,18 @@ def daa_summary(events, samples=None):
     for e in evs:
         a = e.get("args") or {}
         kind = {"traffic_alert": "traffic_conflict_warning" if a.get("tier") == "warning" else "traffic_advisory"}.get(e["command"], e["command"])
-        timeline.append({"time": e.get("time"), "event": kind, "icao": a.get("icao"), "callsign": a.get("callsign"),
-                         "tier": a.get("tier"), "range_m": a.get("range_m"), "action": a.get("action"), "message": e.get("message")})
+        item = {
+            "time": e.get("time"),
+            "event": kind,
+            "icao": a.get("icao"),
+            "callsign": a.get("callsign"),
+            "tier": a.get("tier"),
+            "alt_datum": a.get("alt_datum"),
+            "range_m": a.get("range_m"),
+            "action": a.get("action"),
+            "message": e.get("message"),
+        }
+        timeline.append(item)
 
     sample_rows = sorted(
         [s for s in (samples or []) if isinstance(s, dict) and _f(s.get("t")) is not None],
@@ -899,6 +965,19 @@ def daa_summary(events, samples=None):
 
     warning_indexed = [(idx_e, e) for idx_e, e in enumerate(all_evs) if e.get("command") == "traffic_alert" and (e.get("args") or {}).get("tier") == "warning"]
     avoid_ok_indexed = [(idx_e, e) for idx_e, e in enumerate(all_evs) if e.get("command") == "traffic_avoidance_triggered" and e.get("ok") is not False]
+    alert_only_indexed = [(idx_e, e) for idx_e, e in enumerate(all_evs) if e.get("command") == "traffic_avoidance_alert" and e.get("ok") is not False]
+    # Onboard avoidance episodes: from an accepted manoeuvre to drone_core's CLEARED event for the same aircraft (or
+    # the end of the flight). drone_core keeps manoeuvring and locks out commands meanwhile, so a warning raised
+    # inside an episode for that aircraft is already answered.
+    cleared = [(_norm_icao((e.get("args") or {}).get("icao")), _event_time_s(e))
+               for e in all_evs if e.get("command") == "traffic_avoidance_cleared"]
+    episodes = []
+    for _, a in avoid_ok_indexed:
+        a_icao, a_t = _norm_icao((a.get("args") or {}).get("icao")), _event_time_s(a)
+        if a_t is None:
+            continue
+        ends = [c_t for c_icao, c_t in cleared if c_t is not None and c_t >= a_t and (not c_icao or not a_icao or c_icao == a_icao)]
+        episodes.append((a_icao, a_t, min(ends) if ends else math.inf, a))
     responses = []
     for w_pos, w in warning_indexed:
         w_args = w.get("args") or {}
@@ -906,22 +985,62 @@ def daa_summary(events, samples=None):
         w_t = _event_time_s(w)
         avoid_delay = None
         avoid_matched = False
+        matched_action = None
+        matched_datum = w_args.get("alt_datum")
+
+        for ep_icao, ep_start, ep_end, ep in episodes:
+            if w_t is None or (w_icao and ep_icao and w_icao != ep_icao) or not (ep_start <= w_t <= ep_end):
+                continue
+            ep_args = ep.get("args") or {}
+            avoid_matched, avoid_delay = True, 0.0
+            matched_action = ep_args.get("action") or matched_action
+            matched_datum = ep_args.get("alt_datum") or matched_datum
+            break
 
         for a_pos, a in avoid_ok_indexed:
-            a_icao = _norm_icao((a.get("args") or {}).get("icao"))
+            if avoid_delay == 0.0:
+                break
+            a_args = a.get("args") or {}
+            a_icao = _norm_icao(a_args.get("icao"))
             if w_icao and a_icao and w_icao != a_icao:
                 continue
             a_t = _event_time_s(a)
             if w_t is not None and a_t is not None:
                 if a_t >= w_t - 1.0:
-                    avoid_matched = True
                     d = round(max(0.0, a_t - w_t), 2)
-                    avoid_delay = d if avoid_delay is None else min(avoid_delay, d)
+                    if avoid_delay is None or d < avoid_delay:
+                        avoid_delay = d
+                        matched_action = a_args.get("action") or matched_action
+                        matched_datum = a_args.get("alt_datum") or matched_datum
+                    avoid_matched = True
             elif a_pos > w_pos:
                 avoid_matched = True
+                matched_action = a_args.get("action") or matched_action
+                matched_datum = a_args.get("alt_datum") or matched_datum
+
+        if not avoid_matched:
+            for ao_pos, ao in alert_only_indexed:
+                ao_args = ao.get("args") or {}
+                ao_icao = _norm_icao(ao_args.get("icao"))
+                if not ao_icao or (w_icao and ao_icao != w_icao):
+                    continue
+                ao_t = _event_time_s(ao)
+                if w_t is not None and ao_t is not None:
+                    if ao_t >= w_t - 1.0:
+                        d = round(max(0.0, ao_t - w_t), 2)
+                        if avoid_delay is None or d < avoid_delay:
+                            avoid_delay = d
+                            matched_action = "ALERT_ONLY"
+                            matched_datum = ao_args.get("alt_datum") or matched_datum
+                        avoid_matched = True
+                elif ao_pos > w_pos:
+                    avoid_matched = True
+                    matched_action = "ALERT_ONLY"
+                    matched_datum = ao_args.get("alt_datum") or matched_datum
 
         nav_delay = None
         nav_matched = False
+        nav_action = None
         if w_t is not None and sample_rows and (sample_ts[0] - 300.0) <= w_t <= (sample_ts[-1] + 300.0):
             for k, st in enumerate(sample_ts):
                 if st < w_t:
@@ -940,6 +1059,7 @@ def daa_summary(events, samples=None):
                     continue
                 nav_matched = True
                 nav_delay = dt
+                nav_action = {"AUTO_RTL": "RTL", "AUTO_LAND": "LAND", "AUTO_LOITER": "HOLD"}.get(cur_nav, cur_nav)
                 break
 
         answered = avoid_matched or nav_matched
@@ -947,11 +1067,16 @@ def daa_summary(events, samples=None):
             delay_s = min(nav_delay, avoid_delay)
         else:
             delay_s = nav_delay if nav_delay is not None else avoid_delay
+        final_action = matched_action or (nav_action if nav_matched else None)
         responses.append({
             "time": w.get("time"),
+            "warning_time": w.get("time"),
             "icao": w_args.get("icao"),
+            "alt_datum": matched_datum or "unknown",
+            "action": final_action,
             "answered": answered,
             "delay_s": delay_s,
+            "response_time_s": delay_s,
         })
 
     unanswered_n = sum(1 for r in responses if not r["answered"])
@@ -959,7 +1084,7 @@ def daa_summary(events, samples=None):
     max_delay_s = round(max(delays), 2) if delays else None
     if warning:
         recovered = unanswered_n == 0
-    elif avoid_ok:
+    elif avoid_ok or alert_only_ok:
         recovered = True
     else:
         recovered = None
@@ -983,8 +1108,10 @@ def daa_findings(d):
     out = []
     if d["avoidance_triggered"]:
         t = next((x for x in d["timeline"] if x["event"] == "traffic_avoidance_triggered"), {})
-        out.append({"code": "traffic_avoidance_triggered", "severity": "INFO", "subsystem": "Detect-and-avoid (drone_core / PX4 NAV_TRAFF_AVOID)",
-                    "title": f"Traffic avoidance: drone left its mission for {t.get('action') or 'RTL'} ({t.get('callsign') or t.get('icao')} at {t.get('range_m')} m)",
+        act_label = t.get("action") or "DESCEND_HOLD"
+        datum_note = f", datum {t['alt_datum']}" if t.get("alt_datum") else ""
+        out.append({"code": "traffic_avoidance_triggered", "severity": "INFO", "subsystem": "Detect-and-avoid (onboard drone_core)",
+                    "title": f"Traffic avoidance: drone executed {act_label} ({t.get('callsign') or t.get('icao') or 'surveillance'} at {t.get('range_m')} m{datum_note})",
                     "detail": f"{d['avoidance_triggered']} avoidance event(s); closest aircraft {d['closest_range_m']} m.",
                     "recommendation": "Review the conflicting aircraft track before the next flight."})
     if d["warning_alerts"]:
@@ -996,8 +1123,8 @@ def daa_findings(d):
                 "severity": "CRITICAL",
                 "subsystem": "Detect-and-avoid (ADS-B)",
                 "title": f"Unanswered traffic conflict warning: {unans or d['warning_alerts']}/{d['warning_alerts']} warning(s) without response (closest {d['closest_range_m']} m)",
-                "detail": f"{d['warning_alerts']} warning and {d['caution_alerts']} caution alert(s). No avoidance or post-warning return/hold/land followed.",
-                "recommendation": "Check NAV_TRAFF_AVOID, fleet API traffic abort, and the onboard traffic bridge.",
+                "detail": f"{d['warning_alerts']} warning and {d['caution_alerts']} caution alert(s). No avoidance or post-warning manoeuvre followed.",
+                "recommendation": "Check onboard traffic_bridge, drone_core, and PX4 traffic parameters.",
             })
         elif max_delay is not None and max_delay > DAA_ABORT_MAX_S:
             out.append({
@@ -1006,7 +1133,7 @@ def daa_findings(d):
                 "subsystem": "Detect-and-avoid (ADS-B)",
                 "title": f"Traffic conflict warning answered in {max_delay:.1f} s (> {DAA_ABORT_MAX_S:g} s target, closest {d['closest_range_m']} m)",
                 "detail": f"{d['warning_alerts']} warning and {d['caution_alerts']} caution alert(s); response delay {max_delay:.1f} s exceeded {DAA_ABORT_MAX_S:g} s.",
-                "recommendation": "Inspect traffic polling, command link latency, and onboard avoidance delay.",
+                "recommendation": "Inspect onboard traffic detection and command execution latency.",
             })
         else:
             delay_note = f" in {max_delay:.1f} s" if max_delay is not None else ""
@@ -1014,7 +1141,7 @@ def daa_findings(d):
                 "code": "traffic_conflict_warning",
                 "severity": "INFO",
                 "subsystem": "Detect-and-avoid (ADS-B)",
-                "title": f"Traffic conflict warning: {len(d['aircraft'])} aircraft inside PX4's traffic limits (closest {d['closest_range_m']} m)",
+                "title": f"Traffic conflict warning: {len(d['aircraft'])} aircraft inside well-clear limits (closest {d['closest_range_m']} m)",
                 "detail": f"{d['warning_alerts']} warning and {d['caution_alerts']} caution alert(s); answered{delay_note}.",
                 "recommendation": "Review the aircraft track before the next flight.",
             })
@@ -1082,7 +1209,27 @@ def _resolve_operator(events):
 
 
 def _sort_findings(findings):
-    return sorted(findings, key=lambda f: _SEVERITY_RANK.get(f.get("severity"), 99))
+    # A disarm in the air is the event of the flight: it heads the CRITICAL findings.
+    return sorted(findings, key=lambda f: (_SEVERITY_RANK.get(f.get("severity"), 99), f.get("code") != "disarmed_in_air"))
+
+
+def _gnss_height_sigma(sample, gps_p_noise):
+    """EKF2's GNSS height observation std dev for a sample: max(vacc, 1.5 * EKF2_GPS_P_NOISE) (gnss_height_control.cpp:53)."""
+    floor = GNSS_VACC_PER_P_NOISE * gps_p_noise
+    vacc = _f(sample.get("gps_accuracy_vertical")) if isinstance(sample, dict) else None
+    return max(vacc, floor) if vacc is not None and 0.0 < vacc < 99.0 else floor
+
+
+def find_disarm_in_air(samples):
+    """Index of the sample where PX4 disarmed in the air (drone_core latches disarmed_in_air from that disarm until
+    the next arm), or None. The latch can lag the DISARMED edge by a sample, so walk back to the first disarmed row."""
+    idx = next((i for i, s in enumerate(samples) if s.get("disarmed_in_air") is True
+                and s.get("arming_state") != "ARMED"), None)
+    if idx is None:
+        return None
+    while idx > 0 and samples[idx - 1].get("arming_state") not in ("ARMED", None):
+        idx -= 1
+    return idx
 
 
 def build_report(flight_id, drone, start_t, end_t, samples, events, version=None, recording=None):
@@ -1108,8 +1255,18 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
     px4_ulog_file = rec_in.get("px4_ulog_file") or ver.get("px4_ulog_file")
     px4_ulog_sha256 = rec_in.get("px4_ulog_sha256") or ver.get("px4_ulog_sha256")
     px4_ulog_status = rec_in.get("px4_ulog_status") or ver.get("px4_ulog_status")
+    if px4_ulog_status == "pending":
+        px4_ulog_sha256 = None
     px4_log_id = rec_in.get("px4_log_id") if rec_in.get("px4_log_id") is not None else ver.get("px4_log_id")
     px4_log_mtime_utc = rec_in.get("px4_log_mtime_utc") or ver.get("px4_log_mtime_utc")
+    raw_ulog_bytes = rec_in.get("px4_ulog_bytes")
+    px4_ulog_bytes = int(raw_ulog_bytes) if raw_ulog_bytes is not None and not isinstance(raw_ulog_bytes, bool) else None
+    raw_dl_s = rec_in.get("px4_ulog_download_s")
+    px4_ulog_download_s = _f(raw_dl_s) if raw_dl_s is not None and not isinstance(raw_dl_s, bool) else None
+    raw_rate = rec_in.get("px4_ulog_rate_Bps")
+    px4_ulog_rate_bps = _f(raw_rate) if raw_rate is not None and not isinstance(raw_rate, bool) else None
+    px4_ulog_crosscheck = rec_in.get("px4_ulog_crosscheck")
+    px4_ulog_error = rec_in.get("px4_ulog_error")
     home_unknown = bool(rec_in.get("home_unknown", ver.get("home_unknown", False)))
     interrupted = bool(rec_in.get("interrupted", ver.get("interrupted", False)))
     samples_missing = bool(rec_in.get("samples_missing", ver.get("samples_missing", False))) or len(samples) == 0
@@ -1138,7 +1295,12 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
         "px4_ulog_file": px4_ulog_file,
         "px4_ulog_sha256": px4_ulog_sha256,
         "px4_ulog_size": rec_in.get("px4_ulog_size"),
+        "px4_ulog_bytes": px4_ulog_bytes,
         "px4_ulog_status": px4_ulog_status,
+        "px4_ulog_download_s": px4_ulog_download_s,
+        "px4_ulog_rate_Bps": px4_ulog_rate_bps,
+        "px4_ulog_crosscheck": px4_ulog_crosscheck,
+        "px4_ulog_error": px4_ulog_error,
         "px4_log_id": px4_log_id,
         "px4_log_mtime_utc": px4_log_mtime_utc,
         "onboard_flight_id": rec_in.get("onboard_flight_id"),
@@ -1150,11 +1312,11 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
     for i in range(1, len(samples)):
         prev, cur = samples[i - 1], samples[i]
         dt = max(0.0, _f(cur.get("t"), 0.0) - _f(prev.get("t"), 0.0))
-        if prev.get("landing_state") in _AIRBORNE or _f(prev.get("agl"), 0.0) > 0.5:
+        if prev.get("landing_state") in _AIRBORNE or _f(_hah(prev), 0.0) > 0.5:
             airborne_s += dt
     airborne_s = round(airborne_s, 2)
 
-    agls = [_f(s.get("agl")) for s in samples if _f(s.get("agl")) is not None]
+    agls = [_f(_hah(s)) for s in samples if _f(_hah(s)) is not None]
     amsls = [
         _f(s.get("altitude"))
         for s in samples
@@ -1178,7 +1340,7 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
     )
 
     all_fixes = [str(s.get("gps_fix_type")).strip() for s in samples if s.get("gps_fix_type")]
-    airborne_samples = [s for s in samples if s.get("landing_state") in _AIRBORNE or _f(s.get("agl"), 0.0) > 0.5]
+    airborne_samples = [s for s in samples if s.get("landing_state") in _AIRBORNE or _f(_hah(s), 0.0) > 0.5]
     airborne_fixes = [str(s.get("gps_fix_type")).strip() for s in airborne_samples if s.get("gps_fix_type")]
     gps_fix_first = all_fixes[0] if all_fixes else "UNKNOWN"
     if airborne_fixes:
@@ -1208,9 +1370,14 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
     )
     peak_amsl = max(amsls) if amsls else None
 
+    dia_idx = find_disarm_in_air(samples)
     amsl_drift = None
     amsl_drift_note = None
-    if start_amsl is not None and end_amsl is not None and samples:
+    amsl_drift_sigma = None
+    if dia_idx is not None:
+        # No controlled touchdown: what follows the disarm is a fall, not a ground AMSL reference.
+        amsl_drift_note = "not computed: PX4 disarmed in the air (no controlled touchdown)"
+    elif start_amsl is not None and end_amsl is not None and samples:
         td_offset = _horizontal_offset_m(samples[0], samples[-1])
         if td_offset is None:
             amsl_drift_note = "not computed: takeoff or touchdown horizontal position unknown"
@@ -1218,10 +1385,17 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
             td_dist = math.hypot(td_offset[0], td_offset[1])
             if td_dist <= RALLY_MIN_DIST_M:
                 amsl_drift = round(end_amsl - start_amsl, 2)
+                p_noise = _f((ver.get("px4_params") or {}).get("EKF2_GPS_P_NOISE"))
+                p_noise = p_noise if p_noise is not None and p_noise > 0.0 else EKF2_GPS_P_NOISE_DEFAULT_M
+                amsl_drift_sigma = round(math.hypot(_gnss_height_sigma(samples[0], p_noise),
+                                                    _gnss_height_sigma(samples[-1], p_noise)), 2)
             else:
                 amsl_drift_note = (
                     f"not computed: touchdown {td_dist:.1f} m from takeoff (> {RALLY_MIN_DIST_M:g} m; ground elevation may differ)"
                 )
+    # Drift beyond GNSS height noise (AMSL_DRIFT_WARN_SIGMAS); inside it the drift is not evidence of a climb.
+    amsl_drift_flagged = (amsl_drift is not None and amsl_drift_sigma is not None
+                          and abs(amsl_drift) > AMSL_DRIFT_WARN_SIGMAS * amsl_drift_sigma)
 
     max_agl = None if (home_unknown or not samples or not agls) else round(max(agls), 2)
 
@@ -1237,18 +1411,18 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
     has_rtl = any(s.get("nav_state") == "AUTO_RTL" for s in samples)
     rtl_return_alt = _f((ver.get("px4_params") or {}).get("RTL_RETURN_ALT")) if has_rtl else None
     pre_rtl_samples = list(itertools.takewhile(lambda s: s.get("nav_state") != "AUTO_RTL", samples))
-    pre_rtl_agls = [_f(s.get("agl")) for s in pre_rtl_samples if _f(s.get("agl")) is not None]
+    pre_rtl_agls = [_f(_hah(s)) for s in pre_rtl_samples if _f(_hah(s)) is not None]
 
     # Effective true peak height accounting for downward AMSL reference drift when holding AMSL target at same pad
     effective_peak_agl = max_agl
-    if effective_peak_agl is not None and cmd_alt is not None and amsl_drift is not None and amsl_drift < -1.0:
+    if effective_peak_agl is not None and cmd_alt is not None and amsl_drift_flagged and amsl_drift < 0.0:
         effective_peak_agl = round(max(max_agl, cmd_alt + abs(amsl_drift)), 2)
 
     overshoot_ref_alt = cmd_alt
     if cmd_alt is not None and effective_peak_agl is not None:
         if rtl_return_alt is not None and rtl_return_alt > cmd_alt:
             pre_peak = max(pre_rtl_agls) if pre_rtl_agls else cmd_alt
-            if amsl_drift is not None and amsl_drift < -1.0:
+            if amsl_drift_flagged and amsl_drift < 0.0:
                 pre_peak = max(pre_peak, cmd_alt + abs(amsl_drift))
             pre_overshoot = pre_peak - cmd_alt
             rtl_overshoot = effective_peak_agl - rtl_return_alt
@@ -1271,16 +1445,41 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
     findings = []
     force_anomaly = False
 
-    if amsl_drift is not None and abs(amsl_drift) >= 1.5:
+    if dia_idx is not None:
+        dia = samples[dia_idx]
+        dia_t = _f(dia.get("t"), start_t) - start_t
+        # Height when PX4 cut the motors: the disarm sample (fall to the ground comes after it).
+        dia_h = next((_f(_hah(s)) for s in (dia, samples[dia_idx - 1] if dia_idx > 0 else dia) if _f(_hah(s)) is not None), None)
+        dia_reason = next((str(s.get("last_disarm_reason")) for s in samples[dia_idx:] if s.get("last_disarm_reason")), None)
+        dia_utc = time.strftime("%H:%M:%S", time.gmtime(_f(dia.get("t"), start_t)))
+        h_txt = f"{dia_h:.1f} m above Home" if (dia_h is not None and not home_unknown) else "unknown height above Home"
         force_anomaly = True
         findings.append({
-            "severity": "CRITICAL" if abs(amsl_drift) >= 3.0 else "WARNING",
+            "code": "disarmed_in_air",
+            "severity": "CRITICAL",
+            "subsystem": "PX4 Commander (arming)",
+            "title": f"Disarmed in air at {h_txt}, T+{dia_t:.1f} s ({dia_reason or 'reason unknown'})",
+            "detail": (f"PX4 disarmed at {dia_utc} UTC (T+{dia_t:.1f} s after arm) while its land detector said the "
+                       f"vehicle was in the air, at {h_txt}; disarm reason {dia_reason or 'not reported'}. "
+                       f"The motors stopped: the vehicle fell. Samples after the disarm are the fall, not flight data."),
+            "recommendation": ("Inspect the vehicle for crash damage before the next flight. Confirm from the PX4 ULog who "
+                               "commanded the disarm (COMMAND_EXTERNAL: a ground station or SDK kill; COMMAND_INTERNAL: "
+                               "an onboard command; KILL_SWITCH: the RC kill switch) and whether it was intended."),
+            "t_rel_s": round(dia_t, 2),
+            "height_above_home_m": round(dia_h, 2) if (dia_h is not None and not home_unknown) else None,
+            "disarm_reason": dia_reason,
+        })
+
+    if amsl_drift_flagged:
+        force_anomaly = True
+        findings.append({
+            "severity": "CRITICAL" if abs(amsl_drift) > AMSL_DRIFT_CRIT_SIGMAS * amsl_drift_sigma else "WARNING",
             "subsystem": "EKF2 / Altitude Estimator (Baro-GPS AMSL)",
             "title": f"AMSL altitude reference drifted {amsl_drift:+.2f} m during flight ({start_amsl:.2f} m -> {end_amsl:.2f} m AMSL)",
             "detail": (
                 f"Takeoff locked target AMSL at {start_amsl + cmd_alt:.2f} m ({start_amsl:.2f} m + {cmd_alt:.1f} m). "
                 f"Because the EKF/barometer AMSL estimate drifted {amsl_drift:+.2f} m before touchdown ({end_amsl:.2f} m AMSL on ground), "
-                f"holding the fixed AMSL setpoint caused the vehicle to climb to ~{effective_peak_agl:.1f} m true AGL "
+                f"holding the fixed AMSL setpoint caused the vehicle to climb to ~{effective_peak_agl:.1f} m above Home "
                 f"(+{alt_overshoot:.1f} m overshoot above the {cmd_alt:.1f} m command)."
             ) if (cmd_alt and effective_peak_agl is not None and not (rtl_return_alt is not None and rtl_return_alt > cmd_alt)) else f"Ground AMSL shifted by {amsl_drift:+.2f} m between arm and disarm.",
             "recommendation": "Allow EKF2 barometer/GPS height innovation to settle on ground before arming, shield barometer foam from prop wash/sun heating, and check EKF2_HGT_REF (Baro vs GPS)."
@@ -1292,7 +1491,7 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
             "severity": "WARNING",
             "subsystem": "Vertical Position Controller",
             "title": f"Altitude overshoot of +{alt_overshoot:.2f} m above commanded {overshoot_ref_alt:.1f} m",
-            "detail": f"Commanded {overshoot_ref_alt:.1f} m AGL, reached {effective_peak_agl:.2f} m AGL.",
+            "detail": f"Commanded {overshoot_ref_alt:.1f} m above Home, reached {effective_peak_agl:.2f} m above Home.",
             "recommendation": "Inspect MPC_Z_P / MPC_Z_VEL_P gains and takeoff ramp (MPC_TKO_SPEED)."
         })
 
@@ -1398,9 +1597,12 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
             "code": "onboard_home_unknown",
             "severity": "WARNING",
             "subsystem": "Flight Recording (Onboard Spooler)",
-            "title": "Onboard Home reference unknown: AGL altitude unavailable",
-            "detail": "The onboard recorder started without a prior disarmed ground reference (home_unknown=true); AGL height is unknown.",
-            "recommendation": "Ensure the flight spooler observes the drone disarmed on the ground before arming.",
+            "title": "Onboard Home reference unknown: height above Home unavailable",
+            "detail": "The onboard recorder had no Home for this flight (home_unknown=true): PX4 Home was never valid "
+                      "while it recorded (recordings from older versions: no disarmed ground height before arming); "
+                      "height above Home is unknown.",
+            "recommendation": "Arm only once PX4 reports a valid Home (GPS fix and local position), and check the "
+                              "drone's GPS and estimator health for this flight.",
         })
     if truncated_lines > 0:
         findings.append({
@@ -1429,13 +1631,50 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
             "detail": f"Recorded {unknown_arming_samples} sample(s) with non-ARMED/DISARMED arming_state without splitting the flight.",
             "recommendation": "None unless accompanied by PX4 link dropouts.",
         })
-    if px4_ulog_status is not None and px4_ulog_status != "ok":
+    if px4_ulog_crosscheck == "mismatch":
+        force_anomaly = True
+        findings.append({
+            "code": "px4_ulog_crosscheck_mismatch",
+            "severity": "CRITICAL",
+            "subsystem": "Flight Recording (PX4 ULog)",
+            "title": "PX4 ULog MAVLink SHA-256 mismatches local simulation .ulg file",
+            "detail": (
+                f"Simulation cross-check failed (px4_ulog_crosscheck='mismatch')"
+                + (f": {px4_ulog_error}" if px4_ulog_error else ".")
+            ),
+            "recommendation": "Do not rely on this flight's ULog hash; inspect the MAVLink log download and local .ulg file.",
+        })
+    if px4_ulog_status == "pending":
+        bytes_note = f" ({px4_ulog_bytes} B downloaded)" if px4_ulog_bytes else ""
+        err_note = f": {px4_ulog_error}" if px4_ulog_error else ""
+        findings.append({
+            "code": "px4_ulog_status_warning",
+            "severity": "WARNING",
+            "subsystem": "Flight Recording (PX4 ULog)",
+            "title": f"Log hash pending{bytes_note}",
+            "detail": (
+                f"Onboard PX4 .ulg download over MAVLink is still pending{bytes_note}{err_note}; "
+                f"SHA-256 will be stamped once the transfer completes."
+            ),
+            "recommendation": "Wait for the companion MAVLink ULog download to finish before exporting final waiver evidence.",
+        })
+    elif px4_ulog_status == "ok" and not px4_ulog_sha256:
+        findings.append({
+            "code": "px4_ulog_status_warning",
+            "severity": "WARNING",
+            "subsystem": "Flight Recording (PX4 ULog)",
+            "title": "PX4 ULog verification status is 'ok' without SHA-256",
+            "detail": "px4_ulog_status was reported as 'ok', but px4_ulog_sha256 is missing; refusing to treat digest as verified.",
+            "recommendation": "Wait for a valid SHA-256 digest or inspect the onboard PX4 log.",
+        })
+    elif px4_ulog_status is not None and px4_ulog_status != "ok":
+        err_suffix = f" ({px4_ulog_error})" if px4_ulog_error else ""
         findings.append({
             "code": "px4_ulog_status_warning",
             "severity": "WARNING",
             "subsystem": "Flight Recording (PX4 ULog)",
             "title": f"PX4 ULog verification status is '{px4_ulog_status}'",
-            "detail": f"Onboard PX4 .ulg resolver reported px4_ulog_status={px4_ulog_status!r} instead of 'ok'.",
+            "detail": f"Onboard PX4 .ulg resolver reported px4_ulog_status={px4_ulog_status!r} instead of 'ok'{err_suffix}.",
             "recommendation": "Inspect the PX4 SD card / log directory and verify the .ulg file before relying on this flight.",
         })
     elif rec_meta.get("onboard_flight_id") and not px4_ulog_sha256 and px4_ulog_status is None:
@@ -1483,7 +1722,7 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
     step = max(1, len(samples) // 60) if samples else 1
     series = []
     for s in samples[::step]:
-        s_agl = _f(s.get("agl"))
+        s_agl = _f(_hah(s))
         series.append({
             "t": round(_f(s.get("t"), start_t) - start_t, 2),
             "agl": round(s_agl, 2) if (s_agl is not None and not home_unknown) else None,
@@ -1520,6 +1759,7 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
             "end_amsl_m": round(end_amsl, 2) if end_amsl is not None else None,
             "amsl_drift_m": amsl_drift,
             "amsl_drift_note": amsl_drift_note,
+            "amsl_drift_sigma_m": amsl_drift_sigma,
         },
         "dynamics": {
             "max_horizontal_speed_mps": vh_max,
@@ -1601,12 +1841,12 @@ def parse_csv_metadata(csv_text):
             meta[k] = None
         elif v in ("true", "false"):
             meta[k] = v == "true"
-        elif k in ("backfilled_samples", "px4_log_id", "truncated_lines", "unknown_arming_samples"):
+        elif k in ("backfilled_samples", "px4_log_id", "px4_ulog_bytes", "truncated_lines", "unknown_arming_samples"):
             try:
                 meta[k] = int(v)
             except ValueError:
                 meta[k] = v
-        elif k in ("resumed_after_gap",):
+        elif k in ("resumed_after_gap", "px4_ulog_download_s", "px4_ulog_rate_Bps"):
             try:
                 meta[k] = float(v)
             except ValueError:
@@ -1655,7 +1895,11 @@ def build_csv(samples, start_t=None, report=None, version=None):
         ("resumed_after_gap", rec.get("resumed_after_gap") if rec.get("resumed_after_gap") is not None else ver.get("resumed_after_gap")),
         ("px4_ulog_file", rec.get("px4_ulog_file") or ver.get("px4_ulog_file")),
         ("px4_ulog_sha256", rec.get("px4_ulog_sha256") or ver.get("px4_ulog_sha256")),
+        ("px4_ulog_bytes", rec.get("px4_ulog_bytes")),
         ("px4_ulog_status", rec.get("px4_ulog_status") or ver.get("px4_ulog_status")),
+        ("px4_ulog_download_s", rec.get("px4_ulog_download_s")),
+        ("px4_ulog_rate_Bps", rec.get("px4_ulog_rate_Bps")),
+        ("px4_ulog_crosscheck", rec.get("px4_ulog_crosscheck")),
         ("px4_log_id", rec.get("px4_log_id") if rec.get("px4_log_id") is not None else ver.get("px4_log_id")),
         ("px4_log_mtime_utc", rec.get("px4_log_mtime_utc") or ver.get("px4_log_mtime_utc")),
         ("daa_caution_alerts", (rep.get("daa") or {}).get("caution_alerts", 0)),
@@ -1684,7 +1928,7 @@ def build_csv(samples, start_t=None, report=None, version=None):
             s.get("latitude", ""),
             s.get("longitude", ""),
             s.get("altitude", ""),
-            s.get("agl", ""),
+            _hah(s) if _hah(s) is not None else "",
             s.get("local_x", ""),
             s.get("local_y", ""),
             s.get("local_z", ""),
@@ -1869,6 +2113,11 @@ class FlightStore:
             or (ulog_status and cur_status != ulog_status)
             or (ulog_log_id is not None and cur_log_id != ulog_log_id)
             or (ulog_mtime and cur_mtime != ulog_mtime)
+            or (onboard_entry.get("px4_ulog_bytes") is not None and onboard_entry.get("px4_ulog_bytes") != rec.get("px4_ulog_bytes"))
+            or (onboard_entry.get("px4_ulog_download_s") is not None and onboard_entry.get("px4_ulog_download_s") != rec.get("px4_ulog_download_s"))
+            or (onboard_entry.get("px4_ulog_rate_Bps") is not None and onboard_entry.get("px4_ulog_rate_Bps") != rec.get("px4_ulog_rate_Bps"))
+            or (onboard_entry.get("px4_ulog_crosscheck") and onboard_entry.get("px4_ulog_crosscheck") != rec.get("px4_ulog_crosscheck"))
+            or (onboard_entry.get("px4_ulog_error") and onboard_entry.get("px4_ulog_error") != rec.get("px4_ulog_error"))
             or ("samples_missing" in onboard_entry and bool(onboard_entry.get("samples_missing")) != bool(rec.get("samples_missing")))
             or ("home_unknown" in onboard_entry and bool(onboard_entry.get("home_unknown")) != bool(rec.get("home_unknown")))
             or ("truncated_lines" in onboard_entry and int(onboard_entry.get("truncated_lines") or 0) != int(rec.get("truncated_lines") or 0))
@@ -1901,7 +2150,12 @@ class FlightStore:
         ulog_file = onboard_entry.get("px4_ulog_file")
         ulog_sha = onboard_entry.get("px4_ulog_sha256")
         ulog_size = onboard_entry.get("px4_ulog_size")
+        ulog_bytes = onboard_entry.get("px4_ulog_bytes")
         ulog_status = onboard_entry.get("px4_ulog_status")
+        ulog_dl_s = onboard_entry.get("px4_ulog_download_s")
+        ulog_rate = onboard_entry.get("px4_ulog_rate_Bps")
+        ulog_crosscheck = onboard_entry.get("px4_ulog_crosscheck")
+        ulog_error = onboard_entry.get("px4_ulog_error")
         ulog_log_id = onboard_entry.get("px4_log_id")
         ulog_mtime = onboard_entry.get("px4_log_mtime_utc")
         samples_missing = bool(onboard_entry.get("samples_missing")) if "samples_missing" in onboard_entry else None
@@ -1923,11 +2177,25 @@ class FlightStore:
             if ulog_sha:
                 ver["px4_ulog_sha256"] = ulog_sha
                 rec["px4_ulog_sha256"] = ulog_sha
+                rec.pop("px4_ulog_error", None)
+            elif ulog_status in ("pending", "error", "not_found"):
+                ver["px4_ulog_sha256"] = None
+                rec["px4_ulog_sha256"] = None
             if ulog_size is not None:
                 rec["px4_ulog_size"] = ulog_size
+            if ulog_bytes is not None:
+                rec["px4_ulog_bytes"] = ulog_bytes
             if ulog_status:
                 ver["px4_ulog_status"] = ulog_status
                 rec["px4_ulog_status"] = ulog_status
+            if ulog_dl_s is not None:
+                rec["px4_ulog_download_s"] = ulog_dl_s
+            if ulog_rate is not None:
+                rec["px4_ulog_rate_Bps"] = ulog_rate
+            if ulog_crosscheck is not None:
+                rec["px4_ulog_crosscheck"] = ulog_crosscheck
+            if ulog_error is not None:
+                rec["px4_ulog_error"] = ulog_error
             if ulog_log_id is not None:
                 ver["px4_log_id"] = ulog_log_id
                 rec["px4_log_id"] = ulog_log_id
@@ -2000,9 +2268,18 @@ class FlightStore:
             "unknown_arming_samples": unknown_arming if unknown_arming is not None else int(prev_rec.get("unknown_arming_samples") or 0),
             "resumed_after_gap": resumed_gap if resumed_gap is not None else prev_rec.get("resumed_after_gap"),
             "px4_ulog_file": ulog_file or prev_rec.get("px4_ulog_file") or base_ver.get("px4_ulog_file"),
-            "px4_ulog_sha256": ulog_sha or prev_rec.get("px4_ulog_sha256") or base_ver.get("px4_ulog_sha256"),
+            "px4_ulog_sha256": (
+                None
+                if ulog_status in ("pending", "error", "not_found") and not ulog_sha
+                else (ulog_sha or prev_rec.get("px4_ulog_sha256") or base_ver.get("px4_ulog_sha256"))
+            ),
             "px4_ulog_size": ulog_size if ulog_size is not None else prev_rec.get("px4_ulog_size"),
+            "px4_ulog_bytes": ulog_bytes if ulog_bytes is not None else prev_rec.get("px4_ulog_bytes"),
             "px4_ulog_status": ulog_status or prev_rec.get("px4_ulog_status") or base_ver.get("px4_ulog_status"),
+            "px4_ulog_download_s": ulog_dl_s if ulog_dl_s is not None else prev_rec.get("px4_ulog_download_s"),
+            "px4_ulog_rate_Bps": ulog_rate if ulog_rate is not None else prev_rec.get("px4_ulog_rate_Bps"),
+            "px4_ulog_crosscheck": ulog_crosscheck if ulog_crosscheck is not None else prev_rec.get("px4_ulog_crosscheck"),
+            "px4_ulog_error": None if ulog_sha else (ulog_error if ulog_error is not None else prev_rec.get("px4_ulog_error")),
             "px4_log_id": ulog_log_id if ulog_log_id is not None else prev_log_id,
             "px4_log_mtime_utc": ulog_mtime or prev_rec.get("px4_log_mtime_utc") or base_ver.get("px4_log_mtime_utc"),
             "onboard_flight_id": oid,
@@ -2137,6 +2414,12 @@ def _summary_md(rep, manifest, manifest_source="flight_time", manifest_changed=F
             f"- PX4 log not included: local file {q}{ulog_file}{q} sha256 {q}{ulog_mismatch_sha}{q} "
             f"mismatches recorded flight sha256 {q}{ulog_sha}{q}"
         )
+    elif ulog_status == "pending":
+        ulog_line = (
+            f"- PX4 log not included: log hash pending on the drone "
+            f"(log id {q}{log_id}{q}, mtime {q}{log_mtime}{q}, "
+            f"bytes {q}{rec.get('px4_ulog_bytes')}{q}, status {q}pending{q})"
+        )
     else:
         ulog_line = (
             f"- PX4 log not included: stored on the drone "
@@ -2165,7 +2448,7 @@ def _summary_md(rep, manifest, manifest_source="flight_time", manifest_changed=F
         "- No pre-flight receipt (BVLOS Mode was off for this flight).",
         "",
         "## Flight",
-        f"- Peak {alt.get('reported_max_agl_m')} m AGL (commanded {alt.get('commanded_agl_m')}); GPS {nav.get('gps_fix')}, "
+        f"- Peak {alt.get('reported_max_agl_m')} m above Home (commanded {alt.get('commanded_agl_m')}); GPS {nav.get('gps_fix')}, "
         f"{nav.get('satellites_min')}-{nav.get('satellites_max')} sats, HDOP max {nav.get('hdop_max')}",
         f"- Failsafes: {', '.join(fs.get('reasons') or []) or 'none'}",
         f"- Samples: {rep.get('samples_count')} ({'includes ' + str(rec.get('backfilled_samples')) + ' backfilled from the drone' if rec.get('onboard_backfilled') else 'cloud live'})",

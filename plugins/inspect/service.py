@@ -1,6 +1,6 @@
 """Inspect: roof/area survey (lawnmower) or point orbit with a customer report.
 
-Survey mode: given an `outline` polygon (north/east metres from home) or a center point (`north`,
+Survey mode: given an `outline` polygon (north/east metres from PX4 Home) or a center point (`north`,
 `east`) plus `size` (or `length`/`width`), flies parallel passes aligned with the area's long axis
 within the site's fence altitude band (from `min_cruise_altitude_m`, or 2 m with no fence floor,
 up to `max_altitude_m - 5 m`, default `min(40, max)`), offsets each pass back by `altitude` m so
@@ -16,9 +16,9 @@ Env: INSPECT_CONFIG (json {"api", "token"}), INSPECT_REPORTS (dir), CAMERA_URL
 
 import math
 
-from droneos.plugin import Plugin, arg
+from droneos.plugin import DRONEOS_MAX_HEIGHT_M, Plugin, arg
 
-GEOFENCE_M = 290.0          # PX4 default cylinder is 300 m from home; keep a margin
+RADIUS_MARGIN_M = 10.0      # stay this far inside PX4's GF_MAX_HOR_DIST cylinder around PX4 Home
 FENCE_MARGIN_M = 3.0        # target distance margin from fence edges (matches fleet_api/geofence.py MARGIN_M)
 CEILING_MARGIN_M = 5.0      # headroom below fence ceiling (matches fleet_api/geofence.py RTL_CEILING_MARGIN_M)
 MIN_NO_FLOOR_ALT_M = 2.0    # minimum operating altitude when no fence cruise floor is configured
@@ -79,7 +79,7 @@ def _poly_edges_cross(a, b, poly):
 
 
 def outline_points(v):
-    """[[north, east], ...] or 'N,E N,E N,E ...' in metres from home."""
+    """[[north, east], ...] or 'N,E N,E N,E ...' in metres from PX4 Home."""
     if v is None or v == "" or v == []:
         return None
     if isinstance(v, str):
@@ -104,8 +104,6 @@ def outline_points(v):
         pts = pts[:-1]
     if not 3 <= len(pts) <= 50:
         raise ValueError("must have 3-50 corner points")
-    if any(math.hypot(n, e) > GEOFENCE_M for n, e in pts):
-        raise ValueError(f"all corners must be within {GEOFENCE_M:g} m of home")
     m = len(pts)
     for i in range(m):
         for j in range(i + 2, m):
@@ -181,9 +179,21 @@ def resolve_polygon(a):
         [round(cn + ln / 2.0, 2), round(ce + wd / 2.0, 2)],
         [round(cn - ln / 2.0, 2), round(ce + wd / 2.0, 2)],
     ]
-    if any(math.hypot(n, e) > GEOFENCE_M for n, e in rect):
-        raise ValueError(f"survey area must stay within {GEOFENCE_M:g} m of home")
     return rect
+
+
+def max_from_home(fence):
+    """How far from PX4 Home a job may plan: PX4's GF_MAX_HOR_DIST (fence_for()'s "radius": the drone's live
+    value or the release pin, whichever is tighter) minus RADIUS_MARGIN_M. math.inf when neither is set
+    (PX4 then has no distance cylinder; the fleet API still checks every leg against the flight area).
+    ValueError when the pin leaves no room inside the margin."""
+    r = (fence or {}).get("radius")
+    if r is None or (not isinstance(r, bool) and isinstance(r, (int, float)) and r == 0):
+        return math.inf
+    if isinstance(r, bool) or not isinstance(r, (int, float)) or not math.isfinite(r) or r <= RADIUS_MARGIN_M:
+        raise ValueError(f"PX4's distance limit from Home (GF_MAX_HOR_DIST = {r!r} m) leaves no room for this job "
+                         f"inside the {RADIUS_MARGIN_M:g} m margin")
+    return float(r) - RADIUS_MARGIN_M
 
 
 def _step_m(a):
@@ -203,7 +213,7 @@ def altitude_band(fence):
     ceil_raw = fa.get("max_altitude_m")
     if ceil_raw is None:
         ceil_raw = f.get("max_altitude_m") if f.get("max_altitude_m") is not None else f.get("max_altitude")
-    ceil_m = float(ceil_raw) if ceil_raw is not None else 120.0
+    ceil_m = float(ceil_raw) if ceil_raw is not None else DRONEOS_MAX_HEIGHT_M
     max_m = round(ceil_m - CEILING_MARGIN_M, 2)
     if min_m > max_m:
         raise ValueError(
@@ -317,8 +327,7 @@ def plan_survey(poly, altitude=DEFAULT_ALT_CAP_M, step_m=DEFAULT_STEP_M, lane_sp
     n_lanes = max(1, math.ceil(width / spacing)) if width > 1.0 else 1
     dv = width / n_lanes if width > 0 else 0.0
     standoff = altitude / CAM_TAN   # 45 deg down => horizontal ground offset == altitude
-    fence_r = (fence or {}).get("radius")
-    max_r = min(GEOFENCE_M, float(fence_r) - 5.0) if fence_r else GEOFENCE_M
+    max_r = max_from_home(fence)
 
     segments = []
     m = len(poly)
@@ -381,6 +390,9 @@ def check(a, info=None, fence=None):
         step = _step_m(a)
         if not 3.0 <= step <= 100.0:
             raise ValueError("photo spacing must be 3-100 m")
+        max_r = max_from_home(fence)
+        if any(math.hypot(n, e) > max_r for n, e in poly):
+            raise ValueError(f"the survey area must stay within {max_r:g} m of PX4 Home")
         _check_outline_in_fence(poly, fence)
         lanes = plan_survey(poly, altitude=alt, step_m=step, lane_spacing=a.get("lane_spacing"), fence=fence)
         if not lanes:
@@ -399,10 +411,9 @@ def check(a, info=None, fence=None):
         if missing:
             raise ValueError("; ".join(f"{k} is required" for k in missing))
         rad = float(a.get("radius") if a.get("radius") is not None else 20.0)
-        fence_r = (fence or {}).get("radius")
-        max_r = min(GEOFENCE_M, float(fence_r) - 5.0) if fence_r else GEOFENCE_M
+        max_r = max_from_home(fence)
         if math.hypot(a["north"], a["east"]) + rad > max_r:
-            raise ValueError(f"orbit circle must stay within {max_r:g} m of home")
+            raise ValueError(f"orbit circle must stay within {max_r:g} m of PX4 Home")
         inc = (fence or {}).get("inclusion")
         exc = (fence or {}).get("exclusions") or []
         if inc or exc:
@@ -430,11 +441,14 @@ def started(a, job=None):
     except Exception:
         fence = None
     alt = float(a["altitude"]) if a.get("altitude") is not None else altitude_band(fence)[2]
-    lanes = plan_survey(poly, altitude=alt, step_m=_step_m(a), lane_spacing=a.get("lane_spacing"), fence=fence)
-    shots = sum(len(ln["stations"]) for ln in lanes)
     cn = sum(p[0] for p in poly) / len(poly)
     ce = sum(p[1] for p in poly) / len(poly)
     where = a.get("site") or a.get("title") or f"N{cn:.0f} E{ce:.0f}"
+    try:
+        lanes = plan_survey(poly, altitude=alt, step_m=_step_m(a), lane_spacing=a.get("lane_spacing"), fence=fence)
+    except ValueError:
+        return f"survey {where} at {alt:g} m"
+    shots = sum(len(ln["stations"]) for ln in lanes)
     return f"survey {where}: {len(lanes)} pass{'es' if len(lanes) != 1 else ''}, ~{shots} photos at {alt:g} m"
 
 
@@ -443,8 +457,9 @@ def _angle(a, b):
 
 
 def _pos(s):
+    """(north, east, altitude) from/above PX4 Home; NaN while Home is unknown, so nothing counts as reached."""
     p = s.get("position") or {}
-    return float(p.get("north") or 0.0), float(p.get("east") or 0.0), float(p.get("altitude") or 0.0)
+    return tuple(float("nan") if p.get(k) is None else float(p[k]) for k in ("north", "east", "altitude"))
 
 
 @plugin.job(text=started, check=check)
@@ -458,7 +473,7 @@ def inspect(job,
             mode: str = "",
             radius: float = arg(20.0, min=5, max=100),
             speed: float = arg(3.0, min=1, max=8),
-            altitude: float = arg(None, help="m above home; defaults to min(40, ceiling - 5) within fence band"),
+            altitude: float = arg(None, help="m above PX4 Home; defaults to min(40, ceiling - 5) within fence band"),
             minutes: float = arg(2.0, min=0.2, max=30),
             photo_every: float = arg(10.0, min=3, max=120, help="seconds between photos in circle mode (ignored in survey)"),
             photo_every_m: float = arg(None, min=3, max=100, help="metres between photos in survey mode (default 15)"),
@@ -500,6 +515,10 @@ def inspect(job,
         lanes=[[st["drone"] for st in ln["stations"]] for ln in lanes],
     )
     job.save()
+    # Farthest a station can be from Home: the distance limit, or with none the farthest planned station.
+    reach = max_from_home(fence)
+    if not math.isfinite(reach):
+        reach = max(math.hypot(*st["drone"]) for ln in lanes for st in ln["stations"])
 
     job.status(f"climbing to {altitude:g} m")
     here = _pos(job.climb(altitude))[:2]
@@ -514,6 +533,8 @@ def inspect(job,
             job.status(f"pass {li}/{len(lanes)} · photo {done}/{total_shots}")
             job.drone.goto(dn, de, altitude=altitude, heading=hdg, speed=speed, wait=False)
             far = math.dist((dn, de), here)
+            if not math.isfinite(far):   # position from Home unknown: plan for the longest leg
+                far = 2 * reach
             yaw_tol = 12.0 if si == 0 else 18.0
             arrived = job.wait_until(
                 lambda s, dn=dn, de=de, hdg=hdg, yt=yaw_tol: (

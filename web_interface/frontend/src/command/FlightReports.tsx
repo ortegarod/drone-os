@@ -41,7 +41,12 @@ export interface FlightRecordingInfo {
   px4_ulog_file?: string | null;
   px4_ulog_sha256?: string | null;
   px4_ulog_size?: number | null;
+  px4_ulog_bytes?: number | null;
   px4_ulog_status?: string | null;
+  px4_ulog_download_s?: number | null;
+  px4_ulog_rate_Bps?: number | null;
+  px4_ulog_crosscheck?: string | null;
+  px4_ulog_error?: string | null;
   px4_ulog_status_warning?: string | null;
   px4_log_id?: number | string | null;
   px4_log_mtime_utc?: string | null;

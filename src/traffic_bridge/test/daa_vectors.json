@@ -1,0 +1,90 @@
+{
+  "thresholds": {
+    "NAV_TRAFF_A_HOR": 610.0,
+    "NAV_TRAFF_A_VER": 76.0,
+    "NAV_TRAFF_COLL_T": 45.0
+  },
+  "pressure_conversions": [
+    {
+      "id": "V8_pressure_conversion",
+      "baro_alt_m": 100.0,
+      "qnh_hpa": 1030.0,
+      "expected_pressure_alt_m": -38.2,
+      "tol_m": 0.1
+    }
+  ],
+  "vectors": [
+    {
+      "id": "V1_head_on_far",
+      "own": {"lat": 0.0, "lon": 0.0, "own_alt_pressure_m": 100.0, "own_alt_hae_m": 100.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a00001", "north_m": 4500.0, "east_m": 0.0, "course_deg": 180.0, "ground_speed_mps": 60.0, "alt_pressure_m": 100.0},
+      "expected": {"tier": "caution", "alt_datum": "pressure", "rel_alt_m": 0.0, "time_to_loss_of_wc_s": 54.67, "time_tol_s": 0.2, "kinematics_assumed": false}
+    },
+    {
+      "id": "V1b_head_on_warn_boundary",
+      "own": {"lat": 0.0, "lon": 0.0, "own_alt_pressure_m": 100.0, "own_alt_hae_m": 100.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a0001b", "north_m": 3310.0, "east_m": 0.0, "course_deg": 180.0, "ground_speed_mps": 60.0, "alt_pressure_m": 100.0},
+      "expected": {"tier": "warning", "alt_datum": "pressure", "rel_alt_m": 0.0, "time_to_loss_of_wc_s": 45.0, "time_tol_s": 0.2, "kinematics_assumed": false}
+    },
+    {
+      "id": "V2_receding",
+      "own": {"lat": 0.0, "lon": 0.0, "own_alt_pressure_m": 100.0, "own_alt_hae_m": 100.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a00002", "north_m": 800.0, "east_m": 0.0, "course_deg": 0.0, "ground_speed_mps": 40.0, "alt_pressure_m": 100.0},
+      "expected": {"tier": "advisory", "alt_datum": "pressure", "rel_alt_m": 0.0, "time_to_loss_of_wc_s": null, "kinematics_assumed": false}
+    },
+    {
+      "id": "V3_above",
+      "own": {"lat": 0.0, "lon": 0.0, "own_alt_pressure_m": 100.0, "own_alt_hae_m": 100.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a00003", "north_m": 1500.0, "east_m": 0.0, "course_deg": 180.0, "ground_speed_mps": 60.0, "alt_pressure_m": 160.0},
+      "expected": {"tier": "warning", "alt_datum": "pressure", "rel_alt_m": 60.0, "time_to_loss_of_wc_s": 14.83, "time_tol_s": 0.2, "kinematics_assumed": false}
+    },
+    {
+      "id": "V4_high_airliner",
+      "own": {"lat": 0.0, "lon": 0.0, "own_alt_pressure_m": 100.0, "own_alt_hae_m": 100.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a00004", "north_m": 2200.0, "east_m": 0.0, "course_deg": 180.0, "ground_speed_mps": 70.0, "alt_pressure_m": 500.0},
+      "expected": {"tier": "advisory", "alt_datum": "pressure", "rel_alt_m": 400.0, "time_to_loss_of_wc_s": null, "kinematics_assumed": false}
+    },
+    {
+      "id": "V5_crossing_wide",
+      "own": {"lat": 0.0, "lon": 0.0, "own_alt_pressure_m": 100.0, "own_alt_hae_m": 100.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a00005", "north_m": 2000.0, "east_m": -1500.0, "course_deg": 90.0, "ground_speed_mps": 60.0, "alt_pressure_m": 100.0},
+      "expected": {"tier": "advisory", "alt_datum": "pressure", "rel_alt_m": 0.0, "time_to_loss_of_wc_s": null, "hmd_m": 2000.0, "kinematics_assumed": false}
+    },
+    {
+      "id": "V6_crossing_close",
+      "own": {"lat": 0.0, "lon": 0.0, "own_alt_pressure_m": 100.0, "own_alt_hae_m": 100.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a00006", "north_m": 400.0, "east_m": -1500.0, "course_deg": 90.0, "ground_speed_mps": 60.0, "alt_pressure_m": 100.0},
+      "expected": {"tier": "warning", "alt_datum": "pressure", "rel_alt_m": 0.0, "time_to_loss_of_wc_s": 17.32, "time_tol_s": 0.2, "hmd_m": 400.0, "t_cpa_s": 25.0, "kinematics_assumed": false}
+    },
+    {
+      "id": "V7_hae_not_amsl",
+      "own": {"lat": 0.0, "lon": 0.0, "alt_m": 430.0, "own_pressure_valid": false, "own_alt_pressure_m": null, "own_hae_valid": true, "own_alt_hae_m": 400.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a00007", "north_m": 1000.0, "east_m": 0.0, "course_deg": 180.0, "ground_speed_mps": 60.0, "alt_pressure_m": null, "alt_hae_m": 457.2},
+      "expected": {"tier": "warning", "alt_datum": "hae", "rel_alt_m": 57.2, "rel_alt_tol_m": 0.1, "kinematics_assumed": false}
+    },
+    {
+      "id": "V9_unknown_altitude",
+      "own": {"lat": 0.0, "lon": 0.0, "own_alt_pressure_m": 100.0, "own_alt_hae_m": 100.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a00009", "north_m": 1000.0, "east_m": 0.0, "course_deg": 180.0, "ground_speed_mps": 60.0, "alt_pressure_m": null, "alt_hae_m": null},
+      "expected": {"tier": "warning", "alt_datum": "unknown", "rel_alt_m": null, "kinematics_assumed": false}
+    },
+    {
+      "id": "V10_missing_course",
+      "own": {"lat": 0.0, "lon": 0.0, "own_alt_pressure_m": 100.0, "own_alt_hae_m": 100.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a00010", "north_m": 2000.0, "east_m": 0.0, "course_deg": null, "ground_speed_mps": 60.0, "alt_pressure_m": 100.0},
+      "expected": {"tier": "warning", "alt_datum": "pressure", "rel_alt_m": 0.0, "time_to_loss_of_wc_s": 23.17, "time_tol_s": 0.2, "kinematics_assumed": true}
+    },
+    {
+      "id": "V11_hovering_helicopter",
+      "own": {"lat": 0.0, "lon": 0.0, "own_alt_pressure_m": 100.0, "own_alt_hae_m": 100.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a00011", "north_m": 300.0, "east_m": 0.0, "course_deg": 90.0, "ground_speed_mps": 0.0, "alt_pressure_m": 100.0},
+      "expected": {"tier": "warning", "alt_datum": "pressure", "rel_alt_m": 0.0, "time_to_loss_of_wc_s": 0.0, "time_tol_s": 0.05, "kinematics_assumed": false}
+    },
+    {
+      "id": "V12_below_hold",
+      "own": {"lat": 0.0, "lon": 0.0, "own_alt_pressure_m": 100.0, "own_alt_hae_m": 100.0, "vn": 0.0, "ve": 0.0, "vd": 0.0},
+      "aircraft": {"icao": "a00012", "north_m": 1200.0, "east_m": 0.0, "course_deg": 180.0, "ground_speed_mps": 60.0, "alt_pressure_m": 70.0},
+      "expected": {"tier": "warning", "alt_datum": "pressure", "rel_alt_m": -30.0, "expected_manoeuvre": "HOLD", "kinematics_assumed": false}
+    }
+  ]
+}

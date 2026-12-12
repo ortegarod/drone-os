@@ -1,18 +1,20 @@
 // Map <-> drone coordinates.
-// The fleet API works in meters north/east of each drone's home (its local origin).
-// The map works in lat/lon. Each drone reports both, so its home on the map is
-// its GPS position minus its local offset. Flat-earth math: fine at property scale.
+// The fleet API works in meters north/east of each drone's PX4 Home, and reports
+// that Home's lat/lon. The map works in lat/lon. Flat-earth math: fine at property scale.
 import { FleetDrone } from '../api/fleet';
 
 export interface LatLon { lat: number; lon: number }
 
 const M_PER_DEG = 111320;
 
+/** Why a map target can't be placed while PX4 has no Home. */
+export const NO_HOME = 'PX4 Home not known yet';
+
+/** The drone's PX4 Home as the fleet API reports it, or null while it is unknown. */
 export function homeOf(d: FleetDrone | undefined): LatLon | null {
-  if (!d || !d.gps.valid || d.gps.lat == null || d.gps.lon == null || !d.position.valid) return null;
-  const lat = d.gps.lat - d.position.north / M_PER_DEG;
-  const lon = d.gps.lon - d.position.east / (M_PER_DEG * Math.cos((d.gps.lat * Math.PI) / 180));
-  return { lat, lon };
+  const h = d?.home;
+  if (!h || !h.valid || h.lat == null || h.lon == null) return null;
+  return { lat: h.lat, lon: h.lon };
 }
 
 export function toLatLon(home: LatLon, north: number, east: number): LatLon {

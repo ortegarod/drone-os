@@ -979,6 +979,33 @@
   grid-template-columns: 1fr 1fr;
   gap: 14px var(--space-5);
 }
+.v1-fly-failsafes {
+  margin-top: var(--space-3);
+  font-size: var(--text-sm);
+}
+.v1-fly-failsafes summary {
+  cursor: pointer;
+  color: var(--text-muted);
+}
+.v1-fly-failsafes dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px var(--space-3);
+  margin: var(--space-2) 0 0;
+}
+.v1-fly-failsafes dt {
+  color: var(--text-muted);
+}
+.v1-fly-failsafes dd {
+  margin: 0;
+}
+.v1-fly-failsafes dd.is-unknown {
+  color: var(--status-warn);
+}
+.v1-field-error {
+  color: var(--status-danger);
+  font-size: var(--text-sm);
+}
 .v1-mp-ext,
 .v1-manual-drawer {
   margin-top: var(--space-3);
@@ -1760,4 +1787,21 @@
 @media (max-width: 1280px) {
   .v1-pf-grid { grid-template-columns: 1fr; }
   .v1-rules-grid { grid-template-columns: 1fr 1fr; }
+}
+
+/* Plugin UIs: each runs in its own sandboxed frame (apps/sandbox.tsx) */
+.plugin-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+}
+
+.plugin-frame-error {
+  color: var(--status-danger);
+  background: var(--status-danger-bg);
+  border: 1px solid var(--status-danger-border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
 }

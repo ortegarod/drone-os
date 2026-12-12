@@ -3,13 +3,14 @@
 <package format="3">
   <name>geofence_loader</name>
   <version>0.1.0</version>
-  <description>Onboard PX4 MAVLink geofence loader and local MAVLink UDP multiplexer for DroneOS.</description>
+  <description>Onboard PX4 MAVLink geofence loader, PX4 Home publisher and local MAVLink UDP multiplexer for DroneOS.</description>
   <maintainer email="maintainers@droneos.dev">DroneOS Maintainers</maintainer>
   <license>MIT</license>
 
   <exec_depend>rclpy</exec_depend>
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>std_srvs</exec_depend>
+  <exec_depend>px4_msgs</exec_depend>
   <!-- pymavlink has no Ubuntu Jammy / ROS 2 Humble rosdep key; install via:
        pip3 install pymavlink without cache (see docker/prod/drone_core.Dockerfile). -->
 

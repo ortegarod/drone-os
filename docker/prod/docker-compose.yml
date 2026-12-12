@@ -7,72 +7,70 @@
 # - PX4 namespace: /fmu/
 # - MAVLink System ID: 1
 #
-# MULTI-DRONE SETUP:
-# To run multiple real drones, you need to:
-# idk yet, we need to load environment variables from the companion computer that runs this container
-# Future improvements could make this more dynamic through environment variables
-# or configuration files.
+# One drone per companion computer: each drone runs its own copy of this file with
+# DRONE_NAME and MAV_SYS_ID set in docker/prod/.env (drone_core, patrol, landing, lz_assessor, object_detector and
+# camera_service still have drone1 in their command lines below).
 #
+# PX4 links (see config/px4/x500_companion.params and the Pixhawk quick start):
+# - TELEM2: uXRCE-DDS, ${PX4_DDS_DEV:-/dev/px4-dds} at ${PX4_DDS_BAUD:-921600} (micro_agent)
+# - TELEM1: MAVLink Onboard, ${PX4_MAVLINK_DEV:-/dev/px4-mavlink} at ${PX4_MAVLINK_BAUD:-921600}
+#   with RTS/CTS (mavlink_router; PX4_MAVLINK_FLOW= turns flow control off)
+# The device names come from config/udev/99-droneos-px4.rules. USB is bench only.
+#
+# Onboard DDS is strictly localhost-only: every ROS 2 service loads config/dds/fastdds_localhost.xml (UDPv4 on
+# 127.0.0.1, no shared memory, so root and non-root processes see each other) and PX4 UXRCE_DDS_PTCFG=1.
+# Ground/cloud services connect through rosbridge (9090) and web_video_server (8080), never raw DDS; both run in
+# docker-compose.web.yml. Every host port is used by one service only (scripts/ci/test_compose_invariants.py).
+
+# Clean stop (docker stop -> exit 0 well inside the 10 s timeout): every ROS service has `init: true` and its command
+# ends by exec-ing the node itself, never `ros2 run` (that Python wrapper ignores SIGTERM as PID 1 and doesn't pass it
+# on, so Docker SIGKILLs after 10 s: exit 137). `ros2 launch` stops cleanly only on SIGINT (stop_signal), and
+# MicroXRCEAgent has no signal handler at all, so it runs under a shell that turns SIGTERM into a clean exit.
+# Checked by scripts/ci/test_compose_invariants.py.
+# The one DDS transport profile (config/dds/fastdds_localhost.xml): UDPv4 on 127.0.0.1 only, no shared memory.
+# Long-syntax bind so a missing file stops the service instead of falling back to Fast DDS's default transports.
+x-dds-profile: &dds_profile
+  type: bind
+  source: ../../config/dds/fastdds_localhost.xml
+  target: /etc/droneos/fastdds_localhost.xml
+  read_only: true
+  bind:
+    create_host_path: false
 
 services:
   # --- Drone Core Service ---
   # Runs the main drone control logic (drone_core node)
-  drone_core: # Service name (can be customized, e.g., drone1_core)
+  drone_core:
     build:
       context: ../..
       dockerfile: docker/prod/drone_core.Dockerfile
       args:
         DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
-    container_name: drone_core_node # Explicit name for the running container
-    network_mode: "host" # ESSENTIAL: Use the host's network for Tailscale & agent comms
-    ipc: "host" # Share /dev/shm with onboard companion nodes once discovered via ROS_DISCOVERY_SERVER
-    restart: unless-stopped # Optional: Restart policy
+    container_name: drone_core_node
+    network_mode: "host"
+    ipc: "host"
+    restart: unless-stopped
+    init: true
     volumes:
-      # Mount a host directory into the container for persistent logs
+      - *dds_profile
       - ./logs:/root/ws_droneOS/logs
       - /var/lib/droneos:/var/lib/droneos:ro
     environment:
-      # Set the ROS 2 DDS implementation (ensure it matches your setup)
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-      # Increase ROS log verbosity
-      - ROS_LOG_SEVERITY_THRESHOLD=debug
-      # DDS Domain ID (must match across all containers)
       - ROS_DOMAIN_ID=0
-      # DDS Discovery settings - Use ROS_DISCOVERY_SERVER for discovery server
-      - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
-      # Whitelist specific interface for Fast-RTPS
-      - FASTRTPS_WHITELIST_INTERFACES=tailscale0
       - DRONEOS_PX4_PARAMS_DIR=/var/lib/droneos
       - DRONE_CORE_IMAGE_DIGEST=${DRONE_CORE_IMAGE_DIGEST:-}
     depends_on:
-      # Ensure the agent starts before the core logic
       - micro_agent
-    # --- COMMAND OVERRIDE (CRITICAL) ---
-    # Provides the specific arguments for THIS drone.
-    # The ENTRYPOINT script will source setup files first
     command: [
-      "ros2", "run", "drone_core", "drone_core",
+      "/root/ws_droneOS/install/drone_core/lib/drone_core/drone_core",
       "--ros-args",
-                 # --- !!! CUSTOMIZE THESE ARGUMENTS FOR THIS SPECIFIC DRONE !!! ---
-                 # NOTE: For scalable multi-drone setups, we can't hardcode these arguments.
-                 #       We need to circle back and make this dynamic (e.g., via environment variables or config files).
-      # --- Configuration for Drone 1 (Active) ---
-      "-r", "__node:=drone1",             # Unique ROS 2 node name
-      "-p", "drone_name:=drone1",         # Logical drone name parameter
-      "-p", "px4_namespace:=/fmu/", # PX4 topic namespace (e.g., /px4_0/fmu/ for ID 1)
-      "-p", "mav_sys_id:=1"               # Unique MAVLink System ID
-
-      # --- Example Configuration for Drone 2 (Commented Out) ---
-      # "-r", "__node:=drone2",             # Unique ROS 2 node name
-      # "-p", "drone_name:=drone2",         # Logical drone name parameter
-      # "-p", "px4_namespace:=/px4_1/fmu/", # PX4 topic namespace (e.g., /px4_1/fmu/ for ID 2)
-      # "-p", "mav_sys_id:=2"               # Unique MAVLink System ID
-
-      # --- Example Configuration for Drone 3 (Commented Out - Original) ---
-      # "-r", "__node:=drone3",             # Unique ROS 2 node name
-      # "-p", "drone_name:=drone3",         # Logical drone name parameter
-      # "-p", "px4_namespace:=/px4_2/fmu/", # PX4 topic namespace (e.g., /px4_2/fmu/ for ID 3)
-      # "-p", "mav_sys_id:=3"               # Unique MAVLink System ID
+      "--log-level", "${ROS_LOG_LEVEL:-info}",
+      "-r", "__node:=drone1",
+      "-p", "drone_name:=drone1",
+      "-p", "px4_namespace:=/fmu/",
+      "-p", "mav_sys_id:=1"
     ]
 
   # --- PX4 External Mode Service ("PATROL") ---
@@ -88,33 +86,138 @@ services:
     network_mode: "host"
     ipc: "host"
     restart: unless-stopped
+    init: true
+    volumes:
+      - *dds_profile
     environment:
-      # Set the ROS 2 DDS implementation (ensure it matches your setup)
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-      # Increase ROS log verbosity
-      - ROS_LOG_SEVERITY_THRESHOLD=debug
-      # DDS Domain ID (must match across all containers)
       - ROS_DOMAIN_ID=0
-      # DDS Discovery settings - Use ROS_DISCOVERY_SERVER for discovery server
-      - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
-      # Whitelist specific interface for Fast-RTPS
-      - FASTRTPS_WHITELIST_INTERFACES=tailscale0
     depends_on:
       - micro_agent
       - drone_core
     command: [
-      "ros2", "run", "drone_patrol", "patrol_node",
+      "/root/ws_droneOS/install/drone_patrol/lib/drone_patrol/patrol_node",
       "--ros-args",
-      # NOTE: drone_name and px4_namespace must match the drone_core service.
+      "--log-level", "${ROS_LOG_LEVEL:-info}",
       "-r", "__node:=drone1_patrol",
       "-p", "drone_name:=drone1",
       "-p", "px4_namespace:=/fmu/"
     ]
 
-  # --- Local MAVLink Router / Hub (/dev/pixhawk-usb) ---
-  # Multiplexes Pixhawk USB MAVLink (/dev/pixhawk-usb -> /dev/ttyACM0) onto dedicated
-  # localhost UDP ports so geofence_loader (14540), flight_spooler / param helper (14541),
-  # and traffic_bridge (14542) never contend for one serial file descriptor.
+  # --- Onboard landing-spot check ("LZ_CHECK" external mode) ---
+  # drone_landing takes over during PX4 Return's pause above a pad (RTL_DESCEND_ALT / RTL_LAND_DELAY, pinned in
+  # config/bvlos_release.json), looks for people and vehicles from a standoff, then lands or diverts. Works without
+  # the ground link. If it stops, PX4 falls back to its own Return (lands after the pause, unchecked).
+  landing:
+    build:
+      context: ../..
+      dockerfile: docker/prod/drone_core.Dockerfile
+      args:
+        DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
+    container_name: landing_node
+    network_mode: "host"
+    ipc: "host"
+    restart: unless-stopped
+    init: true
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=0
+    depends_on:
+      - micro_agent
+      - home_publisher
+    command: [
+      "/root/ws_droneOS/install/drone_landing/lib/drone_landing/landing_node",
+      "--ros-args",
+      "--log-level", "${ROS_LOG_LEVEL:-info}",
+      "-r", "__node:=drone1_landing",
+      "-p", "drone_name:=drone1",
+      "-p", "px4_namespace:=/fmu/",
+      "-p", "camera_pitch_deg:=${CAMERA_PITCH_DEG:-45.0}"
+    ]
+
+  # --- Landing-pad occupancy (lz_assessor) ---
+  # Projects the object detector's /<drone>/detections (object_detector below) onto each pad's own ground and publishes
+  # /<drone>/lz_assessment for the landing check. Without a detector every pad is UNKNOWN (landing not checked).
+  lz_assessor:
+    build:
+      context: ../..
+      dockerfile: docker/prod/drone_core.Dockerfile
+      args:
+        DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
+    container_name: lz_assessor_node
+    network_mode: "host"
+    ipc: "host"
+    restart: unless-stopped
+    init: true
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=0
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      - drone_core
+    command: [
+      "python3", "/root/ws_droneOS/lz_assessor/lz_assessor.py",
+      "--ros-args",
+      "-r", "__node:=drone1_lz_assessor",
+      "-p", "drone_name:=drone1"
+    ]
+
+  # --- Camera object detector (feeds lz_assessor) ---
+  # src/object_detector/camera_object_detector.py: /drone1/camera (camera_service) -> /drone1/detections (people and
+  # vehicles, with the drone pose at frame time). CPU by default. With a Coral USB Edge TPU fitted, set
+  # DETECTOR_USE_EDGETPU=true in docker/prod/.env: the device reaches the container the same way as in
+  # docker/dev/docker-compose.object_detector.yml (the whole USB bus, because the Coral changes USB id on first use, plus
+  # the USB character-device cgroup rule); if the delegate fails to load it falls back to CPU. Not on by default because
+  # probing for a missing Coral delays every start by ~25 s.
+  # CAMERA_PITCH_DEG must be the one given to landing; CAMERA_HFOV_DEG is the real camera's horizontal field of view.
+  object_detector:
+    build:
+      context: ../..
+      dockerfile: docker/prod/object_detector.Dockerfile
+    container_name: object_detector_node
+    network_mode: "host"
+    ipc: "host"
+    restart: unless-stopped
+    init: true
+    volumes:
+      - *dds_profile
+      - /dev/bus/usb:/dev/bus/usb
+    device_cgroup_rules:
+      - 'c 189:* rmw'                 # USB devices (major 189), for the Coral
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=0
+      - PYTHONUNBUFFERED=1
+    command: [
+      "python3", "/root/ws_droneOS/object_detector/camera_object_detector.py",
+      "--ros-args",
+      "--log-level", "${ROS_LOG_LEVEL:-info}",
+      "-r", "__node:=drone1_object_detector",
+      "-p", "drone_name:=drone1",
+      "-p", "camera_topic:=/drone1/camera",
+      "-p", "use_edgetpu:=${DETECTOR_USE_EDGETPU:-false}",
+      "-p", "threads:=${DETECTOR_THREADS:-2}",
+      # drone1's sim-validated tiling (src/object_detector/README.md): 200 px tiles (1.5x up to the 300 px model
+      # input) over 25-80 % of the frame height, where the pad is from the standoff, plus the whole frame.
+      "-p", "tile_size:=200",
+      "-p", "tile_top:=0.25",
+      "-p", "tile_bottom:=0.8",
+      "-p", "camera_pitch_deg:=${CAMERA_PITCH_DEG:-45.0}",
+      "-p", "camera_hfov_deg:=${CAMERA_HFOV_DEG:-99.7}"
+    ]
+
+  # --- Local MAVLink Router / Hub (TELEM1) ---
+  # Multiplexes PX4's TELEM1 MAVLink (Onboard mode) onto dedicated localhost UDP ports so
+  # geofence_loader (14540), flight_spooler / param probe (14541), traffic_bridge (14542) and
+  # home_publisher (14543) never contend for one serial file descriptor.
   mavlink_router:
     build:
       context: ../..
@@ -123,16 +226,25 @@ services:
         DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
     container_name: mavlink_router_service
     network_mode: "host"
+    ipc: "host"
     restart: unless-stopped
+    init: true
     devices:
-      - "${PIXHAWK_USB_DEV:-/dev/pixhawk-usb}:/dev/pixhawk-usb"
+      - "${PX4_MAVLINK_DEV:-/dev/px4-mavlink}:/dev/px4-mavlink"
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=0
     command: [
-      "ros2", "run", "geofence_loader", "mavlink_hub",
-      "--upstream", "serial:/dev/pixhawk-usb:${PIXHAWK_USB_BAUD:-115200}",
+      "/root/ws_droneOS/install/geofence_loader/lib/geofence_loader/mavlink_hub",
+      "--upstream", "serial:/dev/px4-mavlink:${PX4_MAVLINK_BAUD:-921600}:${PX4_MAVLINK_FLOW-rtscts}",
       "--listen", "127.0.0.1:14550",
       "--peer", "127.0.0.1:14540",
       "--peer", "127.0.0.1:14541",
-      "--peer", "127.0.0.1:14542"
+      "--peer", "127.0.0.1:14542",
+      "--peer", "127.0.0.1:14543"
     ]
 
   # --- Onboard Geofence Loader Service ---
@@ -147,19 +259,20 @@ services:
     network_mode: "host"
     ipc: "host"
     restart: unless-stopped
+    init: true
     volumes:
+      - *dds_profile
       - /var/lib/droneos:/var/lib/droneos
     environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
       - ROS_DOMAIN_ID=0
-      - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
-      - FASTRTPS_WHITELIST_INTERFACES=${FASTRTPS_WHITELIST_INTERFACES:-lo,tailscale0}
       - DRONEOS_STATE_DIR=/var/lib/droneos
     depends_on:
       - drone_core
       - mavlink_router
     command: [
-      "ros2", "run", "geofence_loader", "geofence_loader",
+      "/root/ws_droneOS/install/geofence_loader/lib/geofence_loader/geofence_loader",
       "--drone", "${DRONE_NAME:-drone1}",
       "--mavlink", "${GEOFENCE_MAVLINK_URL:-udpin:127.0.0.1:14540}",
       "--sysid", "${MAV_SYS_ID:-1}"
@@ -167,10 +280,8 @@ services:
 
   # --- Onboard Flight Spooler Service ---
   # Spools arm-to-disarm DroneState .jsonl + PX4 .ulg SHA-256 locally on the companion.
-  # Keeps recording across WAN/rosbridge link drops once DDS peers have discovered each other,
-  # but with remote ROS_DISCOVERY_SERVER and tailscale0-only whitelists a container (re)start
-  # during a WAN outage loses DDS discovery until the link returns (onboard discovery is deferred
-  # to companion hardware bring-up). Also writes px4_companion_<drone>.json into /var/lib/droneos.
+  # Localhost-only DDS discovery keeps recording across WAN/rosbridge link drops and container restarts.
+  # Also writes px4_companion_<drone>.json into /var/lib/droneos.
   flight_spooler:
     build:
       context: ../..
@@ -181,21 +292,22 @@ services:
     network_mode: "host"
     ipc: "host"
     restart: unless-stopped
+    init: true
     volumes:
+      - *dds_profile
       - /var/lib/droneos:/var/lib/droneos
       - /var/lib/droneos/onboard_flights:/var/lib/droneos/onboard_flights
     environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
       - ROS_DOMAIN_ID=0
-      - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
-      - FASTRTPS_WHITELIST_INTERFACES=${FASTRTPS_WHITELIST_INTERFACES:-lo,tailscale0}
       - DRONEOS_ONBOARD_FLIGHTS_DIR=/var/lib/droneos/onboard_flights
       - DRONEOS_PX4_COMPANION_FILE=/var/lib/droneos/px4_companion_${DRONE_NAME:-drone1}.json
     depends_on:
       - drone_core
       - mavlink_router
     command: [
-      "ros2", "run", "flight_spooler", "flight_spooler",
+      "/root/ws_droneOS/install/flight_spooler/lib/flight_spooler/flight_spooler",
       "--drone", "${DRONE_NAME:-drone1}",
       "--dir", "/var/lib/droneos/onboard_flights",
       "--mavlink", "${SPOOLER_MAVLINK_URL:-udpin:127.0.0.1:14541}",
@@ -205,8 +317,8 @@ services:
     ]
 
   # --- Onboard ADS-B Traffic Bridge ---
-  # /<drone>/traffic_feed -> PX4 ADSB_VEHICLE (#246) on the local MAVLink hub (14542, no HEARTBEAT);
-  # onboard-receiver transponder_report -> /<drone>/traffic_in; DAA conflicts -> drone_core (/<drone>/traffic_conflict).
+  # /<drone>/traffic/feed -> PX4 ADSB_VEHICLE (#246) on the local MAVLink hub (14542, no HEARTBEAT);
+  # onboard-receiver ADSB_VEHICLE -> /<drone>/traffic/onboard; DAA conflicts -> drone_core (/<drone>/traffic/status).
   traffic_bridge:
     build:
       context: ../..
@@ -217,61 +329,96 @@ services:
     network_mode: "host"
     ipc: "host"
     restart: unless-stopped
+    init: true
+    volumes:
+      - *dds_profile
     environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
       - ROS_DOMAIN_ID=0
-      - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
-      - FASTRTPS_WHITELIST_INTERFACES=${FASTRTPS_WHITELIST_INTERFACES:-lo,tailscale0}
     depends_on:
       - drone_core
       - mavlink_router
     command: [
-      "ros2", "run", "traffic_bridge", "traffic_bridge",
+      "/root/ws_droneOS/install/traffic_bridge/lib/traffic_bridge/traffic_bridge",
       "--drone", "${DRONE_NAME:-drone1}",
       "--mavlink", "${TRAFFIC_MAVLINK_URL:-udpin:127.0.0.1:14542}",
       "--sysid", "${MAV_SYS_ID:-1}"
     ]
 
+  # --- Onboard PX4 Home Publisher ---
+  # PX4 MAVLink HOME_POSITION on the local MAVLink hub (14543, no HEARTBEAT) -> /fmu/out/home_position
+  # (px4_msgs/HomePosition, the topic PX4 v1.18 bridges itself); drone_core's only source of Home.
+  home_publisher:
+    build:
+      context: ../..
+      dockerfile: docker/prod/drone_core.Dockerfile
+      args:
+        DRONE_CORE_GIT_SHA: ${DRONE_CORE_GIT_SHA:?set DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)}
+    container_name: home_publisher_node
+    network_mode: "host"
+    ipc: "host"
+    restart: unless-stopped
+    init: true
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=0
+      - DRONE_NAME=${DRONE_NAME:-drone1}
+      - MAV_SYS_ID=${MAV_SYS_ID:-1}
+    depends_on:
+      - drone_core
+      - mavlink_router
+    command: [
+      "/root/ws_droneOS/install/geofence_loader/lib/geofence_loader/home_publisher",
+      "--mavlink", "${HOME_MAVLINK_URL:-udpin:127.0.0.1:14543}",
+      "--sysid", "${MAV_SYS_ID:-1}",
+      # NOTE: must match the drone_core service's px4_namespace.
+      "--px4-namespace", "/fmu/"
+    ]
+
   # --- Micro XRCE-DDS Agent Service ---
-  # Bridges communication between ROS 2 (DDS) and PX4 (Serial)
+  # Bridges PX4's uXRCE-DDS client on TELEM2 to ROS 2 (PX4 UXRCE_DDS_PTCFG=1 keeps its participant localhost-only)
   micro_agent:
     build:
       context: ../..
       dockerfile: docker/prod/micro_agent.Dockerfile
-    container_name: micro_agent_service # Explicit name for the running container
-    network_mode: "host" # ESSENTIAL: Use the host's network for core comms & PX4 device access
-    restart: unless-stopped # Optional: Restart policy
+    container_name: micro_agent_service
+    network_mode: "host"
+    ipc: "host"
+    restart: unless-stopped
+    init: true
     devices:
-      # Map the stable host symlink (created by udev rule in /etc/udev/rules.d/99-pixhawk.rules)
-      # to the path the agent expects inside the container (/dev/ttyUSB0).
-      # The agent command MUST use the container path (/dev/ttyUSB0).
-      - "/dev/pixhawk-telem2:/dev/ttyUSB0" # STABLE_HOST_SYMLINK:CONTAINER_PATH
+      - "${PX4_DDS_DEV:-/dev/px4-dds}:/dev/px4-dds"
+    volumes:
+      - *dds_profile
     environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-      # Increase ROS log verbosity
-      - ROS_LOG_SEVERITY_THRESHOLD=debug
-      # DDS Domain ID (must match across all containers)
       - ROS_DOMAIN_ID=0
-      # Whitelist specific interface for Fast-RTPS
-      - FASTRTPS_WHITELIST_INTERFACES=tailscale0
-      # DDS Discovery settings - Use ROS_DISCOVERY_SERVER for discovery server
-      - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
-    # --- Command for serial communication ---
-    command: > # Use multi-line format for clarity
-      bash -c "sleep 2 && \
-               MicroXRCEAgent serial --dev /dev/ttyUSB0 -b 921600"
-    # Note: Ensure the user running Docker on the host (e.g., 'ubuntu') has permission for /dev/ttyUSB0 (belongs to 'dialout' group).
-    # If not, run: sudo usermod -a -G dialout $USER (or relevant user) and then REBOOT or log out/in.
+    command:
+      - bash
+      - -c
+      - |
+        MicroXRCEAgent serial --dev /dev/px4-dds -b ${PX4_DDS_BAUD:-921600} &
+        agent=$$!
+        trap 'kill -TERM $$agent; wait $$agent; exit 0' TERM INT
+        wait $$agent
 
-# --- Camera Service ---
-  # Builds libcamera and rpicam-apps from source for camera support
+  # --- Camera Service ---
+  # Builds libcamera and rpicam-apps from source for camera support. Publishes /drone1/camera only: the HTTP stream
+  # (port 8080) is video_stream in docker-compose.web.yml.
   camera_service:
     build:
       context: ../..
       dockerfile: docker/dev/camera.dev.Dockerfile
     container_name: camera_service_node
     network_mode: "host"
+    ipc: "host"
     restart: unless-stopped
+    init: true
     privileged: true
     group_add:
       - video
@@ -281,25 +428,30 @@ services:
       - /dev/v4l-subdev0
       - /dev/media0
       - /dev/media1
+    volumes:
+      - *dds_profile
     environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-      - ROS_LOG_SEVERITY_THRESHOLD=debug
-      # DDS Domain ID (must match across all containers)
       - ROS_DOMAIN_ID=0
-      # DDS Discovery settings - Use ROS_DISCOVERY_SERVER for discovery server
-      - ROS_DISCOVERY_SERVER=${DISCOVERY_SERVER:?set DISCOVERY_SERVER=host:11811 in .env}
-      # Let netplan manage network interface priority (wlan0 preferred over wwan0)
-      - FASTRTPS_WHITELIST_INTERFACES=${NETWORK_INTERFACE:-all}
-      - DRONE_NAME=drone1 # Set a default drone name
-
-      # === VIDEO STREAMING CONFIGURATION ===
-      # Optimized for 4G bandwidth conservation
-      - VIDEO_WIDTH=${VIDEO_WIDTH:-320}        # 320p for low bandwidth
-      - VIDEO_HEIGHT=${VIDEO_HEIGHT:-240}      # 320x240 resolution
-      - VIDEO_FRAMERATE=${VIDEO_FRAMERATE:-1}  # 1fps for ultra-low bandwidth
-      - VIDEO_QUALITY=${VIDEO_QUALITY:-30}     # Low quality for compression
-      - STREAM_TYPE=${STREAM_TYPE:-ros_compressed} # Compressed stream
-      - VIDEO_FORMAT=${VIDEO_FORMAT:-XRGB8888} # Video format
+      - DRONE_NAME=drone1
+      # === CAMERA (sized for the landing check's people detection; see the BVLOS safety page) ===
+      # 1536x864: the Pi Camera Module 3's full-field binned mode (a Module 2 crops it from 1640x1232 top and bottom),
+      # so the horizontal field of view stays the module's whole one (CAMERA_HFOV_DEG). From the 25 m standoff
+      # (RTL_DESCEND_ALT, camera 45 deg down: ~35 m slant) that is ~18 px per metre at ~100 deg, more than the
+      # 1280x960 sim camera the detector was validated with (~15 px/m; tiles of 200 px -> the 300 px model input).
+      # 320x240 gave ~4 px/m: a person was 2 px wide.
+      # 5 fps: the occupancy rule confirms a person after 3 detections within 4 s (lz_rules.py CONFIRM_HITS /
+      # CONFIRM_WINDOW) during a 5 s look; the detector analyses at most 5 frames/s (max_infer_hz) and hit a person
+      # at 30 m in about 1 of 3 frames in the sim, so it needs >= ~2.3 analysed frames/s. 1 fps gave at most 4
+      # frames per window (~1.3 expected hits): a person was never confirmed. Stream cost: the Command Center's view
+      # asks 640x480 MJPEG q50, ~25 kB/frame, so ~1 Mbit/s while the camera view is open.
+      - VIDEO_WIDTH=${VIDEO_WIDTH:-1536}
+      - VIDEO_HEIGHT=${VIDEO_HEIGHT:-864}
+      - VIDEO_FRAMERATE=${VIDEO_FRAMERATE:-5}
+      - VIDEO_QUALITY=${VIDEO_QUALITY:-50}      # JPEG quality of /drone1/camera/compressed
+      # RGB888 is published as bgr8, which object_detector reads (it drops XRGB8888's bgra8 frames).
+      - VIDEO_FORMAT=${VIDEO_FORMAT:-RGB888}
     command:
       - bash
       - -c
@@ -308,24 +460,28 @@ services:
           udevadm trigger
           . /opt/ros/humble/setup.bash
           . /root/ros2_ws/install/setup.bash
-          # Create a dummy calibration file to suppress warnings initially
           mkdir -p /root/.ros/camera_info/
           touch "/root/.ros/camera_info/drone1_camera.yaml"
-          # Start web_video_server in background with optimized settings for 4G
-          ros2 run web_video_server web_video_server --ros-args \
-            -p port:=8080 \
-            -p default_stream_type:=${STREAM_TYPE} \
-            -p quality:=${VIDEO_QUALITY} \
-            -p framerate:=${VIDEO_FRAMERATE} &
-          # Start camera node with low-bandwidth settings
-          exec ros2 run camera_ros camera_node --ros-args \
+          # camera_ros publishes ~/image_raw (node "camera"); remap to /drone1/camera, the topic the
+          # object detector and the web UI's camera view (/camera/stream?topic=/<drone>/camera) use.
+          # The VIDEO_ values are read from the environment above when the container starts ($$ escapes compose's
+          # own interpolation), so its defaults apply without a .env; interpolated by compose, an unset one was empty.
+          # The frame rate is the libcamera FrameDurationLimits control, in microseconds.
+          frame_us=$$((1000000 / VIDEO_FRAMERATE))
+          exec /root/ros2_ws/install/camera_ros/lib/camera_ros/camera_node --ros-args \
+            --log-level ${ROS_LOG_LEVEL:-info} \
+            -r /camera/image_raw:=/drone1/camera \
+            -r /camera/image_raw/compressed:=/drone1/camera/compressed \
+            -r /camera/camera_info:=/drone1/camera_info \
             -p camera:=0 \
-            -p width:=${VIDEO_WIDTH} \
-            -p height:=${VIDEO_HEIGHT} \
-            -p format:=${VIDEO_FORMAT} \
+            -p width:=$$VIDEO_WIDTH \
+            -p height:=$$VIDEO_HEIGHT \
+            -p format:=$$VIDEO_FORMAT \
+            -p "FrameDurationLimits:=[$$frame_us,$$frame_us]" \
+            -p jpeg_quality:=$$VIDEO_QUALITY \
             -p frame_id:=drone1_camera_link \
             -p camera_info_url:=file:///root/.ros/camera_info/drone1_camera.yaml
 
 volumes:
-  logs: # Declares that the host path './logs' is expected
+  logs:
     driver: local

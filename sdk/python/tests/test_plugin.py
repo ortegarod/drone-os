@@ -219,7 +219,7 @@ def test_duplicate_start_and_no_ui(tmp_path):
 
 def test_event_stream_reconnects_and_passes_detections():
     msgs = [['{"command": "hold"}', '{"command": "detected", "sighting": {"id": "d-1"}}'], ['{"command": "detected", "sighting": {"id": "d-2"}}']]
-    got, urls = [], []
+    got, urls, headers = [], [], []
 
     class WS:
         def __init__(self, batch):
@@ -233,8 +233,9 @@ def test_event_stream_reconnects_and_passes_detections():
                 return self.batch.pop(0)
             raise ConnectionError("dropped")
 
-    def connect(url, open_timeout=5):
+    def connect(url, open_timeout=5, additional_headers=None):
         urls.append(url)
+        headers.append(additional_headers)
         if not msgs:
             raise ConnectionError("down")
         return WS(msgs.pop(0))
@@ -253,7 +254,8 @@ def test_event_stream_reconnects_and_passes_detections():
         time.sleep(0.01)
     lis.stop.set()
     lis.join(2)
-    assert got == ["d-1", "d-2"] and urls[0] == "ws://127.0.0.1:8090/api/v1/events?token=tok&drone=drone1"
+    assert got == ["d-1", "d-2"] and urls[0] == "ws://127.0.0.1:8090/api/v1/events?drone=drone1"
+    assert headers[0] == {"Authorization": "Bearer tok"}  # never in the URL: query strings end up in access logs
 
 
 def test_fence_in_the_drones_own_north_east(tmp_path):
@@ -269,8 +271,9 @@ def test_fence_in_the_drones_own_north_east(tmp_path):
             if path == "/api/v1/config":
                 return {"geofence": {"radius_m": 300.0, "max_altitude_m": 120.0}}
             s = super().request(method, path, body, timeout, raw)
-            if method == "GET":   # the drone is 3 m N, 4 m E of home
+            if method == "GET":   # the drone is 3 m N, 4 m E of PX4 Home
                 s["gps"] = {"lat": lat + 3 / m, "lon": lon + 4 / (m * k)}
+                s["home"] = {"lat": lat, "lon": lon, "alt_amsl": 400.0, "valid": True}
             return s
 
     p, c = make(tmp_path, F())
@@ -535,7 +538,8 @@ def test_fence_for_job_fence_and_altitude_band_use_flight_area_and_drone_goto_do
         def request(self, method, path, body=None, timeout=30, raw=False):
             s = super().request(method, path, body, timeout, raw)
             if method == "GET" and path.endswith("/drones/drone1"):
-                s = {**s, "gps": {"lat": lat, "lon": lon, "valid": True}, "position": {"north": 0.0, "east": 0.0, "altitude": 0.0}}
+                s = {**s, "gps": {"lat": lat, "lon": lon, "valid": True}, "position": {"north": 0.0, "east": 0.0, "altitude": 0.0},
+                     "home": {"lat": lat, "lon": lon, "alt_amsl": 400.0, "valid": True}}
             return s
 
     p, _ = make(tmp_path, FlightAreaFleet())
@@ -564,3 +568,31 @@ def test_fence_for_job_fence_and_altitude_band_use_flight_area_and_drone_goto_do
     job_err = Job(p_err, {"id": "jf_err", "drone": "drone1", "operator": "alice"}, {})
     with pytest.raises(DroneError, match="cannot verify geofence"):
         job_err.fence()
+
+
+def test_fence_for_uses_live_px4_limits_with_droneos_fallback(tmp_path):
+    class Live(Fleet):
+        def __init__(self, limits, pinned):
+            super().__init__()
+            self.limits, self.pinned = limits, pinned
+
+        def request(self, method, path, body=None, timeout=30, raw=False):
+            if path == "/api/v1/config":
+                return {"geofence": self.pinned, "pinned": self.pinned, "live": {"drone1": self.limits}}
+            s = super().request(method, path, body, timeout, raw)
+            if method == "GET" and path == "/api/v1/drones/drone1":
+                s["limits"] = self.limits
+            return s
+
+    pinned = {"radius_m": None, "max_altitude_m": 50.0}
+    # Live PX4 limits tighter than the pins: they win
+    p, _ = make(tmp_path / "a", Live({"gf_max_hor_dist": 250.0, "gf_max_ver_dist": 45.0, "mpc_xy_cruise": 8.0}, pinned))
+    f = p.fence_for("drone1")
+    assert f["max_altitude_m"] == 45.0 and f["radius"] == 250.0
+    # PX4 limits disabled (0) or not reported: the pin, else DroneOS's own 120 m bound; no radius
+    p, _ = make(tmp_path / "b", Live({"gf_max_hor_dist": 0.0, "gf_max_ver_dist": None, "mpc_xy_cruise": None}, pinned))
+    f = p.fence_for("drone1")
+    assert f["max_altitude_m"] == 50.0 and f["radius"] is None
+    p, _ = make(tmp_path / "c", Live({"gf_max_hor_dist": None, "gf_max_ver_dist": 500.0, "mpc_xy_cruise": None},
+                                     {"radius_m": None, "max_altitude_m": None}))
+    assert p.fence_for("drone1")["max_altitude_m"] == 120.0

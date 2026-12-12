@@ -20,6 +20,7 @@ SIM_MAVHUB=${SIM_MAVHUB:-1}                 # 1: (re)start per-drone local MAVLi
 SIM_GEOFENCE=${SIM_GEOFENCE:-1}             # 1: (re)start the geofence loaders with the sim
 SIM_SPOOLER=${SIM_SPOOLER:-1}               # 1: (re)start the onboard flight spoolers with the sim
 SIM_TRAFFIC=${SIM_TRAFFIC:-1}               # 1: (re)start the onboard ADS-B traffic bridges with the sim
+SIM_HOME=${SIM_HOME:-1}                     # 1: (re)start the PX4 Home publishers (HOME_POSITION -> ROS 2) with the sim
 SIM_POST_UP=${SIM_POST_UP:-}                # shell command run at the end of sim_up (e.g. restart containers)
 if [ -f "$SIM_DIR/worlds/local/$SIM_WORLD.env" ]; then WORLD_ENV=$SIM_DIR/worlds/local/$SIM_WORLD.env
 elif [ -f "$SIM_DIR/worlds/$SIM_WORLD.env" ]; then WORLD_ENV=$SIM_DIR/worlds/$SIM_WORLD.env

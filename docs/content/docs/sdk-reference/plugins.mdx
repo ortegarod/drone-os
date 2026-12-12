@@ -121,7 +121,16 @@ Anything else it serves (reports, photos, settings) is reachable by operators th
 localhost: the fleet API is the only door.
 
 Useful from the fleet API:
-- `GET /api/v1/drones/{name}?raw=1`: state (position, altitude, battery, mode, capabilities...).
+- `GET /api/v1/drones/{name}?raw=1`: state (position north/east from PX4 Home and altitude above it, `null` while Home is unknown; battery, mode, capabilities...).
+  It also carries PX4's own configuration from its live parameters (`null` when PX4 doesn't report one):
+  - `limits`: `gf_max_hor_dist`, `gf_max_ver_dist` (PX4's distance and height limits from Home; 0 = off), `mpc_xy_cruise`.
+  - `battery.thresholds`: PX4's `low` / `crit` / `emergency` fractions; `battery.warning` is PX4's own verdict.
+  - `px4_failsafes`: what PX4 does on `link_loss`, `rc_loss`, `low_battery`, `geofence` and `flight_time`, each as `{trigger, known, action, text, params}`.
+  - `landed_state`: `UNKNOWN`, `ON_GROUND` (armed, not yet taken off), `AIRBORNE`, or `LANDED` (disarmed, or touched down before PX4's auto-disarm). `disarmed_in_air` and `last_disarm_reason` come with it.
+
+  `GET /api/v1/config` has the release pins (`pinned`) and each drone's live limits (`live`). `fence()` / `fence_for()`
+  use the tightest of the live limits, the pins and the fence. With none of them, the ceiling is DroneOS's own 120 m bound.
+  The fleet API refuses heights above live `GF_MAX_VER_DIST` and points beyond live `GF_MAX_HOR_DIST`, never clamps them.
 - WebSocket `/api/v1/events?token=...[&drone=]`: every command, job start/end and PX4 "finished" event as it happens.
 - `GET /api/v1/drones/{name}/job`: the drone's current job.
 - `GET /api/v1/geofence`: the property fence (inclusion/exclusion polygons in lat/lon, height limit) and which drones
@@ -149,14 +158,16 @@ function status(ctx) { return 'point 2/4' }   // short status (plain function)
 export default { Planner, Live, Report, overlay, status };
 ```
 
-`window.DroneOS` exports `{ React, h, api, command, blobUrl, version }` (`h = React.createElement`, `api(method, path, body)` for `/api/v1` calls, `command(drone, cmd, body)` for drone commands, `blobUrl(path)` for authenticated binary/photo object URLs, and `version: 1`). Plugin UIs render standard HTML elements styled with the Command Center layout classes (`.mn-block`, `.mn-title`, `.cc-sub`, `.cc-row`, `.cc-buttons`, `.cc-hint`, `.cc-warnline`, `.cc-pill`, `.cc-progress`, `.pr-grid`, `.pr-thumb`, `.pr-modal`, `button.go`, `button.warn`).
+`window.DroneOS` exports `{ React, h, api, blobUrl, ui, version, sandboxed }` (`h = React.createElement`, `api(method, path, body)` for `/api/v1` calls, `blobUrl(path)` for binary/photo object URLs under your own `/plugins/<id>/`, `ui` for the shared components, `version: 2`, `sandboxed: true`). Plugin UIs render standard HTML elements styled with the Command Center layout classes (`.mn-block`, `.mn-title`, `.cc-sub`, `.cc-row`, `.cc-buttons`, `.cc-hint`, `.cc-warnline`, `.cc-pill`, `.cc-progress`, `.pr-grid`, `.pr-thumb`, `.pr-modal`, `button.go`, `button.warn`).
+
+Each plugin view runs in its own `<iframe sandbox="allow-scripts">` (opaque origin: no cookies, storage or access to the page; CSP `connect-src 'none'`). `api`, `blobUrl` and `ctx` are messages to the Command Center, which makes the call with the operator's session only if the plugin may: any method on its own `/plugins/<id>/...`; `GET /geofence`, `/config`, `/me`, `/drones`, `/drones/<drone>`, `/drones/<drone>/job`, `/jobs?plugin=<id>`; and `POST /drones/<drone>/job` with `plugin: "<id>"`. Everything else gets `403`. There is no `command()` (use `ctx.returnHome()`), modals stay inside the plugin's panel, and a UI that fails to load or doesn't start within 5 s shows "Plugin UI failed to load" instead.
 
 `ctx` has: `drone`, `d` (live state), `job` (current job or null), `home`, `busy`,
 `run(label, fn)` (runs a call with a toast + log refresh), `api(method, path, body)` (fleet API),
 `mission` (the drone's onboard mission progress), `map.pick(prompt)` (operator clicks a point → `{north, east}`),
 `map.draw(shapes, handlers)` (what the open screen shows on the map), `returnHome()`.
 
-Shapes (position as `north`/`east` meters from the drone's home, or `lat`/`lon`):
+Shapes (position as `north`/`east` meters from the drone's PX4 Home, or `lat`/`lon`):
 `{type: 'circle', radius}`, `{type: 'line', points: [[n, e], ...], closed?, dashed?}`, `{type: 'marker', clickable?}`,
 `{type: 'photo', n}` (a clickable photo spot), `{type: 'route', points, editable?, kind?: 'draft'|'active'}` (numbered points;
 editable ones can be dragged and right-click removes a point). Each takes optional `id`, `color`, `label`.

@@ -15,16 +15,18 @@ Env:  ROSBRIDGE_HOST / ROSBRIDGE_PORT   where drone_core's rosbridge is
       FLEET_API_GEOFENCE                the property geofence (polygons in lat/lon; private: mode 600)
       FLEET_API_ADSB_URL                air traffic feed: https://api.adsb.lol (default, ODbL), a local readsb
                                         http://<box>:8080/data/aircraft.json, or "off" (injected tracks only)
-      FLEET_API_ADSB_API_KEY            optional adsb.lol feeder key (sent as api-auth)
+      FLEET_API_ADSB_API_KEY            optional adsb.lol API key (sent as x-api-key)
 """
 
 import asyncio
 import calendar
+import contextvars
 import hashlib
 import json
 import math
 import logging
 import os
+import re
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -44,8 +46,29 @@ import traffic as trafficmod
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("fleet_api")
 
+_QUERY_SECRET = re.compile(r"([?&](?:token|access_token|api_key)=)[^&\s\"']*", re.IGNORECASE)
+
+
+class RedactQueryTokens(logging.Filter):
+    """Blank ?token= (and similar) in uvicorn's access lines. Browsers can't put a header on a WebSocket, so
+    /api/v1/events, /telemetry and /traffic/stream still accept the token in the query string; the log must not
+    keep it."""
+
+    def filter(self, record):
+        if isinstance(record.msg, str):
+            record.msg = _QUERY_SECRET.sub(r"\1<redacted>", record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(_QUERY_SECRET.sub(r"\1<redacted>", a) if isinstance(a, str) else a for a in record.args)
+        return True
+
+
+for _name in ("uvicorn.access", "uvicorn.error"):  # HTTP access lines; WebSocket "[accepted]" lines
+    logging.getLogger(_name).addFilter(RedactQueryTokens())
+
 CONTROL_TIMEOUT = 15 * 60  # an idle hold expires after 15 minutes without commands
 JOB_ORPHAN_S = 120          # a job whose drone has been landed this long, unended, is ended as failed
+HOME_SETTLE_S = 10.0       # PX4 sets Home itself right after arming and takeoff: not an in-flight change
+HOME_MOVED_M = 0.5         # a Home "change" that moves it less than this is the same Home
 PLUGIN_LOST_S = 15          # a job whose plugin hasn't answered for this long is ended and the drone sent home
 WATCH_EVERY_S = 5
 FENCE_RESEND_MIN_S = 5      # a fence the loader hasn't confirmed is re-sent after this, doubling each time...
@@ -63,6 +86,40 @@ def in_failsafe_or_return(state, *, include_return=True):
 # ---------------------------------------------------------------------------
 # Operators (auth)
 # ---------------------------------------------------------------------------
+
+# Which client (and plugin UI) sent the HTTP request being handled: {"client", "plugin"} from the
+# X-DroneOS-Client / X-DroneOS-UI-Plugin headers. Recorded in the command log for audit only;
+# it never decides what an operator may do.
+VIA_HEADERS = {b"x-droneos-client": "client", b"x-droneos-ui-plugin": "plugin"}
+_via = contextvars.ContextVar("via", default=None)
+
+
+def via_of(headers):
+    """{"client", "plugin"} from raw ASGI headers, values cut to 64 safe characters; None when neither is sent."""
+    via = {}
+    for k, v in headers:
+        key = VIA_HEADERS.get(k.lower())
+        if key:
+            clean = re.sub(r"[^A-Za-z0-9._-]", "_", v.decode("latin-1"))[:64]
+            if clean:
+                via[key] = clean
+    return via or None
+
+
+class ViaMiddleware:
+    """Makes the request's via available to CommandLog.write while the request runs."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        reset = _via.set(via_of(scope["headers"]))
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _via.reset(reset)
+
 
 def load_tokens(path):
     p = Path(path).expanduser()
@@ -175,6 +232,9 @@ class CommandLog:
 
     def write(self, **entry):
         entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **entry}
+        via = _via.get()
+        if via and "via" not in entry:
+            entry["via"] = via
         with self._lock, self.path.open("a") as f:
             f.write(json.dumps(entry) + "\n")
         log.info("%s", entry)
@@ -249,6 +309,8 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
     )
 
     def fence_home(name):
+        """The drone's PX4 Home (lat, lon) from drone_core, or None while it's unknown or PX4 flags it invalid.
+        Fence, flight-area and rally points are checked in N/E metres from it (geofence.home_of)."""
         snap = fleet.snapshot(name)
         if not snap or snap[0].get("home_position_valid") is False:
             return None
@@ -256,7 +318,7 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
 
     def home_known(name):
         """PX4 has a valid Home and we have it. False when drone_core says home_position_valid is false
-        (lat/lon can be a stale last fix then), or when there's no snapshot or position yet."""
+        or has no valid Home, or when there's no snapshot yet."""
         return fence_home(name) is not None
 
     FENCE_WIRE_KEYS = (
@@ -270,7 +332,9 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
 
     def fence_message(name):
         """What the drone's fence loader gets on /<drone>/geofence: the flight area if it's this drone's
-        site, else null (PX4 keeps only its cylinder). hash = what /<drone>/geofence_status echoes."""
+        site, else null (PX4 keeps only its cylinder). "px4": GF_ACTION / RTL_TYPE / cleared ceiling from the
+        release manifest (geofence.px4_block). hash = what /<drone>/geofence_status echoes; it covers the px4
+        block too, so a manifest change re-sends and the loader re-applies."""
         f = fence.get()
         applies = bool(f) and fence.applies(fence_home(name))
         if applies:
@@ -278,8 +342,9 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
             body = {k: (fa[k] if k in fa else f[k]) for k in FENCE_WIRE_KEYS}
         else:
             body = None
-        h = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:12]
-        return {"fence": body, "hash": h}
+        px4 = geomod.px4_block(gate.manifest())
+        h = hashlib.sha256(json.dumps({"fence": body, "px4": px4}, sort_keys=True).encode()).hexdigest()[:12]
+        return {"fence": body, "hash": h, "px4": px4}
 
     fence_sent = {}  # name -> (hash, sent_at, wait_s): the last fence message sent to the drone and its re-send backoff
 
@@ -459,7 +524,7 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
             fleet.start()
         threading.Thread(target=watch_jobs, name="job-watchdog", daemon=True).start()
         threading.Thread(target=traffic.run, name="traffic", daemon=True).start()
-        threading.Thread(target=run_landing_guard, name="landing-guard", daemon=True).start()
+        threading.Thread(target=run_alert_ticks, name="alert-ticks", daemon=True).start()
         yield
         stop_watch.set()
         traffic.stop()
@@ -467,6 +532,7 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
             fleet.stop()
 
     app = FastAPI(title="DroneOS Fleet API", version="1.0", lifespan=lifespan)
+    app.add_middleware(ViaMiddleware)
     app.state.fleet, app.state.control, app.state.log = fleet, control, commands_log
     app.state.check_orphans = app_check_orphans
     app.state.check_plugins = check_plugins
@@ -512,11 +578,44 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
                 with failsafe_lock:
                     failsafe_running.discard(drone)
 
+    home_seen = {}   # name -> (Home, armed since, airborne since) for in-flight Home changes
+
+    def note_home_change(name, state, now=None):
+        """Log once when PX4 moves Home while the drone flies (COM_HOME_IN_AIR, DO_SET_HOME): heights and N/E
+        from Home follow it from then on. A change = a new update_count with Home somewhere else (the count
+        alone restarts with the MAVLink Home source). PX4 itself sets Home at arming and at takeoff detection
+        (Commander.cpp:616, 2103), so changes within HOME_SETTLE_S of either are not reported."""
+        now = time.monotonic() if now is None else now
+        home = fleetmod.home_of_state(state)
+        armed = state.get("arming_state") == "ARMED"
+        airborne = state.get("landing_state") == "AIRBORNE"
+        with failsafe_lock:
+            prev, armed_t, air_t = home_seen.get(name, (None, None, None))
+            armed_t = (armed_t or now) if armed else None
+            air_t = (air_t or now) if airborne else None
+            home_seen[name] = (home or prev, armed_t, air_t)
+        if (home is None or prev is None or home["update_count"] == prev["update_count"] or not armed
+                or now - armed_t < HOME_SETTLE_S or air_t is None or now - air_t < HOME_SETTLE_S):
+            return
+        moved = math.dist((home["x"], home["y"], home["z"]), (prev["x"], prev["y"], prev["z"]))
+        if moved < HOME_MOVED_M:
+            return
+        msg = (f"PX4 Home changed in flight: now {home['lat']:.7f}, {home['lon']:.7f}"
+               + (f", {home['alt_amsl']:.1f} m AMSL" if home["alt_amsl"] is not None else "")
+               + "; heights and positions are now relative to the new Home")
+        commands_log.write(operator="px4", drone=name, command="home_changed",
+                           args={"lat": home["lat"], "lon": home["lon"], "alt_amsl": home["alt_amsl"],
+                                 "update_count": home["update_count"], "moved_m": round(moved, 2)}, ok=True, message=msg)
+
     def on_state(name, state=None):
         """Stop an active job as soon as its drone enters a PX4 failsafe, off the rosbridge receive thread."""
         if state is None:
             snap = fleet.snapshot(name)
             state = snap[0] if snap else {}
+        try:
+            note_home_change(name, state)
+        except Exception:
+            log.exception("home change check failed for %s", name)
         fs = in_failsafe_or_return(state, include_return=False)
         with failsafe_lock:
             prev = failsafe_seen.get(name, False)
@@ -557,18 +656,29 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
             raise HTTPException(401, "missing or invalid token")
         return name
 
+    def ws_operator(ws, token):
+        """Operator for a WebSocket: an Authorization: Bearer header first, else ?token= (kept for older
+        clients). Other schemes (e.g. Basic added by a proxy) are not ours and are ignored."""
+        scheme, _, value = ws.headers.get("authorization", "").partition(" ")
+        if scheme.lower() == "bearer":
+            token = value.strip()
+        return who(token) if token else None
+
     def drone_view(name):
         snap = fleet.snapshot(name)
         if snap is None:
             raise HTTPException(404, f"unknown drone {name}")
-        state, online, home_z = snap
-        view = fleetmod.summarize(name, state, online, home_z, control.holder(name))
+        state, online, _ = snap
         caps = getattr(fleet, "capabilities", None)
-        view["capabilities"] = caps(name) if caps else None
+        cap = caps(name) if caps else None
+        view = fleetmod.summarize(name, state, online, control.holder(name),
+                                  px4_params=cap.get("px4_params") if isinstance(cap, dict) else None)
+        view["capabilities"] = cap
         dets = getattr(fleet, "detections", None)
         # object detector, if one runs for this drone; objects get a ground position when the camera geometry is known
         view["detections"] = fleetmod.place_detections(dets(name), view) if dets else None
         view["job"] = (jobs.active(name) or {}).get("plugin")
+        view["landing_check"] = landing_check_view(name)
         return view, state
 
     def all_drones(raw=False):
@@ -588,10 +698,19 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
 
     @app.get("/api/v1/config")
     def config(op: str = Depends(operator)):
-        # Mirrors the PX4 geofence params set on the drones (GF_MAX_HOR_DIST / GF_MAX_VER_DIST);
-        # max_speed_mps comes from the release manifest's MPC_XY_VEL_MAX pin.
-        return {"geofence": {"radius_m": float(os.environ.get("FLEET_GEOFENCE_RADIUS_M", "300")),
-                             "max_altitude_m": float(os.environ.get("FLEET_GEOFENCE_MAX_ALT_M", "120"))},
+        # PX4's fence limits: GF_MAX_HOR_DIST = horizontal distance from PX4 Home, GF_MAX_VER_DIST = height above
+        # PX4 Home. "pinned" (and "geofence", kept for older clients): the release manifest pins, which preflight
+        # makes the drones match; null when not pinned. "live": what each drone's PX4 reports (fleet.px4_limits;
+        # null = not reported, <= 0 = limit disabled). max_speed_mps comes from the MPC_XY_VEL_MAX pin.
+        m = gate.manifest()
+        pinned = {"radius_m": preflightmod.pinned_max(m, "GF_MAX_HOR_DIST"),
+                  "max_altitude_m": preflightmod.pinned_max(m, "GF_MAX_VER_DIST")}
+        caps = getattr(fleet, "capabilities", None)
+        live = {}
+        for n in fleet.names():
+            cap = caps(n) if caps else None
+            live[n] = fleetmod.px4_limits(cap.get("px4_params") if isinstance(cap, dict) else None)
+        return {"geofence": dict(pinned), "pinned": pinned, "live": live,
                 "max_speed_mps": preflightmod.max_speed_mps()}
 
     def pilot(op: str = Depends(operator)):
@@ -836,7 +955,6 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
         view, state = drone_view(name)
         if raw:
             view["raw"] = state
-            view["home_z"] = fleet.snapshot(name)[2]
         return view
 
     @app.get("/api/v1/drones/{name}/sightings")
@@ -882,9 +1000,16 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
         fleet._events_fn = _flight_events
 
     # -- air traffic --------------------------------------------------
+    _AVOID_PHASES = {0: "START", 1: "ESCALATED", 2: "CLEARED", 3: "ALERT_ONLY"}
+    _AVOID_ACTIONS = {0: "NONE", 1: "HOLD", 2: "DESCEND_HOLD", 3: "LAND", 4: "RTL"}
+    _AVOID_RESULTS = {0: "accepted", 1: "rejected", 2: "no_ack", 3: "not_sent"}
+    _AVOID_DATUMS = {0: "unknown", 1: "pressure", 2: "hae"}
+    traffic_ref = [traffic]
+
     def traffic_drones():
-        """Online drones with a valid GPS position: what the traffic engine checks against."""
+        """Online drones with a valid GPS position: own HAE from DroneState and own pressure alt from TrafficStatus."""
         out = {}
+        svc = traffic_ref[0]
         for n in fleet.names():
             snap = fleet.snapshot(n)
             if not snap or not snap[1]:
@@ -895,154 +1020,226 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
                 continue
             caps = getattr(fleet, "capabilities", lambda n: None)(n) or {}
             params = caps.get("px4_params") or {}
-            out[n] = {"lat": float(lat), "lon": float(lon), "alt_m": float(s.get("altitude") or 0.0),
-                      "vn": float(s.get("velocity_x") or 0.0), "ve": float(s.get("velocity_y") or 0.0),
-                      "vd": float(s.get("velocity_z") or 0.0), "armed": s.get("arming_state") == "ARMED",
-                      "limits": {k: params.get(k) for k in trafficmod.DEFAULT_LIMITS if params.get(k) is not None}}
+            hae = fleetmod._finite(s.get("altitude_ellipsoid"))
+            st = svc.status_for(n) if (svc is not None and hasattr(svc, "status_for")) else None
+            own_p_ok = bool(st and st.get("fresh") and st.get("own_pressure_valid") and st.get("own_alt_pressure_m") is not None)
+            own_p = float(st["own_alt_pressure_m"]) if own_p_ok else None
+            if hae is None and st and st.get("fresh") and st.get("own_hae_valid") and st.get("own_alt_hae_m") is not None:
+                hae = float(st["own_alt_hae_m"])
+            out[n] = {
+                "lat": float(lat),
+                "lon": float(lon),
+                "own_pressure_valid": own_p_ok,
+                "own_alt_pressure_m": own_p,
+                "own_hae_valid": hae is not None,
+                "own_alt_hae_m": hae,
+                "vn": float(s.get("velocity_x") or 0.0),
+                "ve": float(s.get("velocity_y") or 0.0),
+                "vd": float(s.get("velocity_z") or 0.0),
+                "armed": s.get("arming_state") == "ARMED",
+                "limits": {k: params.get(k) for k in trafficmod.DEFAULT_LIMITS if params.get(k) is not None},
+            }
         return out
 
-    # Modes where traffic must not be answered by switching the drone to Return: already returning or landing,
-    # or a pilot flying it by hand (PX4's own NAV_TRAFF_AVOID still acts there).
-    NO_TRAFFIC_ABORT = {"AUTO_RTL", "AUTO_LAND", "AUTO_PRECLAND", "AUTO_DESCEND", "TERMINATION", "MANUAL", "ALTCTL",
-                        "POSCTL", "POSITION_SLOW", "ACRO", "STAB"}
-    avoid_lock = threading.Lock()
-    last_avoid = {}   # (drone, icao) -> monotonic time the fleet API aborted for it
-
-    def traffic_abort(name, c):
-        """NFR-003: a warning-tier conflict (DroneOS's own conflict test, or PX4 parity flag px4_acts) ends the
-        drone's job and sends it home right away — or lands it if Return is refused — in any mode a job flies
-        (OFFBOARD, PATROL, AUTO_LOITER goto, ORBIT...), so no plugin can steer it back into traffic. PX4 may also
-        act on its own via NAV_TRAFF_AVOID (including receding traffic); drone_core does the same onboard."""
-        snap = fleet.snapshot(name)
-        if not snap or not snap[1] or snap[0].get("arming_state") != "ARMED":
-            return
-        mode = snap[0].get("nav_state") or "UNKNOWN"
-        who = c.get("callsign") or c.get("icao")
-        if jobs.active(name):
-            stop_job(name, "traffic", f"traffic conflict: aircraft {who} {c['range_m']:.0f} m away")
-        if mode in NO_TRAFFIC_ABORT:
-            return
-        base_args = {"icao": c.get("icao"), "callsign": c.get("callsign"), "range_m": c.get("range_m"),
-                     "rel_alt_m": c.get("rel_alt_m"), "prev_mode": mode, "by": "fleet_api"}
-        try:
-            fleetmod.COMMANDS["return_home"](fleet, name, {})
-            with avoid_lock:
-                last_avoid[(name, c.get("icao"))] = time.monotonic()
-            commands_log.write(operator="traffic", drone=name, command="traffic_avoidance_triggered",
-                               args={**base_args, "action": "AUTO_RTL", "result": "accepted"},
-                               ok=True, message=f"drone left {mode} for AUTO_RTL: aircraft {who}")
-            return
-        except Exception as rtl_err:
-            try:
-                fleetmod.COMMANDS["land"](fleet, name, {})
-                with avoid_lock:
-                    last_avoid[(name, c.get("icao"))] = time.monotonic()
-                commands_log.write(
-                    operator="traffic", drone=name, command="traffic_avoidance_triggered",
-                    args={**base_args, "action": "LAND", "result": "accepted", "rtl_error": str(rtl_err)},
-                    ok=True, message=f"drone left {mode} for LAND (return_home refused: {rtl_err}): aircraft {who}",
-                )
-                return
-            except Exception as land_err:
-                reason = f"RTL: {rtl_err}; LAND: {land_err}"
-                commands_log.write(
-                    operator="traffic", drone=name, command="traffic_avoidance_triggered",
-                    args={**base_args, "action": "NONE", "result": "failed", "reason": reason},
-                    ok=False, message=f"could not abort {mode} for aircraft {who}: {reason}",
-                )
-                commands_log.write(
-                    operator="traffic", drone=name, command="traffic_avoidance_failed",
-                    args={**base_args, "action": "NONE", "result": "failed", "reason": reason},
-                    ok=False, message=f"ALERT: traffic avoidance failed on {name} for aircraft {who} ({reason}); pilot action required",
-                )
-
     def traffic_alert(name, c):
+        """Pilot/log alert only: onboard drone_core is the single authority that commands traffic manoeuvres."""
         rel_alt = c.get("rel_alt_m")
-        alt_part = f", {rel_alt:+.0f} m relative altitude" if rel_alt is not None else ", co-altitude (altitude unknown)"
-        commands_log.write(operator="traffic", drone=name, command="traffic_alert",
-                           args={k: c.get(k) for k in ("icao", "callsign", "tier", "px4_acts", "stale", "range_m",
-                                                       "rel_alt_m", "ttc_s", "cpa_m", "closing_mps")},
-                           ok=c["tier"] != "warning",
-                           message=f"{c['tier']}: aircraft {c.get('callsign') or c['icao']} {c['range_m']:.0f} m away"
-                                   + alt_part
-                                   + (f", {c['ttc_s']:.0f} s to collision" if c.get("ttc_s") is not None else ""))
-        if c["tier"] == "warning":
-            traffic_abort(name, c)
+        datum = c.get("alt_datum") or "unknown"
+        if rel_alt is not None and datum != "unknown":
+            alt_part = f", {rel_alt:+.0f} m relative altitude ({datum})"
+        else:
+            alt_part = ", co-altitude (datum unknown)"
+        t_lowc = c.get("time_to_loss_of_wc_s")
+        if t_lowc is None:
+            t_lowc = c.get("ttc_s")
+        time_part = f", {t_lowc:.0f} s to loss of well clear" if t_lowc is not None else ""
+        commands_log.write(
+            operator="traffic",
+            drone=name,
+            command="traffic_alert",
+            args={
+                k: c.get(k)
+                for k in (
+                    "icao",
+                    "callsign",
+                    "tier",
+                    "alt_datum",
+                    "stale",
+                    "kinematics_assumed",
+                    "range_m",
+                    "rel_alt_m",
+                    "time_to_loss_of_wc_s",
+                    "ttc_s",
+                    "t_cpa_s",
+                    "hmd_m",
+                    "cpa_m",
+                    "closing_mps",
+                )
+            },
+            ok=c["tier"] != "warning",
+            message=f"{c['tier']}: aircraft {c.get('callsign') or c['icao']} {c['range_m']:.0f} m away"
+            + alt_part
+            + time_part,
+        )
+
+    def _norm_avoid_enum(raw, table, default):
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return table.get(raw, default)
+        if isinstance(raw, str) and raw.strip():
+            s = raw.strip()
+            for v in table.values():
+                if v.lower() == s.lower():
+                    return v
+            if s.lower() == "failed":
+                return "rejected"
+            return s
+        return default
 
     def traffic_avoidance(name, msg):
-        res = str(msg.get("result") or "").strip().lower()
-        act = str(msg.get("action") or "").strip()
-        failed = res == "failed" or (bool(res) and res != "accepted") or act.upper() == "NONE"
+        """Handle typed /<drone>/traffic/avoidance (drone_interfaces/TrafficAvoidance) from onboard drone_core."""
+        if not isinstance(msg, dict):
+            return
+        icao_addr = msg.get("icao_address")
+        if isinstance(icao_addr, int) and not isinstance(icao_addr, bool):
+            icao = f"{icao_addr & 0xFFFFFF:06x}" if (icao_addr & 0xFFFFFF) != 0 else None
+        else:
+            icao = str(msg.get("icao") or "").strip().lower() or None
+        callsign = str(msg.get("callsign") or "").strip() or None
+        phase = _norm_avoid_enum(msg.get("phase", 0), _AVOID_PHASES, "START")
+        act = _norm_avoid_enum(msg.get("action", 0), _AVOID_ACTIONS, "NONE").upper()
+        res = _norm_avoid_enum(msg.get("result", 0), _AVOID_RESULTS, "accepted").lower()
+        datum = _norm_avoid_enum(msg.get("alt_datum", 0), _AVOID_DATUMS, "unknown").lower()
+        prev_mode = str(msg.get("prev_nav_state") or msg.get("prev_mode") or "").strip() or None
         reason = str(msg.get("reason") or "").strip()
-        who = msg.get("callsign") or msg.get("icao")
-        if jobs.active(name):
-            try:
-                stop_msg = (
-                    f"traffic avoidance failed ({reason or 'PX4 refused RTL/LAND'}): {who} {msg.get('range_m')} m away"
-                    if failed else
-                    f"traffic avoidance: {who} {msg.get('range_m')} m away; the drone left {msg.get('prev_mode') or 'its mission'} "
-                    f"for {act or 'RTL'}"
-                )
-                stop_job(name, "px4", stop_msg, async_notify=True)
-            except Exception:
-                log.exception("stopping the job after traffic avoidance failed")
-        if not failed:
-            with avoid_lock:
-                if time.monotonic() - last_avoid.get((name, msg.get("icao")), -1e9) < 15.0:
-                    return   # the fleet API already sent it home/land for this aircraft and logged it: one avoidance, not two
-        ev_args = {k: msg.get(k) for k in ("icao", "callsign", "range_m", "rel_alt_m", "prev_mode", "action")}
-        if msg.get("result") is not None:
-            ev_args["result"] = msg.get("result")
+        range_m = fleetmod._r(msg.get("range_m"), 1)
+        rel_alt_m = fleetmod._r(msg.get("rel_alt_m"), 1) if datum != "unknown" else None
+        target_alt = fleetmod._r(msg.get("target_alt_amsl_m"), 2)
+        who = callsign or icao or "surveillance"
+
+        ev_args = {
+            "icao": icao,
+            "callsign": callsign,
+            "phase": phase,
+            "action": act,
+            "result": res,
+            "alt_datum": datum,
+            "prev_mode": prev_mode,
+            "range_m": range_m,
+            "rel_alt_m": rel_alt_m,
+            "target_alt_amsl_m": target_alt,
+            "by": "drone_core",
+        }
         if reason:
             ev_args["reason"] = reason
-        if failed:
-            detail = f": {reason}" if reason else ""
+
+        if phase == "CLEARED":
+            ok = res == "accepted"
+            detail = f" ({reason})" if reason else ""
             commands_log.write(
-                operator="px4", drone=name, command="traffic_avoidance_triggered", args=ev_args, ok=False,
-                message=f"traffic avoidance failed from {msg.get('prev_mode') or 'its mode'} for aircraft {who}{detail}",
-            )
-            commands_log.write(
-                operator="px4", drone=name, command="traffic_avoidance_failed", args=ev_args, ok=False,
-                message=f"ALERT: onboard traffic avoidance failed from {msg.get('prev_mode') or 'its mode'} "
-                        f"for aircraft {who}{detail}; pilot action required",
+                operator="drone_core",
+                drone=name,
+                command="traffic_avoidance_cleared",
+                args=ev_args,
+                ok=ok,
+                message=f"traffic clear: recovery {act} ({res}){detail}",
             )
             return
-        commands_log.write(operator="px4", drone=name, command="traffic_avoidance_triggered",
-                           args=ev_args,
-                           ok=True, message=f"drone left {msg.get('prev_mode') or 'its mode'} for "
-                                            f"{act or 'RTL'}: aircraft {who}")
+
+        if phase == "ALERT_ONLY":
+            is_surv_loss = icao is None or any(w in reason.lower() for w in ("stale", "old", "missing", "unavailable", "feed"))
+            commands_log.write(
+                operator="drone_core",
+                drone=name,
+                command="traffic_avoidance_alert",
+                args=ev_args,
+                ok=not is_surv_loss,
+                message=f"traffic alert only ({reason or 'no manoeuvre commanded'})"
+                + (f": aircraft {who}" if icao or callsign else ""),
+            )
+            return
+
+        # PHASE_START or PHASE_ESCALATED: onboard drone_core took or attempted an action; end any active job.
+        if jobs.active(name):
+            try:
+                dist_txt = f" {range_m:.0f} m away" if range_m is not None and range_m > 0 else ""
+                stop_msg = (
+                    f"traffic avoidance ({act}): {who}{dist_txt}"
+                    + (f" ({reason})" if reason and not icao else "")
+                )
+                stop_job(name, "drone_core", stop_msg, async_notify=True)
+            except Exception:
+                log.exception("stopping the job after traffic avoidance failed")
+
+        if res == "accepted" and act != "NONE":
+            floor_txt = f" to {target_alt:.1f} m AMSL" if act == "DESCEND_HOLD" and target_alt is not None else ""
+            subject = f"aircraft {who}" if (icao or callsign) else (reason or "surveillance lost")
+            commands_log.write(
+                operator="drone_core",
+                drone=name,
+                command="traffic_avoidance_triggered",
+                args=ev_args,
+                ok=True,
+                message=f"drone left {prev_mode or 'its mode'} for {act}{floor_txt}: {subject}",
+            )
+            return
+
+        # Non-terminal refusal (DESCEND_HOLD or HOLD rejected/no-ack while drone_core escalates to next step):
+        if act in ("DESCEND_HOLD", "HOLD") and res in ("rejected", "no_ack"):
+            detail = f" ({reason})" if reason else ""
+            commands_log.write(
+                operator="drone_core",
+                drone=name,
+                command="traffic_avoidance_escalating",
+                args=ev_args,
+                ok=False,
+                message=f"onboard traffic avoidance {act} {res} from {prev_mode or 'its mode'}{detail}; escalating",
+            )
+            return
+
+        # Terminal failure (LAND/RTL/NONE failed or not_sent):
+        detail = f": {reason}" if reason else ""
+        commands_log.write(
+            operator="drone_core",
+            drone=name,
+            command="traffic_avoidance_triggered",
+            args=ev_args,
+            ok=False,
+            message=f"traffic avoidance failed from {prev_mode or 'its mode'} for aircraft {who}{detail}",
+        )
+        commands_log.write(
+            operator="drone_core",
+            drone=name,
+            command="traffic_avoidance_failed",
+            args=ev_args,
+            ok=False,
+            message=f"ALERT: onboard traffic avoidance failed from {prev_mode or 'its mode'} "
+            f"for aircraft {who}{detail}; pilot action required",
+        )
 
     if traffic is None:
-        traffic = trafficmod.TrafficService(traffic_drones, publish_fn=getattr(fleet, "publish_traffic", None),
-                                            alert_fn=traffic_alert)
-    if hasattr(fleet, "on_traffic_in"):
-        fleet.on_traffic_in = traffic.on_traffic_in
+        traffic = trafficmod.TrafficService(
+            traffic_drones,
+            publish_fn=getattr(fleet, "publish_traffic", None),
+            alert_fn=traffic_alert,
+            bvlos_fn=lambda: gate.state()["enabled"],
+        )
+    traffic_ref[0] = traffic
+    if hasattr(fleet, "on_traffic_onboard"):
+        fleet.on_traffic_onboard = traffic.on_traffic_onboard
+    if hasattr(fleet, "on_traffic_status"):
+        fleet.on_traffic_status = traffic.on_traffic_status
     if hasattr(fleet, "on_traffic_avoidance"):
         fleet.on_traffic_avoidance = traffic_avoidance
+    if hasattr(fleet, "publish_bvlos_mode"):
+        fleet.publish_bvlos_mode(gate.state()["enabled"])
     app.state.traffic = traffic
 
-    # -- landing-zone guard + job cruise floor ----------------------------
-    LZ_RADIUS_M = 8.0
-    LZ_LOOK_S = 5.0               # pause this long at the vantage point to confirm the pad is clear
-    LZ_APPROACH_MEMORY_S = 10.0   # confirmed occupants seen on the approach within this window count immediately
-    LZ_ARRIVE_M = 2.5
-    COMPASS_BEARINGS_DEG = (0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0)
-    LZ_GROUPS = {"person": "person", "car": "vehicle", "truck": "vehicle", "bus": "vehicle", "motorcycle": "vehicle",
-                 "bicycle": "person", "vehicle": "vehicle"}
-    lz_state = {}           # name -> {"phase": "looking"|"diverting"|"holding"|"cleared"|"forced", ...}
-    lz_failsafe_logged = set()
-    lz_recent = {}          # name -> [{"id", "label", "north", "east", "seen_at"}]
-    lz_approach_from = {}   # name -> (north, east) outside the pad cylinder on approach
-    lz_reset_at = {}        # name -> unix time when operator / guard reset approach memory
-
-    def _lz_clear_memory(name, now=None):
-        lz_recent.pop(name, None)
-        lz_reset_at[name] = time.time() if now is None else now
-
-    def _agl_phrase(agl, floor):
-        if agl is None:
-            return ""
-        return f"at {agl:.0f} m above the trees" if floor > 0 and agl >= floor else f"at {agl:.0f} m"
+    # -- onboard landing-spot check + job cruise floor -----------------------
+    # The check runs on the drone (drone_landing's LZ_CHECK mode takes over during Return's pause above a pad), so it
+    # works with no ground link. Here: its status, pilot alerts from its events, the pilot overrides (sent to the
+    # drone), and the pilot `land` advice from its onboard assessment.
+    LZ_COMMANDS = {"land_now": 0, "divert_to": 1, "cancel_check": 2}   # drone_interfaces/srv/LzCommand
+    lz_logged = {}   # name -> event_seq of the last landing-check event written to the log
 
     def site_of(name):
         """(fence dict, [rally (n, e)]) in this drone's home frame, or (None, [])."""
@@ -1050,470 +1247,115 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
         loc = fence._local(geomod.home_of(snap[0])) if snap else None
         return (loc[0], loc[3]) if loc else (None, [])
 
-    def _track_age_s(t, dets, now):
-        ls = t.get("last_seen")
-        det_age = float((dets or {}).get("age") or 0.0) if isinstance(dets, dict) else 0.0
-        if isinstance(ls, (int, float)) and not isinstance(ls, bool) and math.isfinite(float(ls)):
-            ls_f = float(ls)
-            return max(0.0, now - ls_f) if ls_f > 1e8 else max(0.0, ls_f) + det_age
-        return det_age
-
-    def _record_lz_tracks(name, dets, now):
-        cutoff = max(now - LZ_APPROACH_MEMORY_S, lz_reset_at.get(name, 0.0))
-        kept = [r for r in lz_recent.get(name, []) if r["seen_at"] >= cutoff]
-        if dets is not None:
-            for t in dets.get("tracks") or []:
-                g = t.get("ground")
-                label = str(t.get("label") or "")
-                if not g or LZ_GROUPS.get(label) is None:
-                    continue
-                try:
-                    gn, ge = float(g["north"]), float(g["east"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if not (math.isfinite(gn) and math.isfinite(ge)):
-                    continue
-                age = _track_age_s(t, dets, now)
-                if age > LZ_APPROACH_MEMORY_S:
-                    continue
-                seen_at = now - age
-                if seen_at < cutoff:
-                    continue
-                tid = t.get("id")
-                kept = [
-                    r for r in kept
-                    if not ((tid is not None and r.get("id") == tid)
-                            or (LZ_GROUPS.get(r["label"]) == LZ_GROUPS.get(label)
-                                and math.hypot(r["north"] - gn, r["east"] - ge) <= 3.0))
-                ]
-                kept.append({"id": tid, "label": label, "north": gn, "east": ge, "seen_at": seen_at})
-        if kept:
-            lz_recent[name] = kept
-        else:
-            lz_recent.pop(name, None)
-
-    def lz_occupants(name, spot, now=None):
-        """Confirmed people / vehicles seen within LZ_RADIUS_M of spot (n, e) right now or in the last 10 s.
-        None when there is no fresh detector output and no recent occupant, so 'not checked' is never 'clear'."""
-        now = time.time() if now is None else now
-        dets = getattr(fleet, "detections", lambda n: None)(name)
-        _record_lz_tracks(name, dets, now)
-        cutoff = max(now - LZ_APPROACH_MEMORY_S, lz_reset_at.get(name, 0.0))
-        candidates = list(lz_recent.get(name, []))
-        s_fn = getattr(fleet, "sightings", None)
-        if callable(s_fn):
-            for sg in s_fn(name, cutoff) or []:
-                label = str(sg.get("label") or "")
-                if LZ_GROUPS.get(label) is None:
-                    continue
-                try:
-                    gn, ge = float(sg["north"]), float(sg["east"])
-                    ls = float(sg.get("last_seen") or 0.0)
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if ls >= cutoff and not any(
-                    LZ_GROUPS.get(c["label"]) == LZ_GROUPS.get(label) and math.hypot(c["north"] - gn, c["east"] - ge) <= 3.0
-                    for c in candidates
-                ):
-                    candidates.append({"id": sg.get("id"), "label": label, "north": gn, "east": ge, "seen_at": ls})
-        out = []
-        for c in candidates:
-            if c["seen_at"] < cutoff:
+    def pads_of(name):
+        """Home and the backup spots PX4 RTL can land at, with the ids the onboard fence loader gives them
+        ("home", "rally-<k>" = k-th rally point; rally points within PAD_RADIUS_M of Home are skipped, as PX4 does)."""
+        f, rallies = site_of(name)
+        names = [str(rp.get("name") or "") for rp in ((f or {}).get("rally_points") or [])]
+        out = [{"id": "home", "name": "Home", "north": 0.0, "east": 0.0}]
+        for k, (n, e) in enumerate(rallies, start=1):
+            if math.hypot(n, e) <= geomod.PAD_RADIUS_M:
                 continue
-            d = math.hypot(c["north"] - spot[0], c["east"] - spot[1])
-            if d <= LZ_RADIUS_M:
-                out.append({"label": c["label"], "distance_m": round(d, 1), "track": c.get("id")})
-        if out:
-            return out
-        return None if dets is None else []
-
-    def lz_text(who):
-        return ", ".join("%s %g m" % (o["label"], o["distance_m"]) for o in who)
-
-    def lz_alert(name, spot, who, action):
-        commands_log.write(operator="fleet-api", drone=name, command="landing_zone_occupied",
-                           args={"spot": [round(spot[0], 1), round(spot[1], 1)], "occupants": who, "action": action}, ok=False,
-                           message=f"landing zone occupied: {lz_text(who)} from the landing spot; {action}")
-
-    def _auto_rtl_pad_spot(s, here, rallies):
-        """Destination (n, e) when PX4 AUTO_RTL is descending onto Home or a rally point; else None.
-        In PX4 v1.15.4 rtl_direct.cpp, LOITER_DOWN descends to RTL_DESCEND_ALT with a LOITER setpoint before
-        LAND appears, while CLIMBING / MOVE_TO_LOITER stay excluded by vz > 0.1 and the pad cylinder check."""
-        if not s.get("target_valid") or s.get("target_type") in (None, "", "IDLE", "TAKEOFF"):
-            return None
-        try:
-            vz = float(s.get("velocity_z") or 0.0)
-            tlat, tlon = float(s["target_lat"]), float(s["target_lon"])
-        except (KeyError, TypeError, ValueError):
-            return None
-        if not (math.isfinite(vz) and vz > 0.1 and math.isfinite(tlat) and math.isfinite(tlon)):
-            return None
-        home = None if s.get("home_position_valid") is False else geomod.home_of(s)
-        if home is None:
-            return None
-        target_ne = geomod.to_ne(home, tlat, tlon)
-        for p in ((0.0, 0.0), *rallies):
-            if (math.hypot(here[0] - p[0], here[1] - p[1]) <= geomod.PAD_RADIUS_M
-                    and math.hypot(target_ne[0] - p[0], target_ne[1] - p[1]) <= geomod.PAD_RADIUS_M):
-                return target_ne
-        return None
-
-    def _auto_rtl_landing_at_pad(s, here, rallies):
-        return _auto_rtl_pad_spot(s, here, rallies) is not None
-
-    def _standoff_candidates(name, s, here, spot, alt, cam, approach_from=None):
-        """Valid (north, east, heading_deg) vantage points at alt / tan(pitch) from `spot`, starting with
-        the side the drone came from and falling back to the 8 compass bearings."""
-        try:
-            pitch = abs(float(cam["pitch_deg"]))
-        except (KeyError, TypeError, ValueError):
-            return []
-        if not math.isfinite(pitch) or pitch < 1.0 or pitch > 90.0:
-            return []
-        dist = 0.0 if pitch > 89.5 else alt / math.tan(math.radians(pitch))
-        home = fence_home(name)
-        if home is None or (fence.error and fence.would_apply(home)):
-            return []
-        loc = fence._local(home)
-        exc_polys = loc[2] if loc else []
-
-        pref_deg = None
-        if approach_from is not None and math.hypot(approach_from[0] - spot[0], approach_from[1] - spot[1]) >= 1.0:
-            pref_deg = math.degrees(math.atan2(approach_from[1] - spot[1], approach_from[0] - spot[0])) % 360.0
-        elif math.hypot(here[0] - spot[0], here[1] - spot[1]) >= 1.0:
-            pref_deg = math.degrees(math.atan2(here[1] - spot[1], here[0] - spot[0])) % 360.0
-        else:
-            try:
-                vx, vy = float(s.get("velocity_x") or 0.0), float(s.get("velocity_y") or 0.0)
-            except (TypeError, ValueError):
-                vx = vy = 0.0
-            if math.isfinite(vx) and math.isfinite(vy) and math.hypot(vx, vy) >= 0.5:
-                pref_deg = math.degrees(math.atan2(-vy, -vx)) % 360.0
-            elif s.get("compass_heading_valid") is not False and s.get("compass_heading") is not None:
-                try:
-                    hdg = float(s["compass_heading"])
-                    if math.isfinite(hdg):
-                        pref_deg = (hdg + 180.0) % 360.0
-                except (TypeError, ValueError):
-                    pass
-
-        bearings = []
-        if pref_deg is not None:
-            bearings.append(pref_deg)
-            compass = sorted(COMPASS_BEARINGS_DEG, key=lambda b: abs((b - pref_deg + 180.0) % 360.0 - 180.0))
-        else:
-            compass = list(COMPASS_BEARINGS_DEG)
-        for b in compass:
-            if all(abs((b - prev + 180.0) % 360.0 - 180.0) > 1.0 for prev in bearings):
-                bearings.append(b)
-
-        out = []
-        for brg in bearings:
-            rad = math.radians(brg)
-            cand = (round(spot[0] + dist * math.cos(rad), 2), round(spot[1] + dist * math.sin(rad), 2))
-            try:
-                fence.check(home, points=[cand], path=[(here, cand), (cand, spot)], altitude=alt, current_alt=alt)
-            except geomod.FenceError:
-                continue
-            if any(geomod.edge_distance(cand, x) < geomod.MARGIN_M for x in exc_polys):
-                continue
-            hdg_to_spot = (round(math.degrees(math.atan2(spot[1] - cand[1], spot[0] - cand[0])) % 360.0, 1)
-                           if dist > 0.1 else 0.0)
-            out.append((cand[0], cand[1], hdg_to_spot))
+            out.append({"id": f"rally-{k}", "name": names[k - 1] if k - 1 < len(names) and names[k - 1] else f"Spot {k}",
+                        "north": round(n, 1), "east": round(e, 1)})
         return out
 
-    def _frame_sees_spot(s, agl, dets, spot, since_t):
-        if not isinstance(dets, dict):
-            return False
-        cam = dets.get("camera")
-        if not isinstance(cam, dict):
-            return False
-        rec = dets.get("received")
-        if isinstance(rec, (int, float)) and rec < since_t:
-            return False
-        p = dets.get("pose") if isinstance(dets.get("pose"), dict) else {}
-        s_hdg = s.get("compass_heading") if s.get("compass_heading_valid") is not False else None
-        alt = agl if agl is not None else p.get("alt")
-        gpose = {
-            "north": p.get("north", s.get("local_x")),
-            "east": p.get("east", s.get("local_y")),
-            "alt": alt,
-            "heading_deg": p.get("heading_deg", s_hdg),
-            "roll_deg": p.get("roll_deg", s.get("roll_deg")),
-            "pitch_deg": p.get("pitch_deg", s.get("pitch_deg")),
+    def landing_check_view(name):
+        """The onboard landing-spot check as the API shows it, or None when the drone doesn't report one."""
+        st = getattr(fleet, "lz_status", lambda n: None)(name)
+        if not isinstance(st, dict):
+            return None
+        state = st.get("state") or "IDLE"
+        active = state != "IDLE"
+        look = st.get("look_height_m")
+        return {
+            "state": state, "active": active, "registered": bool(st.get("registered")),
+            "pads_valid": bool(st.get("pads_valid")), "pad_id": st.get("pad_id") or None,
+            "pad_name": st.get("pad_name") or None, "outcome": st.get("outcome") or None,
+            "message": st.get("message") or "", "alert": bool(st.get("alert")),
+            "occupants": list(st.get("occupants") or []), "tried_pads": list(st.get("tried_pads") or []),
+            "look_height_m": round(float(look), 1) if isinstance(look, (int, float)) and math.isfinite(look) else None,
+            "occupied_pads": list(st.get("occupied_pads") or []), "occupied_text": list(st.get("occupied_text") or []),
+            "detector_ok": bool(st.get("detector_ok")), "age_s": st.get("age"),
+            "overrides": list(LZ_COMMANDS) if active else [],
+            # where the pilot can divert to (only while a check runs: the drone view goes out at up to 5 Hz)
+            "pads": [{"id": p["id"], "name": p["name"]} for p in pads_of(name)] if active else [],
         }
-        return fleetmod.in_footprint(spot, cam, gpose)
 
-    def _guard_still_in_control(s, here, st):
-        """True while PX4 remains in the guard's AUTO_LOITER and heads to the guard's own target."""
-        if in_failsafe_or_return(s):
-            return False
-        if s.get("nav_state") != "AUTO_LOITER":
-            return False
-        goal = st.get("goal")
-        if goal is None:
-            goal = st["rally"] if st.get("rally") is not None else st.get("spot")
-        if st["phase"] == "looking" and st.get("step", "look") == "look" and goal is not None:
-            if math.hypot(here[0] - goal[0], here[1] - goal[1]) > geomod.PAD_RADIUS_M:
-                return False
-        if "target_valid" in s:
-            if not s.get("target_valid") or s.get("target_type") not in (None, "LOITER", "POSITION"):
-                return False
-            home = None if s.get("home_position_valid") is False else geomod.home_of(s)
-            if goal is not None:
-                if home is None:
-                    return False
-                try:
-                    tne = geomod.to_ne(home, float(s["target_lat"]), float(s["target_lon"]))
-                except (KeyError, TypeError, ValueError):
-                    return False
-                if math.hypot(tne[0] - goal[0], tne[1] - goal[1]) > LZ_RADIUS_M:
-                    return False
-        return True
-
-    def _divert_or_hold(name, spot, here, agl, floor, rallies, who, tried, now):
-        fleetmod.COMMANDS["hold"](fleet, name, {})
-        tried = set(tried or ()) | {(round(spot[0], 1), round(spot[1], 1))}
-        clear = [
-            r for r in rallies
-            if math.hypot(r[0] - spot[0], r[1] - spot[1]) > LZ_RADIUS_M
-            and all(math.hypot(r[0] - tp[0], r[1] - tp[1]) > LZ_RADIUS_M for tp in tried)
-            and not lz_occupants(name, r, now)
-        ]
-        _lz_clear_memory(name, now)
-        where_agl = _agl_phrase(agl, floor)
-        if clear:
-            rally = min(clear, key=lambda r: math.hypot(r[0] - here[0], r[1] - here[1]))
-            alt = max(floor, round(agl, 1))
-            fleetmod.COMMANDS["goto"](fleet, name, {"north": rally[0], "east": rally[1], "altitude": alt})
-            lz_state[name] = {
-                "phase": "diverting", "spot": spot, "rally": rally, "goal": rally,
-                "tried": tried, "approach_from": here, "t": now,
-            }
-            lz_alert(name, spot, who, f"holding {where_agl} and diverting to the backup spot N{rally[0]:.0f} E{rally[1]:.0f} at {alt:g} m")
+    def on_lz_status(name, msg):
+        """Every new onboard landing-check event goes to the activity log, where the pilot's alerts read it:
+        an occupied pad as landing_zone_occupied, the rest as landing_zone_check (landing_zone clear/not_checked)."""
+        seq, text = msg.get("event_seq"), str(msg.get("message") or "")
+        if not isinstance(seq, int) or isinstance(seq, bool) or not text:
+            return
+        prev = lz_logged.get(name)
+        lz_logged[name] = seq
+        if seq == prev:
+            return
+        alert = bool(msg.get("alert"))
+        if prev is None and not (alert and msg.get("state") not in (None, "", "IDLE")):
+            return   # first status since this API started: only a check that needs the pilot right now is news
+        outcome = msg.get("outcome") or ""
+        args = {"pad": msg.get("pad_id") or None, "state": msg.get("state") or None, "outcome": outcome or None,
+                "occupants": list(msg.get("occupants") or []), "tried": list(msg.get("tried_pads") or [])}
+        if outcome == "occupied" and alert:
+            command = "landing_zone_occupied"
+            args["action"] = text.split(": ", 1)[1] if ": " in text else text
         else:
-            lz_state[name] = {"phase": "holding", "spot": spot, "rally": None, "tried": tried, "t": now}
-            lz_alert(name, spot, who, f"holding {where_agl}: no clear backup spot, waiting for the pilot")
+            command = "landing_zone_check"
+            if outcome in ("clear", "not_checked"):
+                args["landing_zone"] = outcome
+        commands_log.write(operator="landing-check", drone=name, command=command, args=args, ok=not alert, message=text)
 
-    def _start_spot_check(name, s, spot, here, agl, floor, rallies, *, rally, tried, approach_from, now, hold_first, log_pause):
-        who = lz_occupants(name, spot, now)
-        if who:
-            _divert_or_hold(name, spot, here, agl, floor, rallies, who, tried, now)
-            return
-        if hold_first:
-            fleetmod.COMMANDS["hold"](fleet, name, {})
-        dets = getattr(fleet, "detections", lambda n: None)(name)
-        cam = dets.get("camera") if isinstance(dets, dict) else None
-        alt = max(floor, round(agl, 1))
-        if isinstance(cam, dict):
-            chosen = None
-            for sn, se, hdg in _standoff_candidates(name, s, here, spot, alt, cam, approach_from):
-                try:
-                    fleetmod.COMMANDS["goto"](fleet, name, {"north": sn, "east": se, "altitude": alt, "heading": hdg})
-                    chosen = (sn, se, hdg)
-                    break
-                except fleetmod.CommandError:
-                    continue
-            if chosen is None:
-                fleetmod.COMMANDS["land"](fleet, name, {})
-                lz_state[name] = {"phase": "cleared", "spot": spot, "rally": rally, "tried": tried, "t": now}
-                commands_log.write(operator="fleet-api", drone=name, command="land",
-                                   args={"landing_zone": "not_checked", "reason": "no_vantage_point"}, ok=False,
-                                   message="landing zone NOT checked: no vantage point inside the fence")
-                return
-            sn, se, hdg = chosen
-            standoff = (sn, se)
-            lz_state[name] = {
-                "phase": "looking", "step": "standoff", "spot": spot, "standoff": standoff, "goal": standoff,
-                "alt": alt, "heading": hdg, "rally": rally, "tried": tried, "t": now,
-                "saw_footprint": False, "look_agl": agl, "went_standoff": True,
-            }
-            if log_pause:
-                commands_log.write(operator="fleet-api", drone=name, command="landing_zone_check",
-                                   args={"agl_m": round(agl, 1), "standoff": [round(sn, 1), round(se, 1)], "heading_deg": hdg},
-                                   ok=True, message=f"pausing {_agl_phrase(agl, floor)} to check the landing zone")
-            return
-        lz_state[name] = {
-            "phase": "looking", "step": "look", "spot": spot, "standoff": None, "goal": here,
-            "alt": alt, "heading": None, "rally": rally, "tried": tried, "t": now,
-            "saw_footprint": False, "look_agl": agl, "went_standoff": False,
-        }
-        if log_pause:
-            commands_log.write(operator="fleet-api", drone=name, command="landing_zone_check",
-                               args={"agl_m": round(agl, 1)}, ok=True,
-                               message=f"pausing {_agl_phrase(agl, floor)} to check the landing zone")
+    app.state.on_lz_status = on_lz_status
+    if hasattr(fleet, "on_lz_status"):
+        fleet.on_lz_status = on_lz_status
 
-    def landing_guard_tick():
-        """1 Hz: before descending below the cruise floor onto Home or a backup spot, fly to a standoff vantage
-        point where the pitched-down camera actually sees the pad, confirm it is clear, then return over the pad
-        and land — or hold and divert if occupied."""
-        now = time.time()
-        for name in fleet.names():
-            snap = fleet.snapshot(name)
-            if not snap or not snap[1]:
-                continue
-            s, _, home_z = snap
-            f, rallies = site_of(name)
-            floor = float((f or {}).get("min_cruise_altitude_m") or 0.0)
-            st = lz_state.get(name)
-            if s.get("arming_state") != "ARMED":
-                lz_state.pop(name, None)
-                lz_failsafe_logged.discard(name)
-                lz_recent.pop(name, None)
-                lz_approach_from.pop(name, None)
-                lz_reset_at.pop(name, None)
-                continue
-            try:
-                here = (float(s.get("local_x") or 0.0), float(s.get("local_y") or 0.0))
-                agl = float(home_z) - float(s.get("local_z")) if home_z is not None and s.get("local_z") is not None else None
-            except (TypeError, ValueError):
-                continue
-            _record_lz_tracks(name, getattr(fleet, "detections", lambda n: None)(name), now)
-            if st is None and all(math.hypot(here[0] - p[0], here[1] - p[1]) > geomod.PAD_RADIUS_M for p in ((0.0, 0.0), *rallies)):
-                lz_approach_from[name] = here
-            if st and st["phase"] in ("diverting", "looking"):
-                if not _guard_still_in_control(s, here, st):
-                    lz_state.pop(name, None)
-                    _lz_clear_memory(name, now)
-                    st = None
-                    commands_log.write(operator="fleet-api", drone=name, command="landing_zone_guard",
-                                       args={"nav_state": s.get("nav_state")}, ok=True,
-                                       message="landing-zone guard stood down: pilot/PX4 took over")
-                    if not in_failsafe_or_return(s, include_return=False):
-                        continue
-            if st and st["phase"] == "forced":
-                if s.get("nav_state") == "AUTO_LAND":
-                    continue
-                lz_state.pop(name, None)
-                st = None
-            if st and st["phase"] == "cleared":
-                if s.get("nav_state") not in ("AUTO_LAND", "AUTO_LOITER", "AUTO_DESCEND", "AUTO_PRECLAND"):
-                    lz_state.pop(name, None)
-                    st = None
-                elif s.get("nav_state") == "AUTO_LOITER":
-                    continue
-            if st and st["phase"] == "holding" and s.get("nav_state") != "AUTO_LOITER":
-                lz_state.pop(name, None)
-                st = None
-            if st and st["phase"] == "diverting":
-                who_r = lz_occupants(name, st["rally"], now)
-                if who_r:
-                    _divert_or_hold(name, st["rally"], here, agl, floor, rallies, who_r, st.get("tried"), now)
-                    continue
-                if math.hypot(here[0] - st["rally"][0], here[1] - st["rally"][1]) <= LZ_ARRIVE_M:
-                    _start_spot_check(
-                        name, s, st["rally"], here, agl, floor, rallies,
-                        rally=st["rally"], tried=st.get("tried") or set(),
-                        approach_from=st.get("approach_from"), now=now,
-                        hold_first=False, log_pause=False,
-                    )
-                continue
-            if st and st["phase"] == "looking":
-                spot = st["spot"]
-                who = lz_occupants(name, spot, now)
-                if who:
-                    _divert_or_hold(name, spot, here, agl, floor, rallies, who, st.get("tried"), now)
-                    continue
-                step = st.get("step", "look")
-                if step == "standoff":
-                    if math.hypot(here[0] - st["standoff"][0], here[1] - st["standoff"][1]) <= LZ_ARRIVE_M:
-                        st["step"] = "look"
-                        st["t"] = now
-                        st["look_agl"] = agl
-                        dets = getattr(fleet, "detections", lambda n: None)(name)
-                        if _frame_sees_spot(s, agl, dets, spot, now - 1.0):
-                            st["saw_footprint"] = True
-                    continue
-                if step == "return":
-                    if math.hypot(here[0] - spot[0], here[1] - spot[1]) <= LZ_ARRIVE_M:
-                        fleetmod.COMMANDS["land"](fleet, name, {})
-                        if st.get("outcome") == "clear":
-                            look_agl = st.get("look_agl") if st.get("look_agl") is not None else (agl or 0.0)
-                            tree_note = " above the trees" if floor > 0 and look_agl >= floor else ""
-                            commands_log.write(operator="fleet-api", drone=name, command="land",
-                                               args={"landing_zone": "clear"}, ok=True,
-                                               message=f"landing zone clear after a {LZ_LOOK_S:g} s look from {look_agl:.0f} m{tree_note}: landing")
-                        else:
-                            commands_log.write(operator="fleet-api", drone=name, command="land",
-                                               args={"landing_zone": "not_checked"}, ok=False,
-                                               message=st.get("not_checked_msg")
-                                               or "landing zone NOT checked: landing spot never entered the camera footprint; landing anyway")
-                        st["phase"] = "cleared"
-                    continue
-                dets = getattr(fleet, "detections", lambda n: None)(name)
-                if (not st.get("went_standoff") and isinstance((dets or {}).get("camera"), dict)
-                        and not _frame_sees_spot(s, agl, dets, spot, st["t"])):
-                    _start_spot_check(
-                        name, s, spot, here, agl, floor, rallies,
-                        rally=st.get("rally"), tried=st.get("tried") or set(),
-                        approach_from=lz_approach_from.get(name), now=now,
-                        hold_first=False, log_pause=False,
-                    )
-                    continue
-                if _frame_sees_spot(s, agl, dets, spot, st["t"]):
-                    st["saw_footprint"] = True
-                    st["look_agl"] = agl
-                if now - st["t"] < LZ_LOOK_S:
-                    continue
-                outcome = "clear" if st.get("saw_footprint") else "not_checked"
-                not_chk_msg = (
-                    "landing zone NOT checked: no camera detections from this drone; landing anyway"
-                    if dets is None else
-                    "landing zone NOT checked: landing spot never entered the camera footprint; landing anyway"
-                )
-                if st.get("went_standoff") and math.hypot(here[0] - spot[0], here[1] - spot[1]) > LZ_ARRIVE_M:
-                    fleetmod.COMMANDS["goto"](fleet, name, {"north": round(spot[0], 2), "east": round(spot[1], 2), "altitude": st["alt"]})
-                    st["step"] = "return"
-                    st["goal"] = spot
-                    st["outcome"] = outcome
-                    st["not_checked_msg"] = not_chk_msg
-                    continue
-                fleetmod.COMMANDS["land"](fleet, name, {})
-                if outcome == "clear":
-                    look_agl = st.get("look_agl") if st.get("look_agl") is not None else (agl or 0.0)
-                    tree_note = " above the trees" if floor > 0 and look_agl >= floor else ""
-                    commands_log.write(operator="fleet-api", drone=name, command="land", args={"landing_zone": "clear"}, ok=True,
-                                       message=f"landing zone clear after a {LZ_LOOK_S:g} s look from {look_agl:.0f} m{tree_note}: landing")
-                else:
-                    commands_log.write(operator="fleet-api", drone=name, command="land", args={"landing_zone": "not_checked"}, ok=False,
-                                       message=not_chk_msg)
-                st["phase"] = "cleared"
-                continue
-            elif floor <= 0 or s.get("nav_state") not in ("AUTO_LAND", "AUTO_RTL", "AUTO_DESCEND"):
-                continue
-            elif in_failsafe_or_return(s, include_return=False) and (
-                s.get("nav_state") in ("AUTO_LAND", "AUTO_DESCEND")
-                or (_auto_rtl_landing_at_pad(s, here, rallies) and agl is not None and 1.0 < agl <= floor + 3.0)
-            ):
-                if name not in lz_failsafe_logged:
-                    lz_failsafe_logged.add(name)
-                    reasons = ", ".join(s.get("failsafe_reasons") or []) or "failsafe"
-                    commands_log.write(operator="fleet-api", drone=name, command="landing_zone_check",
-                                       args={"landing_zone": "not_checked", "reasons": list(s.get("failsafe_reasons") or [])},
-                                       ok=False, message=f"landing zone NOT checked: PX4 failsafe landing ({reasons})")
-                continue
-            elif agl is None or s.get("nav_state") == "AUTO_DESCEND":
-                continue
-            elif s.get("nav_state") == "AUTO_RTL":
-                spot = _auto_rtl_pad_spot(s, here, rallies)
-                if spot is None or not (1.0 < agl <= floor + 3.0) or (st and st["phase"] == "holding"):
-                    continue
-            elif not (1.0 < agl <= floor + 3.0) or (st and st["phase"] == "holding"):
-                continue
-            else:
-                spot = st["spot"] if (st and st.get("spot") is not None) else here
-            who = lz_occupants(name, spot, now)
-            if not who:
-                if not st:
-                    _start_spot_check(
-                        name, s, spot, here, agl, floor, rallies,
-                        rally=None, tried=set(), approach_from=lz_approach_from.get(name),
-                        now=now, hold_first=True, log_pause=True,
-                    )
-                continue
-            if st and st["phase"] in ("landing", "cleared") and agl <= 1.0:
-                continue
-            _divert_or_hold(name, spot, here, agl, floor, rallies, who, st.get("tried") if st else set(), now)
+    def occupied_pad_here(name, state):
+        """'<pad>: <who>' when the drone is above a pad the onboard assessment sees occupied right now, else None."""
+        v = landing_check_view(name)
+        here = fleetmod.home_ne(state) if state else None
+        if not v or here is None:
+            return None
+        busy = dict(zip(v["occupied_pads"], v["occupied_text"]))
+        for p in pads_of(name):
+            if p["id"] in busy and math.hypot(here[0] - p["north"], here[1] - p["east"]) <= geomod.PAD_RADIUS_M:
+                return busy[p["id"]] or p["name"]
+        return None
+
+    @app.get("/api/v1/drones/{name}/landing_check")
+    def get_landing_check(name: str, op: str = Depends(operator)):
+        """The onboard landing-spot check: state, pad, outcome, latest event, occupied pads, available overrides."""
+        drone_view(name)
+        v = landing_check_view(name)
+        return {"drone": name, "reporting": v is not None, **(v or {"state": "UNKNOWN", "active": False, "overrides": []}),
+                "pads": pads_of(name)}   # all pads with their N/E, also while idle
+
+    @app.post("/api/v1/drones/{name}/landing_check")
+    async def landing_check_override(name: str, command: str = Body(..., embed=True), pad_id: str = Body("", embed=True),
+                                     op: str = Depends(pilot)):
+        """Pilot override of the running onboard check: land_now (land here, unchecked), divert_to (fly to pad_id
+        and check it there), cancel_check (stop and Hold). The drone refuses them when no check is running."""
+        drone_view(name)
+        if command not in LZ_COMMANDS:
+            raise HTTPException(422, f"unknown landing-check command {command}; valid: {sorted(LZ_COMMANDS)}")
+        if is_plugin_operator(op, jobs.active(name)):
+            raise HTTPException(403, "plugins cannot override the landing-spot check")
+        if command == "divert_to" and not (pad_id or "").strip():
+            raise HTTPException(422, "divert_to needs a pad_id")
+        args = {"command": command, **({"pad_id": pad_id} if command == "divert_to" else {})}
+        try:
+            res = await run_in_threadpool(fleet.call, name, "lz_command", "drone_interfaces/srv/LzCommand",
+                                          {"command": LZ_COMMANDS[command], "pad_id": pad_id if command == "divert_to" else ""})
+        except fleetmod.CommandError as e:
+            commands_log.write(operator=op, drone=name, command="landing_check_override", args=args, ok=False,
+                               message=f"refused: {e}")
+            raise HTTPException(409, str(e))
+        message = (res or {}).get("message") or "ok"
+        if control.holder(name) is None:
+            control.claim(name, op)
+        commands_log.write(operator=op, drone=name, command="landing_check_override", args=args, ok=True, message=message)
+        return {"drone": name, "command": command, "ok": True, "message": message}
 
     gps_alerted = {}   # drone -> the GPS problems last announced (empty = healthy)
     GPS_FAILSAFES = ("global_position_invalid", "local_position_invalid", "local_position_accuracy_low")
@@ -1554,16 +1396,60 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
 
     app.state.gps_alert_tick = gps_alert_tick
 
-    def run_landing_guard():
-        while not stop_watch.wait(1.0):
-            for tick in (landing_guard_tick, gps_alert_tick):
-                try:
-                    tick()
-                except Exception:
-                    log.exception("%s failed", tick.__name__)
+    onboard_alerted = {}   # drone -> onboard registration problems last announced (empty = all in force)
+    onboard_lock = threading.Lock()   # the 1 Hz tick and every capabilities message both run the check
 
-    app.state.landing_guard_tick = landing_guard_tick
-    app.state.lz_state = lz_state
+    def onboard_check_tick():
+        """PX4 dropped an onboard registration (DAA arming check, PATROL, LZ_CHECK) while the drone is armed, or the
+        node holding it died: the nodes can't register again until it disarms, so tell the pilot (critical alert), and
+        again when it is back. Also run on every capabilities message, where drone_core reports a dead node at once."""
+        with onboard_lock:
+            _onboard_check()
+
+    def _onboard_check():
+        for name in fleet.names():
+            snap = fleet.snapshot(name)
+            if not snap:
+                continue
+            s, online, _ = snap
+            armed = online and s.get("arming_state") == "ARMED"
+            caps = getattr(fleet, "capabilities", lambda n: None)(name) or {}
+            lz = getattr(fleet, "lz_status", lambda n: None)(name)
+            # What the nodes say PX4 dropped, and (onboard_nodes_lost) the nodes drone_core saw die in flight.
+            now_p = []
+            for m in caps.get("modes") or []:
+                if isinstance(m, dict) and m.get("heartbeat_fresh") and (
+                        m.get("registered") is False or m.get("daa_check_registered") is False):
+                    now_p.append(m.get("problem") or f"{m.get('name')} not in force in PX4")
+            if isinstance(lz, dict) and lz.get("registered") is False:
+                now_p.append(lz.get("registration_problem") or "LZ_CHECK mode not in force in PX4")
+            now_p += [p for p in caps.get("onboard_nodes_lost") or [] if p not in now_p]
+            now_p = now_p if armed else []
+            prev = onboard_alerted.get(name, [])
+            if now_p == prev:
+                continue
+            onboard_alerted[name] = now_p
+            if now_p:
+                commands_log.write(operator="onboard", drone=name, command="onboard_check_lost",
+                                   args={"problems": now_p}, ok=False, message="; ".join(now_p))
+            elif armed:
+                commands_log.write(operator="onboard", drone=name, command="onboard_check_restored", args={}, ok=True,
+                                   message="onboard checks in force again")
+
+    app.state.onboard_check_tick = onboard_check_tick
+    if hasattr(fleet, "on_caps"):
+        fleet.on_caps = lambda name: onboard_check_tick()
+
+    def run_alert_ticks():
+        while not stop_watch.wait(1.0):
+            try:
+                gps_alert_tick()
+            except Exception:
+                log.exception("gps_alert_tick failed")
+            try:
+                onboard_check_tick()
+            except Exception:
+                log.exception("onboard_check_tick failed")
 
     def floor_violations(name, args):
         """Job / patrol arguments named *altitude below this site's cruise floor (plain-English reasons)."""
@@ -1581,16 +1467,22 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
     app.state.gate = gate
     GATED = {"takeoff", "arm", "patrol"}
 
-    def preflight_for(name, op="fleet-api"):
+    def preflight_for(name, op="fleet-api", wait_for_feed=True):
+        """wait_for_feed: the takeoff/arm/patrol gate may wait (at most traffic.FETCH_TIMEOUT_S) for a fresh ADS-B fetch;
+        GET /preflight never waits for the network, it shows the cached feed with its age and refreshes it behind."""
         view, _ = drone_view(name)
         try:
-            traffic.ensure_fresh(preflightmod.AIRSPACE_MAX_AGE_S)
+            if wait_for_feed:
+                traffic.ensure_fresh(preflightmod.AIRSPACE_MAX_AGE_S)
+            else:
+                traffic.refresh_async(preflightmod.AIRSPACE_MAX_AGE_S)
         except Exception:
             log.exception("ADS-B refresh for the pre-flight check failed")
         caps = getattr(fleet, "capabilities", lambda n: None)(name) or {}
         g = get_geofence(op)
         return preflightmod.evaluate(name, view, caps, g["drones"].get(name), g["fence"], traffic.snapshot(),
-                                     gate.manifest(), gate.state()["attestations"].get(name), flightsmod.resolve_git_sha())
+                                     gate.manifest(), gate.state()["attestations"].get(name), flightsmod.resolve_git_sha(),
+                                     landing=getattr(fleet, "lz_status", lambda n: None)(name))
 
     last_preflight_stamp = {}   # drone -> (unix_t, flight-time version stamp dict)
 
@@ -1730,8 +1622,6 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
             j = jobs.active(name)
             snap = fleet.snapshot(name)
             s = snap[0] if snap else {}
-            lz_state.pop(name, None)
-            _lz_clear_memory(name)
             if j and s.get("arming_state") == "ARMED" and not in_failsafe_or_return(s):
                 # the job may be flying onboard (PATROL, ORBIT): stop the drone, not just the bookkeeping
                 fleetmod.COMMANDS["hold"](fleet, name, {})
@@ -1953,6 +1843,10 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
         st0 = snap[0] if snap else {}
         active_job = jobs.active(name)
         plugin_op = is_plugin_operator(op, active_job)
+        if command == "traffic_override" and plugin_op:
+            commands_log.write(operator=op, drone=name, command=command, args=args, ok=False,
+                               message="refused: plugins cannot override traffic avoidance")
+            raise HTTPException(403, "plugins cannot override traffic avoidance")
         if plugin_op and command not in fleetmod.SAFETY_COMMANDS and in_failsafe_or_return(st0):
             if active_job:
                 reasons = ", ".join(st0.get("failsafe_reasons") or [])
@@ -1974,47 +1868,15 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
             forced_land = bool(raw_force)
             if forced_land and plugin_op:
                 commands_log.write(operator=op, drone=name, command=command, args=args, ok=False,
-                                   message="refused: plugins cannot override the landing-zone check")
-                raise HTTPException(403, "plugins cannot override the landing-zone check")
-            f, _ = site_of(name)
-            if not forced_land and snap and f and float(f.get("min_cruise_altitude_m") or 0) > 0:
-                here = (float(snap[0].get("local_x") or 0.0), float(snap[0].get("local_y") or 0.0))
-                who = lz_occupants(name, here)
-                if who:
-                    if not plugin_op:
-                        stop_job(name, op, "pilot: land (landing zone occupied)")
-                        control.claim(name, op, force=True)
-                    lz_state.pop(name, None)
-                    await run_in_threadpool(fleetmod.COMMANDS["hold"], fleet, name, {})
-                    _, rallies = site_of(name)
-                    clear = [r for r in rallies if math.hypot(r[0] - here[0], r[1] - here[1]) > LZ_RADIUS_M
-                             and not lz_occupants(name, r)]
-                    snap_z = snap[2]
-                    try:
-                        agl = float(snap_z) - float(snap[0].get("local_z"))
-                    except (TypeError, ValueError):
-                        agl = None
-                    floor_m = float(f.get("min_cruise_altitude_m") or 0)
-                    where_agl = f" {_agl_phrase(agl, floor_m)}" if agl is not None else ""
-                    if not clear:
-                        _lz_clear_memory(name)
-                        lz_alert(name, here, who, f"land refused: holding{where_agl}; no clear backup spot, waiting for the pilot")
-                        raise HTTPException(409, "landing zone occupied: " + lz_text(who)
-                                            + " from the landing spot; holding. No clear backup spot: wait until it's clear.")
-                    rally = min(clear, key=lambda r: math.hypot(r[0] - here[0], r[1] - here[1]))
-                    alt = max(floor_m, round(agl or 0.0, 1))
-                    await run_in_threadpool(fleetmod.COMMANDS["goto"], fleet, name, {"north": rally[0], "east": rally[1], "altitude": alt})
-                    _lz_clear_memory(name)
-                    lz_state[name] = {
-                        "phase": "diverting", "spot": here, "rally": rally, "goal": rally,
-                        "tried": {(round(here[0], 1), round(here[1], 1))}, "approach_from": here, "t": time.time(),
-                    }
-                    msg = f"holding{where_agl or ' above the trees'} and diverting to the backup spot N{rally[0]:.0f} E{rally[1]:.0f} at {alt:g} m"
-                    lz_alert(name, here, who, msg)
-                    commands_log.write(operator=op, drone=name, command=command, args=args, ok=True,
-                                       message=f"landing zone occupied: {msg}; it lands there once clear")
-                    return {"drone": name, "command": command, "ok": True,
-                            "message": f"landing zone occupied ({lz_text(who)}): {msg}; it lands there once clear"}
+                                   message="refused: plugins cannot override the landing-spot check")
+                raise HTTPException(403, "plugins cannot override the landing-spot check")
+            busy = None if forced_land else occupied_pad_here(name, st0)
+            if busy:
+                # Advice only: nothing is flown. The onboard assessment sees someone on the pad below the drone.
+                why = f"landing zone occupied per the onboard check ({busy})"
+                commands_log.write(operator=op, drone=name, command=command, args=args, ok=False,
+                                   message=f"refused: {why}; land with force to land anyway")
+                raise HTTPException(409, why + ("; the pilot decides" if plugin_op else "; land with force to land anyway"))
         if command not in fleetmod.SAFETY_COMMANDS and command != "disarm":
             snap = fleet.snapshot(name)
             st = snap[0] if snap else {}
@@ -2026,13 +1888,12 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
             if command in ("takeoff", "goto", "orbit", "patrol"):
                 shape_ok = False
                 try:
-                    lx = float(st.get("local_x") if st.get("local_x") is not None else 0.0)
-                    ly = float(st.get("local_y") if st.get("local_y") is not None else 0.0)
-                    if not (math.isfinite(lx) and math.isfinite(ly)):
+                    here = fleetmod.home_ne(st)   # from PX4 Home, like the args and the fence's to_ne()
+                    if here is None:
                         if fence.applies(eff_home):
                             raise geomod.FenceError("position unknown: cannot check geofence")
-                        lx, ly = 0.0, 0.0
-                    pts, legs, alt = geomod.command_shape(command, args, (lx, ly))
+                        here = (0.0, 0.0)
+                    pts, legs, alt = geomod.command_shape(command, args, here)
                     shape_ok = True
                 except geomod.FenceError as e:
                     commands_log.write(operator=op, drone=name, command=command, args=args, ok=False, message=f"refused: {e}")
@@ -2044,13 +1905,8 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
                     t_alt = getattr(fleet, "target_alt", {}).get(name)
                     if isinstance(t_alt, (int, float)) and not isinstance(t_alt, bool) and math.isfinite(float(t_alt)):
                         curr_alt = float(t_alt)
-                    elif snap and snap[2] is not None and st.get("local_z") is not None:
-                        try:
-                            hz_f, lz_f = float(snap[2]), float(st["local_z"])
-                            if math.isfinite(hz_f) and math.isfinite(lz_f):
-                                curr_alt = round(hz_f - lz_f, 2)
-                        except (TypeError, ValueError):
-                            curr_alt = None
+                    elif fleetmod.height_above_home(st) is not None:
+                        curr_alt = round(fleetmod.height_above_home(st), 2)
                     try:
                         fence.check(eff_home, pts, legs, alt, current_alt=curr_alt)
                     except geomod.FenceError as e:
@@ -2073,13 +1929,7 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
             commands_log.write(operator=op, drone=name, command=command, args=args, ok=False, message=str(e))
             raise HTTPException(422, str(e))
         if forced_land:
-            here = (float(st0.get("local_x") or 0.0), float(st0.get("local_y") or 0.0))
-            _lz_clear_memory(name)
-            lz_state[name] = {"phase": "forced", "spot": here, "rally": None, "t": time.time()}
-            message = "pilot forced landing: zone check overridden"
-        else:
-            lz_state.pop(name, None)
-            _lz_clear_memory(name)
+            message = "pilot forced landing: landing-zone advice overridden"
         commands_log.write(operator=op, drone=name, command=command, args=args, ok=True, message=message)
         if command in JOB_ENDING:
             stop_job(name, op, f"{op}: {command.replace('_', ' ')}")
@@ -2093,7 +1943,7 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
     async def events(ws: WebSocket, token: str = Query(""), drone: str | None = None):
         """Every command-log entry as it happens: {"time", "operator", "drone", "command", "ok", "message", ...}.
         Job start/end are commands "job_start"/"job_end"; PX4 events are operator "px4"."""
-        if not token or who(token) is None:
+        if ws_operator(ws, token) is None:
             await ws.close(code=4401)
             return
         await ws.accept()
@@ -2114,8 +1964,8 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
     # -- BVLOS pre-flight ------------------------------------------------------
     @app.get("/api/v1/drones/{name}/preflight")
     def get_preflight(name: str, op: str = Depends(operator)):
-        """The 10 BVLOS readiness checks for this drone, live. ready=false lists what fails."""
-        return {**preflight_for(name, op), "bvlos_mode": gate.state()["enabled"]}
+        """The BVLOS readiness checks (preflight.CHECK_IDS) for this drone, live. ready=false lists what fails."""
+        return {**preflight_for(name, op, wait_for_feed=False), "bvlos_mode": gate.state()["enabled"]}
 
     @app.get("/api/v1/bvlos")
     def get_bvlos(op: str = Depends(operator)):
@@ -2131,6 +1981,8 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
     @app.post("/api/v1/bvlos")
     def set_bvlos(enabled: bool = Body(..., embed=True), op: str = Depends(admin)):
         st = gate.set_enabled(enabled, op)
+        if hasattr(fleet, "publish_bvlos_mode"):
+            fleet.publish_bvlos_mode(enabled)
         commands_log.write(operator=op, drone=None, command="bvlos_mode", args={"enabled": enabled}, ok=True,
                            message=f"BVLOS Mode {'ON: takeoff and job start need all pre-flight checks green' if enabled else 'off'}")
         return st
@@ -2189,16 +2041,17 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
     @app.post("/api/v1/traffic/inject")
     def inject_traffic(body: dict = Body(...), op: str = Depends(admin)):
         """Add a simulated aircraft (SITL / field drills). Relative to a drone: {drone, north_m, east_m,
-        rel_alt_m, heading_deg, speed_mps, vertical_rate_mps, callsign}; or absolute {lat, lon, alt_m, ...}."""
+        rel_alt_m, course_deg, speed_mps, vertical_rate_mps, callsign}; or absolute {lat, lon, alt_pressure_m, alt_hae_m, ...}."""
         try:
             ac = traffic.inject(body, traffic_drones())
         except (ValueError, TypeError) as e:
             raise HTTPException(422, str(e))
         commands_log.write(operator=op, drone=body.get("drone"), command="traffic_inject",
-                           args={k: body.get(k) for k in ("north_m", "east_m", "rel_alt_m", "heading_deg", "speed_mps",
+                           args={k: body.get(k) for k in ("north_m", "east_m", "rel_alt_m", "alt_pressure_m",
+                                                          "alt_hae_m", "course_deg", "heading_deg", "speed_mps",
                                                           "vertical_rate_mps", "callsign")},
                            ok=True, message=f"simulated aircraft {ac['icao']} ({ac['callsign']}) added")
-        traffic.tick()
+        traffic.tick(poll=False)  # the ADS-B fetch runs on the traffic loop, never in a request
         return {k: v for k, v in ac.items() if k not in ("lat", "lon")} | {"injected": True}
 
     @app.delete("/api/v1/traffic/inject")
@@ -2206,14 +2059,14 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
         n = traffic.clear_inject(icao)
         commands_log.write(operator=op, drone=None, command="traffic_clear", args={"icao": icao}, ok=True,
                            message=f"removed {n} simulated aircraft")
-        traffic.tick()
+        traffic.tick(poll=False)  # the ADS-B fetch runs on the traffic loop, never in a request
         return {"removed": n}
 
     @app.websocket("/api/v1/traffic/stream")
     async def traffic_stream(ws: WebSocket, token: str = Query(""), hz: float = Query(1.0, gt=0, le=2)):
         """GET /api/v1/traffic pushed at hz. Alerts (caution/warning) also arrive on /api/v1/events
         as command "traffic_alert"."""
-        if not token or who(token) is None:
+        if ws_operator(ws, token) is None:
             await ws.close(code=4401)
             return
         await ws.accept()
@@ -2226,7 +2079,7 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
 
     @app.websocket("/api/v1/telemetry")
     async def telemetry(ws: WebSocket, token: str = Query(""), hz: float = Query(5.0, gt=0, le=10), raw: bool = False):
-        if not token or who(token) is None:
+        if ws_operator(ws, token) is None:
             await ws.close(code=4401)
             return
         await ws.accept()

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install ROS 2 dependencies, build packages up to drone_patrol and drone_core,
-# and run unit tests for drone_core and drone_patrol. Expects ROS 2 Humble sourced.
+# Install ROS 2 dependencies, build packages up to drone_patrol, drone_landing and drone_core,
+# and run their unit tests. Expects ROS 2 Humble sourced.
 set -euo pipefail
 
 if [ "$#" -ne 0 ]; then
@@ -33,18 +33,18 @@ if [ ! -d /etc/ros/rosdep/sources.list.d ] || [ -z "$(ls -A /etc/ros/rosdep/sour
 fi
 rosdep update --rosdistro="$ROS_DISTRO"
 
-mapfile -t pkg_paths < <(colcon list --base-paths src --paths-only --packages-up-to drone_patrol drone_core)
+mapfile -t pkg_paths < <(colcon list --base-paths src --paths-only --packages-up-to drone_patrol drone_landing drone_core)
 if [ "${#pkg_paths[@]}" -eq 0 ]; then
-  echo "ERROR: colcon found no packages for drone_patrol / drone_core under src/." >&2
+  echo "ERROR: colcon found no packages for drone_patrol / drone_landing / drone_core under src/." >&2
   exit 1
 fi
 
 rosdep install --from-paths "${pkg_paths[@]}" --ignore-src --rosdistro="$ROS_DISTRO" -y
 
-colcon build --base-paths src --packages-up-to drone_patrol drone_core
+colcon build --base-paths src --packages-up-to drone_patrol drone_landing drone_core
 
 test_rc=0
-colcon test --base-paths src --packages-select drone_core drone_patrol || test_rc=$?
+colcon test --base-paths src --packages-select drone_core drone_patrol drone_landing || test_rc=$?
 colcon test-result --verbose
 if [ "$test_rc" -ne 0 ]; then
   exit "$test_rc"

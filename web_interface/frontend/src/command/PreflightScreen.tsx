@@ -24,9 +24,10 @@ import {
   formatFailsafeFailure,
   KNOWN_PREFLIGHT_IDS,
   PreflightData,
+  px4Failsafe,
 } from './status';
 import { FenceInfo } from './GeofenceAdmin';
-import { homeOf } from './geo';
+import { homeOf, NO_HOME } from './geo';
 import type { PlannedMission } from './PlanScreen';
 
 type CheckVerdict = 'PASS' | 'WARN' | 'BLOCK' | 'N/A';
@@ -192,8 +193,8 @@ const PreflightScreen: React.FC<PreflightScreenProps> = ({
     const aircraft: GroupedRow[] = [
       toRow(
         'battery',
-        `Battery ${d?.battery.percent != null ? `${Math.round(d.battery.percent)}%` : 'ready'}`,
-        'Battery below required threshold',
+        `Battery ${d?.battery.percent != null ? `${Math.round(d.battery.percent)}%` : 'ready'} · meets the DroneOS launch minimum`,
+        'Battery below the DroneOS launch minimum',
         'BLOCK',
         batC?.detail
       ),
@@ -247,7 +248,7 @@ const PreflightScreen: React.FC<PreflightScreenProps> = ({
             ? 'Route stays inside the geofence'
             : 'Planned mission has validation errors',
           subDetail: missionValid
-            ? `${plannedMission.summaryLabel} · max ${plannedMission.altitude} m AGL`
+            ? `${plannedMission.summaryLabel} · max ${plannedMission.altitude} m above Home`
             : 'Return to Plan to fix route or altitude',
           rawDetail: JSON.stringify(plannedMission.args, null, 2),
         }
@@ -256,7 +257,7 @@ const PreflightScreen: React.FC<PreflightScreenProps> = ({
           verdict: 'N/A',
           checkState: 'na',
           sentence: 'No automated mission selected in Plan',
-          subDetail: 'Manual takeoff (50 m AGL) or readiness inspection',
+          subDetail: 'Manual takeoff (50 m above Home) or readiness inspection',
           rawDetail: 'Return to Step 1 Plan to configure an automated plugin job, or authorize manual takeoff.',
         };
 
@@ -278,39 +279,50 @@ const PreflightScreen: React.FC<PreflightScreenProps> = ({
       swC && (!swC.ok || failingSet.has('software')) && (swC.detail.includes('offline') || swC.detail.includes('link stale'))
     );
     const swNonBvlosSeverity: 'WARN' | 'BLOCK' = swOffline ? 'BLOCK' : 'WARN';
-    const dllAct = liveParams.NAV_DLL_ACT;
-    const dlLossT = liveParams.COM_DL_LOSS_T;
-    const linkLossRow: GroupedRow =
-      dllAct != null
-        ? {
-            id: 'link_loss',
-            verdict: Number(dllAct) === 2 ? 'PASS' : 'WARN',
-            checkState: Number(dllAct) === 2 ? 'pass' : 'warn',
-            sentence:
-              Number(dllAct) === 2
-                ? `If link is lost: hold ${dlLossT ?? '—'} s, then return home`
-                : `Data-link loss action NAV_DLL_ACT=${dllAct}`,
-            subDetail: Number(dllAct) === 2 ? undefined : 'Recommended: 2 (Return home)',
-            rawDetail: `NAV_DLL_ACT=${dllAct}, COM_DL_LOSS_T=${dlLossT ?? '—'}, COM_OBL_RC_ACT=${liveParams.COM_OBL_RC_ACT ?? '—'}`,
-          }
-        : {
-            id: 'link_loss',
-            verdict: 'N/A',
-            checkState: 'na',
-            sentence: 'Link-loss & safety RC settings not reported (—)',
-            rawDetail: 'Live PX4 parameters not received in capabilities yet.',
-          };
+    // What PX4 does on link loss, worded by the fleet API from the live NAV_DLL_ACT / COM_DL_LOSS_T / COM_FAIL_ACT_T.
+    // Return home (2) passes. Disabled (0), Terminate (5) and Disarm (6) block in BVLOS mode, like the server's gate.
+    const linkLoss = px4Failsafe(d, 'link_loss');
+    const dllAct = linkLoss.params.NAV_DLL_ACT ?? liveParams.NAV_DLL_ACT;
+    const dllUnsafe = dllAct != null && [0, 5, 6].includes(Number(dllAct));
+    const linkLossVerdict: CheckVerdict = !linkLoss.known
+      ? 'N/A'
+      : Number(dllAct) === 2
+      ? 'PASS'
+      : bvlosOn && dllUnsafe
+      ? 'BLOCK'
+      : 'WARN';
+    const linkLossRow: GroupedRow = {
+      id: 'link_loss',
+      verdict: linkLossVerdict,
+      checkState: VERDICT_CHECK_STATE[linkLossVerdict],
+      sentence: `If link is lost: ${linkLoss.text}`,
+      subDetail:
+        linkLossVerdict === 'BLOCK'
+          ? 'Not allowed in BVLOS mode: PX4 must return home on link loss (NAV_DLL_ACT=2)'
+          : linkLossVerdict === 'WARN'
+          ? 'Recommended: NAV_DLL_ACT=2 (Return home)'
+          : undefined,
+      rawDetail: Object.keys(linkLoss.params).length
+        ? Object.entries(linkLoss.params)
+            .map(([k, v]) => `${k}=${v ?? '—'}`)
+            .join(', ')
+        : 'Live PX4 parameters not received yet.',
+    };
 
+    // Outside BVLOS Mode these only warn (the landing-pause battery budget and the landing check among them).
+    const WARN_ONLY_OUTSIDE_BVLOS = new Set(['px4_params', 'logger', 'remote_id', 'battery_reserve', 'landing_check']);
     const unknownIds = new Set<string>();
     const unknownRows: GroupedRow[] = [];
     (pf?.checks || []).forEach(c => {
       if (!KNOWN_PREFLIGHT_IDS.has(c.id)) {
         unknownIds.add(c.id);
         const ok = c.ok && !failingSet.has(c.id);
+        const v: CheckVerdict =
+          !ok ? (!bvlosOn && WARN_ONLY_OUTSIDE_BVLOS.has(c.id) ? 'WARN' : 'BLOCK') : c.warn ? 'WARN' : 'PASS';
         unknownRows.push({
           id: c.id,
-          verdict: ok ? 'PASS' : 'BLOCK',
-          checkState: ok ? 'pass' : 'block',
+          verdict: v,
+          checkState: VERDICT_CHECK_STATE[v],
           sentence: c.id,
           subDetail: c.detail || '—',
           rawDetail: c.detail || '—',
@@ -382,7 +394,7 @@ const PreflightScreen: React.FC<PreflightScreenProps> = ({
       if (id === 'geofence') return fenceNonBvlosSeverity === 'BLOCK';
       if (id === 'software') return swNonBvlosSeverity === 'BLOCK';
       if (id === 'airspace') return airNonBvlosSeverity === 'BLOCK';
-      if (id === 'px4_params' || id === 'logger' || id === 'remote_id') return false;
+      if (WARN_ONLY_OUTSIDE_BVLOS.has(id)) return false;
       return true;
     };
 
@@ -397,7 +409,7 @@ const PreflightScreen: React.FC<PreflightScreenProps> = ({
         ? 0
         : 1
       : apiBlockingIds.length + (apiUnexplainedNotReady ? 1 : 0) + (bvlosOn && !pf.ready && apiBlockingIds.length === 0 && !apiUnexplainedNotReady ? 1 : 0);
-    const totalBlockCount = apiBlockCount + (missionBlocked ? 1 : 0);
+    const totalBlockCount = apiBlockCount + (missionBlocked ? 1 : 0) + (linkLossVerdict === 'BLOCK' ? 1 : 0);
     const totalWarnCount = !pf ? (d?.online ? 1 : 0) : apiWarningIds.length;
 
     return {
@@ -485,6 +497,8 @@ const PreflightScreen: React.FC<PreflightScreenProps> = ({
     ? 'Viewer role: read-only'
     : !d?.online
     ? `${selected} is offline`
+    : plannedMission && !home
+    ? NO_HOME
     : blockCount > 0
     ? `${blockCount} blocking item(s) must pass before launch`
     : warnCount > 0 && !warningsAccepted
@@ -533,7 +547,7 @@ const PreflightScreen: React.FC<PreflightScreenProps> = ({
         detail={row.subDetail}
         expanded={isOpen}
         onToggle={() => toggleExpand(row.id)}
-        checkId={row.apiOk !== undefined ? row.id : undefined}
+        checkId={row.id}
         apiOk={row.apiOk}
       >
         <div className="mono">{row.rawDetail}</div>
@@ -625,7 +639,7 @@ const PreflightScreen: React.FC<PreflightScreenProps> = ({
               Preflight · <span className="mono">{selected || '—'}</span>
             </h2>
             <div className="v1-pf-sub">
-              {plannedMission ? plannedMission.summaryLabel : 'Manual takeoff (50 m AGL)'} · Site:{' '}
+              {plannedMission ? plannedMission.summaryLabel : 'Manual takeoff (50 m above Home)'} · Site:{' '}
               {plannedMission?.site || '—'} · Pilot: {operator} · Safety pilot: <span className="mono">—</span>
               {pf && (
                 <span className="v1-muted">

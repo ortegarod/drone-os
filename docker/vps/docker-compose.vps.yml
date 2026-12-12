@@ -2,11 +2,10 @@
 #
 # Runs the cloud-side services for DroneOS demo:
 # - Frontend (React UI)
-# - OpenClaw proxy (gateway token proxy)
 # - Fleet API (the only service that talks to the drones; everything else goes through it)
 # - Camera proxy (MJPEG relay from the sim host)
 # - Dispatch service (911 CAD simulator)
-# - Bridge (dispatch → OpenClaw connector)
+# - Bridge (dispatch → AI dispatcher on an OpenAI-compatible chat endpoint)
 #
 # Usage:
 #   cd ${HOME}/drone-os
@@ -24,12 +23,18 @@ services:
     volumes:
       - ../../web_interface/frontend:/app
       - /app/node_modules
-      - ${HOME}/.config/droneos/fleet_api_tokens.json:/run/secrets/fleet_api_tokens.json:ro
+      # Holds only auto_login_key (one key, for AUTO_LOGIN_OPERATOR); the web server never sees the tokens file
+      - ${HOME}/.config/droneos/web:/run/secrets/droneos_web:ro
+      # Login sessions, kept across restarts so a restart doesn't log a pilot out mid-flight
+      - ${HOME}/.local/state/droneos/web:/var/lib/droneos-web
     environment:
-      # Auto-login for peers matching AUTO_LOGIN_ALLOW_CIDRS (empty = loopback only)
+      # Addresses operators browse to (comma-separated origins); any other Host gets 421
+      - DRONEOS_WEB_ORIGINS=${DRONEOS_WEB_ORIGINS:-}
+      - DRONEOS_WEB_SESSIONS=/var/lib/droneos-web/sessions.json
+      # Auto-login for peers matching AUTO_LOGIN_ALLOW_CIDRS (empty = loopback only); never for admins
       - AUTO_LOGIN_OPERATOR=${AUTO_LOGIN_OPERATOR:-}
       - AUTO_LOGIN_ALLOW_CIDRS=${AUTO_LOGIN_ALLOW_CIDRS:-}
-      - FLEET_API_TOKENS=/run/secrets/fleet_api_tokens.json
+      - AUTO_LOGIN_KEY_FILE=/run/secrets/droneos_web/auto_login_key
     working_dir: /app
     # Build the UI from source on start (dist/ isn't in git), then serve it.
     command: sh -c "npm run build && node server.js"
@@ -178,12 +183,27 @@ services:
     restart: unless-stopped
     volumes:
       - ../../dispatch:/app/dispatch
-      - ${HOME}/.config/droneos/dispatch_client.json:/root/.config/droneos/client.json:ro
-      - ${HOME}/.openclaw/openclaw.json:/root/.openclaw/openclaw.json:ro
+    # Exactly two secrets: the AI endpoint's token, and a viewer account's fleet API key
+    # (the bridge only reads the fleet). Nothing from the AI gateway's own config.
+    secrets:
+      - dispatch_ai_token
+      - dispatch_bridge_token
     working_dir: /app
     environment:
       - PYTHONUNBUFFERED=1
-      - OPENCLAW_GATEWAY_WS_URL=ws://127.0.0.1:18789
+      - DISPATCH_AI_URL=${DISPATCH_AI_URL:-}
+      - DISPATCH_AI_MODEL=${DISPATCH_AI_MODEL:-}
+      - DISPATCH_AI_SESSION_HEADER=${DISPATCH_AI_SESSION_HEADER:-}
+      - DISPATCH_AI_TOKEN_FILE=/run/secrets/dispatch_ai_token
+      - DRONEOS_API=http://127.0.0.1:8090
+      - DRONEOS_TOKEN_FILE=/run/secrets/dispatch_bridge_token
     depends_on:
       - dispatch
     command: python3 dispatch/bridge.py
+
+secrets:
+  # One line each, mode 600. See dispatch/README.md.
+  dispatch_ai_token:
+    file: ${HOME}/.config/droneos/dispatch_ai_token
+  dispatch_bridge_token:
+    file: ${HOME}/.config/droneos/dispatch_bridge_token

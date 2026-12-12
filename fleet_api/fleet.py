@@ -21,10 +21,62 @@ log = logging.getLogger("fleet")
 STALE_AFTER = 3.0        # seconds without a state message before a drone counts as offline
 DISCOVERY_INTERVAL = 5.0  # seconds between topic scans
 SERVICE_TIMEOUT = 10.0
+LZ_STATUS_STALE_S = 5.0   # /<name>/lz_status comes at 2 Hz: older than this, the onboard landing check is unknown
 
 
 class CommandError(RuntimeError):
     """drone_core refused or failed a command."""
+
+
+def _plain(o):
+    if isinstance(getattr(o, "data", None), dict):  # roslibpy.Message / ServiceRequest (UserDict)
+        return dict(o)
+    raise TypeError(f"{type(o).__name__} is not JSON serializable")
+
+
+def rosbridge_payload_ok(message):
+    """True when `message` serializes to strict JSON. rosbridge parses with ujson, which rejects NaN/Infinity and
+    then leaves the bad text in the connection's buffer, so every later message on it fails too (GCS heartbeat,
+    service calls). A non-finite value is logged and the message dropped, never sent."""
+    try:
+        json.dumps(message, default=_plain, allow_nan=False)
+        return True
+    except (TypeError, ValueError) as e:
+        op = message.get("op") if hasattr(message, "get") else None
+        target = (message.get("topic") or message.get("service")) if hasattr(message, "get") else None
+        log.error("not sending rosbridge %s %s: %s", op, target, e)
+        return False
+
+
+def guard_non_finite(ros):
+    """Make a roslibpy.Ros connection refuse NaN/Infinity (see rosbridge_payload_ok): publishes are dropped, service
+    calls fail without being sent."""
+    send, call_sync, call_async = (getattr(ros, n, None) for n in ("send_on_ready", "call_sync_service",
+                                                                  "call_async_service"))
+
+    def send_on_ready(message):
+        if rosbridge_payload_ok(message):
+            send(message)
+
+    def call_sync_service(message, timeout):
+        if not rosbridge_payload_ok(message):
+            raise ValueError("request has a non-finite number (NaN/Infinity); not sent")
+        return call_sync(message, timeout)
+
+    def call_async_service(message, callback, errback):
+        if not rosbridge_payload_ok(message):
+            if errback:
+                errback("request has a non-finite number (NaN/Infinity); not sent")
+            return None
+        return call_async(message, callback, errback)
+
+    if send is not None:
+        ros.send_on_ready = send_on_ready
+    if call_sync is not None:
+        ros.call_sync_service = call_sync_service
+    if call_async is not None:
+        ros.call_async_service = call_async_service
+    return ros
 
 
 class RosFleet:
@@ -40,15 +92,16 @@ class RosFleet:
         self._pub_lock = threading.Lock()  # publisher/subscription setup only; never taken by roslibpy callbacks
         self._states = {}   # name -> latest DroneState dict
         self._seen = {}     # name -> monotonic time of last message
-        self._home_z = {}   # name -> local_z while landed (altitude reference)
         self._topics = {}   # name -> roslibpy.Topic
-        self.target_alt = {}  # name -> last commanded altitude (m above home)
+        self.target_alt = {}  # name -> last commanded altitude (m above PX4 Home)
         self._event_topics = {}  # name -> /<name>/mode_completed subscription
         self.on_mode_completed = None  # callback(name, msg), set by the app
         self.on_state = None  # callback(name, msg), set by the app
         self._last_completed = {}  # name -> ((mode, result), monotonic time) of the last mode_completed
         self._cap_topics = {}    # name -> /<name>/capabilities subscription (drone_core 1e42acf+)
         self._caps = {}          # name -> {"modes": [...], "drone_core_build": ...}
+        self._comp_topics = {}   # name -> /<name>/px4_companion_status subscription (mavlink_rx_age_s)
+        self._comp_rx = {}       # name -> (rx_mono, mavlink_rx_age_s)
         self._onboard_flight_topics = {}  # name -> /<name>/onboard_flights subscription
         self._onboard_flights_index = {}  # name -> latest list[dict] from /<name>/onboard_flights
         self._needs_index_refresh = set()  # drone names that just reconnected from an offline gap
@@ -64,10 +117,17 @@ class RosFleet:
         self._gcs_hb_sent = {}   # name -> monotonic time of last GCS heartbeat
         self._flight_logs = {}   # name -> active flight recording dict
         self.on_sighting = None  # callback(name, sighting dict) for each new sighting, set by the app
-        self._traffic_pubs = {}  # name -> /<name>/traffic_feed publisher
-        self._traffic_topics = {}  # name -> (/<name>/traffic_in, /<name>/traffic_avoidance) subscriptions
-        self.on_traffic_in = None  # callback(name, msg dict): onboard ADS-B receiver aircraft, set by the app
-        self.on_traffic_avoidance = None  # callback(name, msg dict): drone_core DAA abort, set by the app
+        self._traffic_pubs = {}  # name -> /<name>/traffic/feed publisher (drone_interfaces/msg/TrafficFeed)
+        self._bvlos_pubs = {}    # name -> /<name>/bvlos_mode publisher (std_msgs/msg/Bool, latched)
+        self._bvlos_enabled = False
+        self._traffic_topics = {}  # name -> (onboard, status, avoidance) subscriptions
+        self.on_traffic_onboard = None    # callback(name, msg dict): onboard ADS-B receiver TrafficFeed
+        self.on_traffic_status = None     # callback(name, msg dict): onboard TrafficStatus
+        self.on_traffic_avoidance = None  # callback(name, msg dict): onboard TrafficAvoidance
+        self._lz_topics = {}     # name -> /<name>/lz_status subscription (onboard landing-spot check)
+        self._lz = {}            # name -> latest LzStatus dict + "received" (unix time)
+        self.on_lz_status = None  # callback(name, msg dict) for every /<name>/lz_status, set by the app
+        self.on_caps = None  # callback(name) after every /<name>/capabilities, set by the app
         self._stop = threading.Event()
         self._backfill_wake = threading.Event()
         self._thread = None
@@ -156,7 +216,7 @@ class RosFleet:
         ros = None
         try:
             log.info("connecting to rosbridge %s:%s", self.host, self.port)
-            ros = roslibpy.Ros(host=self.host, port=self.port)
+            ros = guard_non_finite(roslibpy.Ros(host=self.host, port=self.port))
             factory = getattr(ros, "factory", None)
             if factory is not None:
                 factory.maxDelay = DISCOVERY_INTERVAL
@@ -166,11 +226,15 @@ class RosFleet:
                 self._topics.clear()  # subscriptions died with the old connection
                 self._event_topics.clear()
                 self._cap_topics.clear()
+                self._comp_topics.clear()
+                self._comp_rx.clear()
                 self._onboard_flight_topics.clear()
                 self._det_topics.clear()
+                self._lz_topics.clear()
                 self._fence_pubs.clear()
                 self._fence_status_topics.clear()
                 self._traffic_pubs.clear()
+                self._bvlos_pubs.clear()
                 self._traffic_topics.clear()
                 self._gcs_hb_pubs.clear()
             self._ros = ros
@@ -211,17 +275,26 @@ class RosFleet:
                             self._subscribe_events(name)
                         if name not in self._cap_topics and f"/{name}/capabilities" in topics:
                             self._subscribe_caps(name)
+                        if name not in self._comp_topics and f"/{name}/px4_companion_status" in topics:
+                            self._subscribe_companion_status(name)
                         if name not in self._onboard_flight_topics and f"/{name}/onboard_flights" in topics:
                             self._subscribe_onboard_flights(name)
                         if name not in self._fence_status_topics and f"/{name}/geofence_status" in topics:
                             self._subscribe_fence_status(name)
-                        if name not in self._traffic_topics and (f"/{name}/traffic_in" in topics
-                                                                  or f"/{name}/traffic_avoidance" in topics):
+                        if name not in self._traffic_topics and (
+                            f"/{name}/traffic/onboard" in topics
+                            or f"/{name}/traffic/status" in topics
+                            or f"/{name}/traffic/avoidance" in topics
+                        ):
                             self._subscribe_traffic(name)
                         if name not in self._traffic_pubs:
                             self._advertise_traffic(name)
+                        if name not in self._bvlos_pubs:
+                            self._publish_bvlos_to(name, self._bvlos_enabled)
                         if name not in self._det_topics and f"/{name}/detections" in topics:
                             self._subscribe_detections(name)
+                        if name not in self._lz_topics and f"/{name}/lz_status" in topics:
+                            self._subscribe_lz_status(name)
                         if hasattr(self._ros, "is_connected"):
                             self._publish_gcs_heartbeat(name, topics)
                     failures = 0
@@ -303,7 +376,9 @@ class RosFleet:
         topic.subscribe(lambda msg, n=name: self._on_state(n, msg))
         with self._lock:
             self._topics[name] = topic
+            bvlos_en = self._bvlos_enabled
         self._advertise_traffic(name)
+        self._publish_bvlos_to(name, bvlos_en)
         log.info("tracking %s", name)
 
     def _subscribe_events(self, name):
@@ -322,6 +397,25 @@ class RosFleet:
         with self._lock:
             self._cap_topics[name] = topic
         log.info("tracking %s capabilities", name)
+
+    def _subscribe_companion_status(self, name):
+        topic = roslibpy.Topic(self._ros, f"/{name}/px4_companion_status", "std_msgs/String", queue_length=1)
+        topic.subscribe(lambda msg, n=name: self._on_companion_status(n, msg))
+        with self._lock:
+            self._comp_topics[name] = topic
+        log.info("tracking %s px4_companion_status", name)
+
+    def _on_companion_status(self, name, msg):
+        try:
+            d = json.loads(msg.get("data") or "{}")
+        except ValueError:
+            return
+        if not isinstance(d, dict) or "mavlink_rx_age_s" not in d:
+            return
+        raw = d.get("mavlink_rx_age_s")
+        age = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)) else None
+        with self._lock:
+            self._comp_rx[name] = (time.monotonic(), age)
 
     def _subscribe_onboard_flights(self, name):
         topic = roslibpy.Topic(self._ros, f"/{name}/onboard_flights", "std_msgs/String", queue_length=1)
@@ -345,8 +439,8 @@ class RosFleet:
         self._backfill_wake.set()
 
     def _subscribe_traffic(self, name):
-        """Drone side: /<name>/traffic_in = aircraft from an onboard ADS-B receiver,
-        /<name>/traffic_avoidance = drone_core aborted its mode for traffic. Both std_msgs/String JSON."""
+        """Drone side typed topics: /<name>/traffic/onboard (TrafficFeed), /<name>/traffic/status (TrafficStatus),
+        and /<name>/traffic/avoidance (TrafficAvoidance)."""
         ros = self._ros
         if ros is None:
             return
@@ -357,25 +451,30 @@ class RosFleet:
                 return
 
             def cb(kind, n, msg):
-                try:
-                    data = json.loads(msg.get("data") or "{}")
-                except ValueError:
+                if not isinstance(msg, dict):
                     return
-                fn = self.on_traffic_in if kind == "in" else self.on_traffic_avoidance
+                fn = (
+                    self.on_traffic_onboard if kind == "onboard"
+                    else self.on_traffic_status if kind == "status"
+                    else self.on_traffic_avoidance
+                )
                 if fn:
                     try:
-                        fn(n, data)
+                        fn(n, msg)
                     except Exception:
-                        log.exception("traffic_%s handler failed", kind)
+                        log.exception("traffic/%s handler failed", kind)
 
-            tin = roslibpy.Topic(ros, f"/{name}/traffic_in", "std_msgs/String", queue_length=1)
-            tin.subscribe(lambda m, n=name: cb("in", n, m))
-            tav = roslibpy.Topic(ros, f"/{name}/traffic_avoidance", "std_msgs/String", queue_length=10)
-            tav.subscribe(lambda m, n=name: cb("avoid", n, m))
+            tonb = roslibpy.Topic(ros, f"/{name}/traffic/onboard", "drone_interfaces/msg/TrafficFeed", queue_length=1)
+            tonb.subscribe(lambda m, n=name: cb("onboard", n, m))
+            tst = roslibpy.Topic(ros, f"/{name}/traffic/status", "drone_interfaces/msg/TrafficStatus",
+                                 throttle_rate=500, queue_length=1)
+            tst.subscribe(lambda m, n=name: cb("status", n, m))
+            tav = roslibpy.Topic(ros, f"/{name}/traffic/avoidance", "drone_interfaces/msg/TrafficAvoidance", queue_length=10)
+            tav.subscribe(lambda m, n=name: cb("avoidance", n, m))
             with self._lock:
                 if self._ros is ros:
-                    self._traffic_topics[name] = (tin, tav)
-            log.info("tracking %s traffic_in / traffic_avoidance", name)
+                    self._traffic_topics[name] = (tonb, tst, tav)
+            log.info("tracking %s traffic/{onboard,status,avoidance}", name)
 
     def _advertise_traffic(self, name):
         ros = self._ros
@@ -386,7 +485,7 @@ class RosFleet:
                 pub = self._traffic_pubs.get(name)
             if pub is not None and getattr(pub, "ros", None) is ros:
                 return pub
-            pub = roslibpy.Topic(ros, f"/{name}/traffic_feed", "std_msgs/String", queue_length=1)
+            pub = roslibpy.Topic(ros, f"/{name}/traffic/feed", "drone_interfaces/msg/TrafficFeed", queue_length=1)
             pub.advertise()
             with self._lock:
                 if self._ros is ros:
@@ -394,7 +493,7 @@ class RosFleet:
             return pub
 
     def publish_traffic(self, name, msg):
-        """Nearby aircraft for the drone's ADSB_VEHICLE bridge: /<name>/traffic_feed, ~1 Hz."""
+        """Nearby aircraft for the drone's onboard traffic_bridge: typed /<name>/traffic/feed, ~1 Hz."""
         if not self.connected:
             return
         with self._lock:
@@ -405,7 +504,34 @@ class RosFleet:
         if pub is None:
             pub = self._advertise_traffic(name)
         if pub is not None:
-            pub.publish(roslibpy.Message({"data": json.dumps(msg)}))
+            pub.publish(roslibpy.Message(msg))
+
+    def _publish_bvlos_to(self, name, enabled):
+        ros = self._ros
+        if ros is None or not self.connected:
+            return
+        with self._pub_lock:
+            with self._lock:
+                pub = self._bvlos_pubs.get(name)
+            if pub is None or getattr(pub, "ros", None) is not ros:
+                pub = roslibpy.Topic(ros, f"/{name}/bvlos_mode", "std_msgs/msg/Bool", latch=True)
+                pub.advertise()
+                with self._lock:
+                    if self._ros is ros:
+                        self._bvlos_pubs[name] = pub
+        try:
+            pub.publish(roslibpy.Message({"data": bool(enabled)}))
+        except Exception:
+            log.exception("bvlos_mode publish failed for %s", name)
+
+    def publish_bvlos_mode(self, enabled):
+        with self._lock:
+            self._bvlos_enabled = bool(enabled)
+            names = sorted(set(self._states) | set(self._topics))
+        if not self.connected:
+            return
+        for name in names:
+            self._publish_bvlos_to(name, enabled)
 
     def _subscribe_detections(self, name):
         # Object detector output: std_msgs/String JSON {"stamp", "model", "fps", "objects": [...]}, ~1 KB,
@@ -435,18 +561,22 @@ class RosFleet:
         pose = d.get("pose") if isinstance(d.get("pose"), dict) else None
         now = time.time()
         with self._lock:
-            state, home_z = self._states.get(name), self._home_z.get(name)
+            state = self._states.get(name)
             tracker = self._trackers.setdefault(name, DetectionTracker())
+        s = state or {}
+        home = home_of_state(s)
+        # The detector's pose is in PX4's local frame (from the EKF origin); everything here is from PX4 Home.
+        pose = home_relative_pose(pose, home)
+        here = home_ne(s, home)
         # Ground spot of each object, with the drone's position at the time the message arrived:
-        # N/E/heading from the detector's time-matched pose when it sends one, altitude always ours.
+        # N/E/heading from the detector's time-matched pose when it sends one, height always ours
+        # (above PX4 Home). No Home: no height and no N/E, so no ground spot.
         if cam:
-            s = state or {}
-            z = s.get("local_z")
-            alt = home_z - z if _r(home_z, 2) is not None and _r(z, 2) is not None else None
             p = pose or {}
             s_hdg = s.get("compass_heading") if s.get("compass_heading_valid") is not False else None
-            gpose = {"north": p.get("north", s.get("local_x")), "east": p.get("east", s.get("local_y")),
-                     "alt": alt, "heading_deg": p.get("heading_deg", s_hdg),
+            gpose = {"north": p.get("north", here[0] if here else None),
+                     "east": p.get("east", here[1] if here else None),
+                     "alt": height_above_home(s), "heading_deg": p.get("heading_deg", s_hdg),
                      # tilt: the detector's time-matched one if it sends it, else our latest telemetry
                      "roll_deg": p.get("roll_deg", s.get("roll_deg")), "pitch_deg": p.get("pitch_deg", s.get("pitch_deg"))}
             for o in objs:
@@ -458,9 +588,8 @@ class RosFleet:
         new = tracker.update(objs, now, origin)
         with self._lock:
             sightings = self._sightings.setdefault(name, Sightings(name))
-        s = state or {}
         fresh = sightings.update(tracker, new, now, s.get("latitude"), s.get("longitude"),
-                                 s.get("local_x"), s.get("local_y"), objs)
+                                 here[0] if here else None, here[1] if here else None, objs)
         for sighting in fresh:
             if self.on_sighting:
                 try:
@@ -471,6 +600,34 @@ class RosFleet:
             self._dets[name] = {"objects": objs, "tracks": tracker.tracks(now), "model": d.get("model"),
                                 "fps": d.get("fps"), "stamp": d.get("stamp"), "camera": cam, "pose": pose,
                                 "received": now}
+
+    def _subscribe_lz_status(self, name):
+        # Onboard landing-spot check (drone_landing): ~400 bytes at 2 Hz and on every event. Not throttled, so no
+        # event (occupied, diverting, not checked) is dropped between two status messages.
+        topic = roslibpy.Topic(self._ros, f"/{name}/lz_status", "drone_interfaces/msg/LzStatus", queue_length=10)
+        topic.subscribe(lambda msg, n=name: self._on_lz_status(n, msg))
+        with self._lock:
+            self._lz_topics[name] = topic
+        log.info("tracking %s lz_status", name)
+
+    def _on_lz_status(self, name, msg):
+        if not isinstance(msg, dict):
+            return
+        with self._lock:
+            self._lz[name] = {**msg, "received": time.time()}
+        if self.on_lz_status:
+            try:
+                self.on_lz_status(name, msg)
+            except Exception:
+                log.exception("lz_status handler failed")
+
+    def lz_status(self, name, max_age=LZ_STATUS_STALE_S):
+        """Latest onboard landing-check status for the drone if fresher than max_age seconds, else None."""
+        with self._lock:
+            d = self._lz.get(name)
+        if not d or time.time() - d["received"] > max_age:
+            return None
+        return {**d, "age": round(time.time() - d["received"], 2)}
 
     def _subscribe_fence_status(self, name):
         ros = self._ros
@@ -553,30 +710,60 @@ class RosFleet:
             c = json.loads(msg.get("data") or "{}")
         except ValueError:
             return
+        entry = {
+            "modes": c.get("modes") or [],
+            "drone_core_git_sha": c.get("drone_core_git_sha"),
+            "drone_core_image_digest": c.get("drone_core_image_digest"),
+            "drone_core_build": c.get("drone_core_build"),
+            "px4_params": c.get("px4_params") if isinstance(c.get("px4_params"), dict) else None,
+            # PX4 firmware/Remote ID/logger health for the pre-flight gate.
+            # px4_firmware_version goes null when the drone's MAVLink link to PX4 is stale.
+            "px4_firmware_version": c.get("px4_firmware_version"),
+            "px4_git_sha": c.get("px4_git_sha"),
+            "remote_id": c.get("remote_id") if isinstance(c.get("remote_id"), dict) else None,
+            "onboard_logger_ok": c.get("onboard_logger_ok"),
+            "onboard_disk_free_mb": c.get("onboard_disk_free_mb"),
+            "px4_link_ok": c.get("px4_link_ok"),
+            "px4_link_age_s": c.get("px4_link_age_s"),
+            # drone_patrol / drone_landing silent in flight (drone_core onboard_node_watch)
+            "onboard_nodes_lost": [str(x) for x in c.get("onboard_nodes_lost") or [] if x],
+            "received": time.time(),
+        }
+        if "mavlink_rx_age_s" in c:
+            entry["mavlink_rx_age_s"] = c.get("mavlink_rx_age_s")
         with self._lock:
-            self._caps[name] = {
-                "modes": c.get("modes") or [],
-                "drone_core_git_sha": c.get("drone_core_git_sha"),
-                "drone_core_image_digest": c.get("drone_core_image_digest"),
-                "drone_core_build": c.get("drone_core_build"),
-                "px4_params": c.get("px4_params") if isinstance(c.get("px4_params"), dict) else None,
-                # PX4 firmware/Remote ID/logger health for the pre-flight gate.
-                # px4_firmware_version goes null when the drone's MAVLink link to PX4 is stale.
-                "px4_firmware_version": c.get("px4_firmware_version"),
-                "px4_git_sha": c.get("px4_git_sha"),
-                "remote_id": c.get("remote_id") if isinstance(c.get("remote_id"), dict) else None,
-                "onboard_logger_ok": c.get("onboard_logger_ok"),
-                "onboard_disk_free_mb": c.get("onboard_disk_free_mb"),
-                "px4_link_ok": c.get("px4_link_ok"),
-                "px4_link_age_s": c.get("px4_link_age_s"),
-                "received": time.time(),
-            }
+            self._caps[name] = entry
+        if getattr(self, "on_caps", None):
+            try:
+                self.on_caps(name)
+            except Exception:
+                log.exception("capabilities handler failed")
 
     def capabilities(self, name):
         """{"modes": [{"name", "nav_state", "registered", "heartbeat_fresh", "version"}], ...} or None."""
         with self._lock:
             c = self._caps.get(name)
-            return dict(c) if c else None
+            if not c:
+                return None
+            out = dict(c)
+            comp = (getattr(self, "_comp_rx", None) or {}).get(name)
+        if comp is not None and ("mavlink_rx_age_s" not in out or out["mavlink_rx_age_s"] is None):
+            rx_mono, raw_age = comp
+            since_rx = max(0.0, time.monotonic() - rx_mono)
+            if raw_age is None:
+                out["mavlink_rx_age_s"] = None
+            elif since_rx > 2.5:
+                out["mavlink_rx_age_s"] = round(raw_age + since_rx, 1)
+            else:
+                out["mavlink_rx_age_s"] = raw_age
+        if "mavlink_rx_age_s" in out:
+            # Same freshness as the pre-flight check. drone_core's own px4_link_ok comes from a slower file the
+            # spooler rewrites, and stayed true through seconds of MAVLink loss.
+            age = out["mavlink_rx_age_s"]
+            fresh = isinstance(age, (int, float)) and not isinstance(age, bool) and math.isfinite(age)
+            out["px4_link_age_s"] = age if fresh else None
+            out["px4_link_ok"] = fresh and age <= preflightmod.MAVLINK_MAX_AGE_S
+        return out
 
     def _on_mode_completed(self, name, msg):
         # drone_core can repeat the same completion for a couple of seconds (AUTO_LAND: ~40 copies
@@ -688,10 +875,13 @@ class RosFleet:
                         t1 = flightsmod._f(entry.get("end_time"), 0.0)
                         with self._lock:
                             cur_rec = self._flight_logs.get(name)
+                            # The ground's still-open record of this flight (link lost before the disarm) started
+                            # before the drone disarmed. One that started after is the next flight, re-armed
+                            # within seconds: merging it would end that flight and copy this one into its id.
                             if (
                                 cur_rec is not None
                                 and entry.get("complete")
-                                and (t0 - 15.0) <= cur_rec.get("start_t", 0.0) <= (t1 + 15.0)
+                                and (t0 - 15.0) <= cur_rec.get("start_t", 0.0) < t1
                             ):
                                 open_rec = self._flight_logs.pop(name, None)
                         onboard_samples, onboard_meta = self._fetch_onboard_flight(name, entry["id"])
@@ -753,7 +943,8 @@ class RosFleet:
         fdir = str(self._get_flight_store().dir)
         with self._lock:
             rec = self._flight_logs.get(name)
-            home_z = self._home_z.get(name, 0.0)
+        # Height above PX4 Home as drone_core reports it; null while Home is unknown.
+        row = {"t": round(now, 3), **msg, "height_above_home": _r(height_above_home(msg), 2)}
         if armed:
             if rec is None:
                 try:
@@ -771,7 +962,6 @@ class RosFleet:
                         "id": fid,
                         "path": path,
                         "start_t": now,
-                        "home_z": home_z,
                         "version": init_vstamp,
                         "rows": [],
                     }
@@ -781,8 +971,6 @@ class RosFleet:
                 except Exception as e:
                     log.warning("flight log init failed: %s", e)
                     return
-            agl = float(rec["home_z"] - msg.get("local_z", 0.0))
-            row = {"t": round(now, 3), "agl": round(agl, 2), **msg}
             rec["rows"].append(row)
             try:
                 with open(rec["path"], "a") as fp:
@@ -792,8 +980,6 @@ class RosFleet:
         elif rec is not None:
             with self._lock:
                 self._flight_logs.pop(name, None)
-            agl = float(rec["home_z"] - msg.get("local_z", 0.0))
-            row = {"t": round(now, 3), "agl": round(agl, 2), **msg}
             rec["rows"].append(row)
             try:
                 with open(rec["path"], "a") as fp:
@@ -843,10 +1029,6 @@ class RosFleet:
                     self._needs_index_refresh.add(name)
             self._states[name] = msg
             self._seen[name] = now_mono
-            # Altitude reference: wherever the drone sits while disarmed (i.e. on the ground).
-            # drone_core reports landing_state as UNKNOWN, so arming state is the reliable signal.
-            if msg.get("arming_state") != "ARMED":
-                self._home_z[name] = msg.get("local_z", 0.0)
         self._send_gcs_hb(name)
         self._record_flight_sample(name, msg)
         if reconnected_gap:
@@ -864,12 +1046,13 @@ class RosFleet:
             return sorted(self._states)
 
     def snapshot(self, name):
-        """(raw_state, online, home_z) or None if never seen."""
+        """(raw_state, online, home) or None if never seen; home = home_of_state(raw_state)."""
         with self._lock:
             if name not in self._states:
                 return None
             online = time.monotonic() - self._seen[name] < STALE_AFTER
-            return dict(self._states[name]), online, self._home_z.get(name, 0.0)
+            state = dict(self._states[name])
+        return state, online, home_of_state(state)
 
     # -- commands ----------------------------------------------------------
 
@@ -930,13 +1113,21 @@ class RosFleet:
 # ---------------------------------------------------------------------------
 
 def _need(fleet, name):
+    """(state, home) of an online drone; home is None while PX4 Home is unknown."""
     snap = fleet.snapshot(name)
     if snap is None:
         raise CommandError(f"unknown drone {name}")
-    state, online, home_z = snap
+    state, online, home = snap
     if not online:
         raise CommandError(f"{name} is offline")
-    return state, home_z
+    return state, home
+
+
+def _need_home(name, home):
+    if home is None:
+        raise CommandError(f"{name}: PX4 Home is not known, so positions from Home and heights above Home "
+                           "can't be used; wait for Home (GPS fix) and try again")
+    return home
 
 
 def cmd_arm(fleet, name, args):
@@ -968,19 +1159,52 @@ def cmd_kill(fleet, name, args):
     return fleet.trigger(name, "kill")
 
 
-def _alt_arg(args, default=None):
-    if args.get("altitude") is None:
-        return default
-    altitude = float(args["altitude"])
-    if not 2.0 <= altitude <= 120.0:
-        raise CommandError("altitude must be between 2 and 120 m")
+MIN_ALTITUDE_M = 2.0
+# DroneOS's own bounds, not PX4 values: an absolute height above Home (the common 120 m / 400 ft rule) and an
+# orbit radius sanity bound. PX4's own limits (live GF_MAX_VER_DIST / GF_MAX_HOR_DIST) are checked as well.
+DRONEOS_MAX_HEIGHT_M = 120.0
+DRONEOS_MAX_ORBIT_RADIUS_M = 300.0
+
+
+def _live_param(fleet, name, param):
+    """A live PX4 param from the drone's capabilities, or None when not reported (or stale)."""
+    caps = getattr(fleet, "capabilities", lambda n: None)(name)
+    params = caps.get("px4_params") if isinstance(caps, dict) else None
+    return _finite(params.get(param)) if isinstance(params, dict) else None
+
+
+def _check_altitude(fleet, name, altitude):
+    """Refuse (never clamp) a height above Home outside DroneOS's bounds or above PX4's GF_MAX_VER_DIST."""
+    if not MIN_ALTITUDE_M <= altitude <= DRONEOS_MAX_HEIGHT_M:
+        raise CommandError(f"altitude must be between {MIN_ALTITUDE_M:g} and {DRONEOS_MAX_HEIGHT_M:g} m "
+                           f"({DRONEOS_MAX_HEIGHT_M:g} m is DroneOS's height limit)")
+    ver = _live_param(fleet, name, "GF_MAX_VER_DIST")
+    if ver is not None and ver > 0 and altitude > ver:
+        raise CommandError(f"altitude {altitude:g} m is above {name}'s PX4 height limit "
+                           f"GF_MAX_VER_DIST={ver:g} m above Home")
     return altitude
 
 
+def _check_distance(fleet, name, dist_m, what):
+    """Refuse (never clamp) a point `dist_m` from Home beyond PX4's GF_MAX_HOR_DIST (when that is > 0)."""
+    hor = _live_param(fleet, name, "GF_MAX_HOR_DIST")
+    if hor is not None and hor > 0 and dist_m > hor:
+        raise CommandError(f"{what} is {dist_m:.0f} m from Home, beyond {name}'s PX4 limit "
+                           f"GF_MAX_HOR_DIST={hor:g} m")
+
+
+def _alt_arg(fleet, name, args, default=None):
+    if args.get("altitude") is None:
+        return default
+    return _check_altitude(fleet, name, float(args["altitude"]))
+
+
 def cmd_takeoff(fleet, name, args):
-    """Take off in place to `altitude` m above home (PX4 Takeoff mode; drone_core arms)."""
-    altitude = _alt_arg(args, 10.0)
-    _need(fleet, name)
+    """Take off in place to `altitude` m above PX4 Home (PX4 Takeoff mode; drone_core arms).
+    Refused while Home is unknown: the height couldn't be shown or checked against the fence."""
+    altitude = _alt_arg(fleet, name, args, 10.0)
+    _, home = _need(fleet, name)
+    _need_home(name, home)
     fleet.call(name, "takeoff_to", "drone_interfaces/srv/Takeoff", {"altitude": altitude})
     fleet.target_alt[name] = altitude
     return f"taking off to {altitude:g} m"
@@ -1007,10 +1231,12 @@ def cmd_goto(fleet, name, args):
         north, east = float(args["north"]), float(args["east"])
     except (KeyError, TypeError, ValueError):
         raise CommandError("goto needs numeric north and east")
-    state, _ = _need(fleet, name)
+    state, home = _need(fleet, name)
     if state.get("arming_state") != "ARMED":
         raise CommandError(f"{name} is not flying; take off first")
-    altitude = _alt_arg(args, fleet.target_alt.get(name))
+    _need_home(name, home)
+    altitude = _alt_arg(fleet, name, args, fleet.target_alt.get(name))
+    _check_distance(fleet, name, math.hypot(north, east), "the target")
     raw_speed = args.get("speed")
     try:
         if isinstance(raw_speed, bool):
@@ -1023,8 +1249,10 @@ def cmd_goto(fleet, name, args):
     if speed:
         _check_speed(speed, 1.0)
     heading = float(args["heading"]) % 360 if args.get("heading") is not None else -1.0
+    # drone_core's local frame is PX4's (from the EKF origin); it turns `altitude` above Home into AMSL itself.
     r = fleet.call(name, "goto_location", "drone_interfaces/srv/GotoLocation",
-                   {"frame": 1, "latitude": 0.0, "longitude": 0.0, "north": north, "east": east,
+                   {"frame": 1, "latitude": 0.0, "longitude": 0.0,
+                    "north": north + home["x"], "east": east + home["y"],
                     "altitude": altitude or 0.0, "speed": speed, "heading_deg": heading})
     if altitude:
         fleet.target_alt[name] = altitude
@@ -1052,15 +1280,18 @@ def cmd_orbit(fleet, name, args):
         raise CommandError("orbit needs numeric north, east, radius and speed")
     if not all(math.isfinite(x) for x in (north, east, radius, speed)):
         raise CommandError("orbit needs numeric north, east, radius and speed")
-    if not 2.0 <= radius <= 300.0:
-        raise CommandError("radius must be 2-300 m")
+    if not 2.0 <= radius <= DRONEOS_MAX_ORBIT_RADIUS_M:
+        raise CommandError(f"radius must be 2-{DRONEOS_MAX_ORBIT_RADIUS_M:g} m (DroneOS's orbit limit)")
     _check_speed(speed, 0.5)
-    state, _ = _need(fleet, name)
+    state, home = _need(fleet, name)
     if state.get("arming_state") != "ARMED":
         raise CommandError(f"{name} is not flying; take off first")
-    altitude = _alt_arg(args, fleet.target_alt.get(name))
+    _need_home(name, home)
+    altitude = _alt_arg(fleet, name, args, fleet.target_alt.get(name))
+    _check_distance(fleet, name, math.hypot(north, east) + radius, "the far side of the orbit")
     r = fleet.call(name, "orbit", "drone_interfaces/srv/Orbit",
-                   {"frame": 1, "latitude": 0.0, "longitude": 0.0, "north": north, "east": east,
+                   {"frame": 1, "latitude": 0.0, "longitude": 0.0,
+                    "north": north + home["x"], "east": east + home["y"],
                     "radius": radius, "speed": speed, "clockwise": bool(args.get("clockwise", True)),
                     "altitude": altitude or 0.0, "face_center": bool(args.get("face_center", True))})
     used = r.get("speed_used")
@@ -1072,7 +1303,7 @@ def _wait_for(fleet, name, done, timeout, what):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         snap = fleet.snapshot(name)
-        if snap and snap[1] and done(snap[0], snap[2]):
+        if snap and snap[1] and done(snap[0]):
             return
         time.sleep(0.5)
     raise CommandError(f"{name}: timed out waiting to {what}")
@@ -1106,13 +1337,15 @@ def cmd_patrol(fleet, name, args):
     # Top speed comes from MPC_XY_VEL_MAX in the release manifest (PX4 truncates MPC_XY_CRUISE above it).
     if speed is not None:
         _check_speed(speed, 1.0)
-    if not 2.0 <= altitude <= 120.0:
-        raise CommandError("altitude must be between 2 and 120 m")
+    _check_altitude(fleet, name, altitude)
+    far = max(math.hypot(n, e) for n, e in route)
+    _check_distance(fleet, name, far, "a route point")
     if not 1 <= loops <= 50 or len(route) * loops > 500:
         raise CommandError("loops must be 1-50 (and at most 500 waypoints total)")
     if not 0 <= hold <= 300 or not 0.5 <= radius <= 20:
         raise CommandError("hold must be 0-300 s and radius 0.5-20 m")
-    state, home_z = _need(fleet, name)
+    state, home = _need(fleet, name)
+    _need_home(name, home)
     # drone_core refuses a new mission while one is running or paused (one job per drone).
     # Running: refuse here too. Paused: it's a leftover (whoever paused it no longer has a job), so stop it.
     try:
@@ -1125,13 +1358,17 @@ def cmd_patrol(fleet, name, args):
         fleet.mission_control(name, "STOP")
     if state.get("arming_state") != "ARMED":
         cmd_takeoff(fleet, name, {"altitude": altitude})
-        _wait_for(fleet, name, lambda s, hz: s.get("arming_state") == "ARMED" and abs((hz - s["local_z"]) - altitude) <= 1.0,
-                  60, f"reach {altitude:g} m")
-        state, home_z = _need(fleet, name)
+        def at_altitude(s):
+            h = height_above_home(s)
+            return s.get("arming_state") == "ARMED" and h is not None and abs(h - altitude) <= 1.0
+        _wait_for(fleet, name, at_altitude, 60, f"reach {altitude:g} m above Home")
+        state, home = _need(fleet, name)
+        _need_home(name, home)
     # drone_core flies every mission in its PATROL external mode on START; if PATROL is not
     # running and registered with PX4, START is refused rather than flying a fallback mode.
-    z = home_z - altitude
-    items = [{"command": 16, "frame": 1, "latitude": n, "longitude": e, "altitude": z, "yaw": 0.0,
+    # Mission items are PX4 local NED (from the EKF origin): route points and altitude are from/above Home.
+    z = home["z"] - altitude
+    items = [{"command": 16, "frame": 1, "latitude": n + home["x"], "longitude": e + home["y"], "altitude": z, "yaw": 0.0,
               "acceptance_radius": radius, "hold_time": hold, "autocontinue": True}
              for _ in range(loops) for n, e in route]
     items.append({"command": 20, "frame": 1, "latitude": 0.0, "longitude": 0.0, "altitude": 0.0, "yaw": 0.0,
@@ -1154,6 +1391,12 @@ def cmd_patrol_resume(fleet, name, args):
     return "patrol resumed"
 
 
+def cmd_traffic_override(fleet, name, args):
+    """Pilot override of an active onboard traffic-avoidance lockout episode."""
+    _need(fleet, name)
+    return fleet.trigger(name, "traffic_override") or "traffic avoidance override accepted"
+
+
 COMMANDS = {
     "arm": cmd_arm,
     "disarm": cmd_disarm,
@@ -1167,15 +1410,73 @@ COMMANDS = {
     "patrol": cmd_patrol,
     "patrol_pause": cmd_patrol_pause,
     "patrol_resume": cmd_patrol_resume,
+    "traffic_override": cmd_traffic_override,
 }
 
 # Anyone logged in may send these, even if another operator holds the drone.
-SAFETY_COMMANDS = {"land", "return_home", "kill", "hold", "patrol_pause"}
+SAFETY_COMMANDS = {"land", "return_home", "kill", "hold", "patrol_pause", "traffic_override"}
 
 
 def _r(v, n):
     """Round a number; None for missing or non-numeric values (rosbridge sends NaN as null)."""
     return round(v, n) if isinstance(v, (int, float)) and v == v else None
+
+
+def _finite(v):
+    """v as a float if it is a finite number, else None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    return v if math.isfinite(v) else None
+
+
+# PX4 Home is the one reference for positions "from home" and heights "above Home" (it's what PX4 RTL,
+# GF_MAX_HOR_DIST / GF_MAX_VER_DIST and relative-altitude commands use). drone_core publishes it in
+# DroneState; while it's unknown, nothing here falls back to the EKF origin or a remembered height.
+def home_of_state(state):
+    """PX4 Home from a DroneState dict, or None while drone_core has no valid Home.
+
+    {"lat", "lon", "alt_amsl", "x", "y", "z", "update_count"}: x/y/z is Home in PX4's local NED frame (m from
+    the EKF origin), lat/lon/alt_amsl its WGS84 position (None if missing)."""
+    if not state or state.get("home_valid") is not True:
+        return None
+    x, y, z = (_finite(state.get(k)) for k in ("home_x", "home_y", "home_z"))
+    if None in (x, y, z):
+        return None
+    lat, lon = _finite(state.get("home_lat")), _finite(state.get("home_lon"))
+    if lat is None or lon is None or abs(lat) > 90 or abs(lon) > 180:
+        lat = lon = None   # drone_core sends them with a valid Home; without them no fence check can use it
+    return {"lat": lat, "lon": lon, "alt_amsl": _finite(state.get("home_alt_amsl")), "x": x, "y": y, "z": z,
+            "update_count": state.get("home_update_count")}
+
+
+def home_ne(state, home=None):
+    """The drone's (north, east) in m from PX4 Home, or None (Home or local position unknown)."""
+    home = home_of_state(state) if home is None else home
+    lx, ly = _finite((state or {}).get("local_x")), _finite((state or {}).get("local_y"))
+    if home is None or lx is None or ly is None:
+        return None
+    return lx - home["x"], ly - home["y"]
+
+
+def height_above_home(state):
+    """The drone's height above PX4 Home in m (drone_core's height_above_home), or None while unknown."""
+    if home_of_state(state) is None:
+        return None
+    return _finite(state.get("height_above_home"))
+
+
+def home_relative_pose(pose, home):
+    """A detector pose ({"north", "east", ...} in PX4's local frame) with north/east from PX4 Home instead.
+    Without Home its north/east are dropped (None)."""
+    if not isinstance(pose, dict):
+        return pose
+    out = dict(pose)
+    for k, axis in (("north", "x"), ("east", "y")):
+        if k in out:
+            v = _finite(out[k])
+            out[k] = v - home[axis] if v is not None and home is not None else None
+    return out
 
 
 
@@ -1442,8 +1743,8 @@ def place_detections(det, view):
         return det
     p = det.get("pose") or {}
     pos = view.get("position") or {}
-    # N/E/heading from the detector's time-matched pose if it sent one; altitude always ours (above
-    # home), since the detector's is above the PX4 local origin and carries the baro offset.
+    # N/E/heading from the detector's time-matched pose if it sent one (already from PX4 Home); height
+    # always ours (above PX4 Home), since the detector's is above the PX4 local origin.
     att = view.get("attitude") or {}
     pose = {"north": p.get("north", pos.get("north")), "east": p.get("east", pos.get("east")),
             "alt": pos.get("altitude"), "heading_deg": p.get("heading_deg", pos.get("heading")),
@@ -1454,23 +1755,189 @@ def place_detections(det, view):
         objs.append({**o, "ground": {"north": g[0], "east": g[1]} if g else None})
     return {**det, "objects": objs}
 
-def summarize(name, state, online, home_z, controller=None):
-    """Operator view of a drone: what the map and fleet list need."""
+# -- PX4's own failsafe actions and limits, from the live params drone_core reports in /<drone>/capabilities --------
+# PX4 v1.15.4 semantics: commander/failsafe/failsafe.cpp (fromNavDllOrRclActParam :43-82, fromGfActParam :84-124,
+# fromBatteryWarningActParam :187-246, checkStateAndMode :404-510) and failsafe/framework.cpp:333-344 (the Hold
+# before an action lasts COM_FAIL_ACT_T when that is > 0.1 s; Terminate and Disarm never wait).
+
+_NAV_LOSS_ACTIONS = {0: "None", 1: "Hold", 2: "Return", 3: "Land", 5: "Terminate", 6: "Disarm"}   # NAV_DLL_ACT / NAV_RCL_ACT
+_GF_ACTIONS = {0: "None", 1: "Warning", 2: "Hold", 3: "Return", 4: "Terminate", 5: "Land"}         # GF_ACTION
+_LOW_BAT_ACTIONS = {0: ("Warning", "Warning only"), 1: ("Return", "Return at critical"),
+                    2: ("Land", "Land at critical"), 3: ("Return", "Return at critical, land at emergency")}
+_FLTT_LOW_ACTIONS = {0: "None", 1: "Warning", 3: "Return"}                                        # COM_FLTT_LOW_ACT
+_RCL_EXCEPT_BITS = ((1, "Mission"), (2, "Hold"), (4, "Offboard"))                                 # COM_RCL_EXCEPT
+_FAILSAFE_PARAMS = {
+    "link_loss": ("NAV_DLL_ACT", "COM_DL_LOSS_T", "COM_FAIL_ACT_T"),
+    "rc_loss": ("COM_RC_IN_MODE", "NAV_RCL_ACT", "COM_RCL_EXCEPT", "COM_FAIL_ACT_T"),
+    "low_battery": ("COM_LOW_BAT_ACT", "BAT_LOW_THR", "BAT_CRIT_THR", "BAT_EMERGEN_THR"),
+    "geofence": ("GF_ACTION", "GF_MAX_HOR_DIST", "GF_MAX_VER_DIST", "COM_FAIL_ACT_T"),
+    "flight_time": ("COM_FLT_TIME_MAX", "COM_FLTT_LOW_ACT"),
+}
+
+
+def _g(v):
+    return f"{v:g}"
+
+
+def _pct(v):
+    return f"{round(v * 100, 1):g}%"
+
+
+def _action_steps(action, value_label, fail_act_t):
+    """'→ Hold 5 s (COM_FAIL_ACT_T) → Return (NAV_DLL_ACT=2)': PX4 holds COM_FAIL_ACT_T before the action,
+    except for Hold itself and for Terminate / Disarm (no user takeover, no delay)."""
+    what = {"Terminate": "Terminate: motors off, vehicle falls"}.get(action, action)
+    hold = ""
+    if action not in ("Hold", "Terminate", "Disarm") and fail_act_t > 0.1:
+        hold = f" → Hold {_g(fail_act_t)} s (COM_FAIL_ACT_T)"
+    return f"{hold} → {what} ({value_label})"
+
+
+def px4_failsafe_summary(params):
+    """What PX4 will do on link loss, RC loss, low battery, a fence breach and flight time, from its live params.
+
+    -> [{"trigger", "known", "action", "text", "params": {NAME: number|null}}] for the five triggers, always in
+    this order. known=false when a param the sentence needs is not reported (text names it). This describes
+    PX4's configuration; what PX4 is doing now is nav_state + failsafe_reasons."""
+    p = params if isinstance(params, dict) else {}
+
+    def val(name):
+        return _finite(p.get(name))
+
+    out = []
+
+    def add(trigger, action, text, needed):
+        missing = [n for n in needed if val(n) is None]
+        if missing:
+            text = "PX4 parameter not reported: " + ", ".join(missing)
+        out.append({"trigger": trigger, "known": not missing, "action": action, "text": text,
+                    "params": {n: val(n) for n in _FAILSAFE_PARAMS[trigger]}})
+
+    # Link loss: PX4 declares the GCS link lost after COM_DL_LOSS_T without a heartbeat (Commander.cpp:2789-2793);
+    # ignored in Land / Precision Land (failsafe.cpp:435-436).
+    act = val("NAV_DLL_ACT")
+    if act is None:
+        add("link_loss", None, "", ["NAV_DLL_ACT"])
+    elif int(act) == 0 or int(act) not in _NAV_LOSS_ACTIONS:
+        add("link_loss", "None", f"Disabled: PX4 does nothing on link loss (NAV_DLL_ACT={_g(act)})", [])
+    else:
+        a = _NAV_LOSS_ACTIONS[int(act)]
+        loss_t, fail_t = val("COM_DL_LOSS_T"), val("COM_FAIL_ACT_T")
+        text = ""
+        if loss_t is not None and fail_t is not None:
+            text = (f"No GCS heartbeat for {_g(loss_t)} s (COM_DL_LOSS_T)"
+                    f"{_action_steps(a, f'NAV_DLL_ACT={_g(act)}', fail_t)}; not while landing")
+        add("link_loss", a, text, ["COM_DL_LOSS_T"] + ([] if a in ("Hold", "Terminate", "Disarm") else ["COM_FAIL_ACT_T"]))
+
+    # RC loss: never a failsafe with COM_RC_IN_MODE 4 (failsafe.cpp:429); COM_RCL_EXCEPT exempts modes (:417-427).
+    mode, act = val("COM_RC_IN_MODE"), val("NAV_RCL_ACT")
+    if mode is None:
+        add("rc_loss", None, "", ["COM_RC_IN_MODE"] + (["NAV_RCL_ACT"] if act is None else []))
+    elif int(mode) == 4:
+        add("rc_loss", "None", "No RC configured (COM_RC_IN_MODE=4)", [])
+    elif act is None:
+        add("rc_loss", None, "", ["NAV_RCL_ACT"])
+    elif int(act) == 0 or int(act) not in _NAV_LOSS_ACTIONS:
+        add("rc_loss", "None", f"Disabled: PX4 does nothing on RC loss (NAV_RCL_ACT={_g(act)})", [])
+    else:
+        a = _NAV_LOSS_ACTIONS[int(act)]
+        fail_t = val("COM_FAIL_ACT_T")
+        text = ""
+        if fail_t is not None:
+            text = f"RC signal lost (COM_RC_IN_MODE={_g(mode)}){_action_steps(a, f'NAV_RCL_ACT={_g(act)}', fail_t)}"
+            exc = val("COM_RCL_EXCEPT")
+            modes = [m for bit, m in _RCL_EXCEPT_BITS if exc is not None and int(exc) & bit]
+            if modes:
+                text += f"; not in {', '.join(modes)} (COM_RCL_EXCEPT={_g(exc)})"
+        add("rc_loss", a, text, [] if a in ("Hold", "Terminate", "Disarm") else ["COM_FAIL_ACT_T"])
+
+    # Low battery: PX4 compares the charge with BAT_*_THR and reports battery_status.warning (battery.cpp:259-273).
+    act = val("COM_LOW_BAT_ACT")
+    a, what = _LOW_BAT_ACTIONS.get(int(act), ("Warning", f"Warning only (COM_LOW_BAT_ACT={_g(act)} is not a PX4 action)")) \
+        if act is not None else (None, "")
+    lo, cr, em = val("BAT_LOW_THR"), val("BAT_CRIT_THR"), val("BAT_EMERGEN_THR")
+    text = ""
+    if None not in (act, lo, cr, em):
+        text = (f"{what} (COM_LOW_BAT_ACT={_g(act)}); PX4 low {_pct(lo)} / critical {_pct(cr)} / emergency {_pct(em)} "
+                "(BAT_LOW_THR/BAT_CRIT_THR/BAT_EMERGEN_THR)")
+    add("low_battery", a, text, ["COM_LOW_BAT_ACT", "BAT_LOW_THR", "BAT_CRIT_THR", "BAT_EMERGEN_THR"])
+
+    # Geofence breach (unknown GF_ACTION values act as Warning, failsafe.cpp:118-120).
+    act = val("GF_ACTION")
+    if act is None:
+        add("geofence", None, "", ["GF_ACTION"])
+    else:
+        a = _GF_ACTIONS.get(int(act), "Warning")
+        what = {"None": "no action", "Warning": "warning only"}.get(a)
+        fail_t = val("COM_FAIL_ACT_T")
+        if what is not None:
+            text = f"Fence breach → {what} (GF_ACTION={_g(act)})"
+        else:   # Return / Land hold COM_FAIL_ACT_T first, like the link-loss actions (fromGfActParam :84-124)
+            text = f"Fence breach{_action_steps(a, f'GF_ACTION={_g(act)}', fail_t if fail_t is not None else 0.0)}"
+        hor, ver = val("GF_MAX_HOR_DIST"), val("GF_MAX_VER_DIST")
+        lims = ([f"{_g(hor)} m from Home (GF_MAX_HOR_DIST)"] if hor is not None and hor > 0 else []) + \
+               ([f"{_g(ver)} m above Home (GF_MAX_VER_DIST)"] if ver is not None and ver > 0 else [])
+        if lims:
+            text += "; PX4 limits " + ", ".join(lims)
+        add("geofence", a, text, ["COM_FAIL_ACT_T"] if a in ("Return", "Land") else [])
+
+    # Flight time: Return COM_FLT_TIME_MAX s after takeoff (flightTimeCheck.cpp:38-40, failsafe.cpp:467);
+    # COM_FLTT_LOW_ACT acts on PX4's remaining-flight-time estimate (:478-480).
+    tmax, low = val("COM_FLT_TIME_MAX"), val("COM_FLTT_LOW_ACT")
+    if tmax is None or low is None:
+        add("flight_time", None, "", ["COM_FLT_TIME_MAX", "COM_FLTT_LOW_ACT"])
+    else:
+        a = "Return" if tmax > 0 else "None"
+        text = (f"Return after {_g(round(tmax / 60, 1))} min of flight (COM_FLT_TIME_MAX)" if tmax > 0
+                else f"No PX4 flight-time limit (COM_FLT_TIME_MAX={_g(tmax)})")
+        text += f"; remaining flight time low → {_FLTT_LOW_ACTIONS.get(int(low), 'None')} (COM_FLTT_LOW_ACT={_g(low)})"
+        add("flight_time", a, text, [])
+    return out
+
+
+def px4_limits(params):
+    """Live PX4 limits: {"gf_max_hor_dist", "gf_max_ver_dist", "mpc_xy_cruise"}; null = not reported, and 0 (or
+    less) for a GF_* value means PX4 doesn't enforce that limit."""
+    p = params if isinstance(params, dict) else {}
+    return {"gf_max_hor_dist": _finite(p.get("GF_MAX_HOR_DIST")), "gf_max_ver_dist": _finite(p.get("GF_MAX_VER_DIST")),
+            "mpc_xy_cruise": _finite(p.get("MPC_XY_CRUISE"))}
+
+
+def battery_thresholds(params):
+    """PX4's battery warning thresholds (fractions 0..1) from live BAT_LOW_THR / BAT_CRIT_THR / BAT_EMERGEN_THR."""
+    p = params if isinstance(params, dict) else {}
+    return {"low": _finite(p.get("BAT_LOW_THR")), "crit": _finite(p.get("BAT_CRIT_THR")),
+            "emergency": _finite(p.get("BAT_EMERGEN_THR"))}
+
+
+def summarize(name, state, online, controller=None, px4_params=None):
+    """Operator view of a drone: what the map and fleet list need. Position north/east are m from PX4
+    Home and altitude m above it; all null while Home is unknown. px4_params: the live PX4 params from the
+    drone's capabilities (None when not reported) for the battery thresholds, limits and failsafe actions."""
     s = state
-    z = s.get("local_z")
+    home = home_of_state(s)
+    ne = home_ne(s, home)
     bat = s.get("battery_remaining")
+    lsv = s.get("landed_state_valid")
     return {
         "name": name,
         "online": online,
         "armed": s.get("arming_state") == "ARMED",
         "mode": s.get("nav_state"),
+        # PX4 land detector via drone_core: UNKNOWN (armed, no fresh land detector data), ON_GROUND (armed, not
+        # yet taken off), AIRBORNE, LANDED (disarmed, or touched down and waiting for PX4's auto-disarm)
         "landed_state": s.get("landing_state"),
+        "landed_state_valid": lsv if isinstance(lsv, bool) else None,
+        # PX4 disarmed while its land detector said "in air"; latched by drone_core until the next arm
+        "disarmed_in_air": s.get("disarmed_in_air") is True,
+        "last_disarm_reason": s.get("last_disarm_reason") or None,
         "failsafe": bool(s.get("failsafe", False)),
         "failsafe_reasons": s.get("failsafe_reasons") or [],
+        "traffic_state": s.get("traffic_state") or "",
         "position": {
-            "north": _r(s.get("local_x"), 2),
-            "east": _r(s.get("local_y"), 2),
-            "altitude": _r(home_z - z, 2) if _r(home_z, 2) is not None and _r(z, 2) is not None else None,
+            "north": _r(ne[0], 2) if ne else None,
+            "east": _r(ne[1], 2) if ne else None,
+            "altitude": _r(height_above_home(s), 2) if home else None,
             "heading": _r(s.get("compass_heading"), 1) if s.get("compass_heading_valid") is not False else None,
             "valid": s.get("position_valid", False),
         },
@@ -1478,6 +1945,7 @@ def summarize(name, state, online, home_z, controller=None):
             "lat": s.get("latitude"),
             "lon": s.get("longitude"),
             "alt_msl": s.get("altitude"),
+            "alt_hae": _r(s.get("altitude_ellipsoid"), 2),
             "valid": s.get("global_position_valid", False),
             "fix": s.get("gps_fix_type"),
             "fix_type": s.get("gps_fix_type"),
@@ -1496,8 +1964,16 @@ def summarize(name, state, online, home_z, controller=None):
             "voltage": s.get("battery_voltage"),
             "warning": s.get("battery_warning"),
             "low_remaining_time": bool(s.get("battery_low_remaining_time", False)),
+            # PX4's flight-time estimate (battery_status.time_remaining_s); null without BAT1_CAPACITY
+            "time_remaining_s": _r(s.get("battery_time_remaining"), 0)
+            if _finite(s.get("battery_time_remaining")) and s.get("battery_time_remaining") > 0 else None,
+            "thresholds": battery_thresholds(px4_params),
         },
-        "home_valid": s.get("home_position_valid"),
+        "limits": px4_limits(px4_params),
+        "px4_failsafes": px4_failsafe_summary(px4_params),
+        "home_valid": s.get("home_position_valid"),   # PX4's failsafe flag (home_position_invalid)
+        "home": {"lat": home["lat"] if home else None, "lon": home["lon"] if home else None,
+                 "alt_amsl": _r(home["alt_amsl"], 2) if home else None, "valid": home is not None},
         # Where PX4 itself is flying to (position_setpoint_triplet). None in OFFBOARD (patrol) and in
         # modes without a target.
         "target": ({"lat": s.get("target_lat"), "lon": s.get("target_lon"), "alt_msl": s.get("target_alt"),

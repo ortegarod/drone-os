@@ -7,16 +7,30 @@ DroneOS uses the NED (North-East-Down) coordinate frame, which is the PX4 standa
 
 ## NED Frame
 
-- **x** = meters north of home (positive = north)
-- **y** = meters east of home (positive = east)
-- **z** = meters down from home (**negative = up**)
-- **Home** = (0, 0, 0) — the takeoff position
+drone_core's `local_x/y/z` and `set_position` use PX4's local frame:
+
+- **x** = meters north of the EKF origin (positive = north)
+- **y** = meters east of the EKF origin (positive = east)
+- **z** = meters down from the EKF origin (**negative = up**)
+- **EKF origin** = where PX4's estimator first got a GPS fix, usually where the drone was powered on
+
+## PX4 Home
+
+PX4 Home is where the drone armed or took off. PX4's RTL, `GF_MAX_HOR_DIST` / `GF_MAX_VER_DIST` and relative altitudes all use it. drone_core publishes it as `home_lat/lon/alt_amsl` and `home_x/y/z` (Home in the local frame), plus `height_above_home = home_z - local_z`. Home and the EKF origin are the same point in SITL, but not after the drone is carried after power-on or re-armed somewhere else.
+
+The fleet API, the SDK and the plugins work from PX4 Home:
+
+- `position.north/east` = `local_x - home_x`, `local_y - home_y`
+- `position.altitude` = height above Home
+- command arguments `north`/`east` are meters from Home, and `altitude` is meters above Home
+
+All of these are `null` while Home is unknown, and home-relative commands are refused. None of these heights is AGL: there is no terrain estimate.
 
 ## Key Implications
 
-- To fly **50 meters up**: `set_position(0, 0, -50)`
-- To fly **north and east at altitude**: `set_position(80, 40, -50)`
-- `local_z = -50` means the drone is 50m above home
+- To fly **50 meters above Home** with `set_position`: `set_position(home_x, home_y, home_z - 50)`
+- To fly **80 m north and 40 m east of Home at 50 m**: `set_position(home_x + 80, home_y + 40, home_z - 50)`
+- `height_above_home = 50` means the drone is 50 m above Home
 
 ## Common Gotcha
 
@@ -26,8 +40,10 @@ The z-axis is inverted from what you might expect. **Negative z = higher altitud
 
 ```json
 {
-  "local_x": 80.2,      // 80m north of home
-  "local_y": -40.1,     // 40m west of home
-  "local_z": -50.3      // 50m altitude
+  "local_x": 80.2,      // 80 m north of the EKF origin
+  "local_y": -40.1,     // 40 m west of the EKF origin
+  "local_z": -50.3,     // 50.3 m above the EKF origin
+  "home_x": 0.0, "home_y": 0.0, "home_z": -0.3,
+  "height_above_home": 50.0
 }
 ```

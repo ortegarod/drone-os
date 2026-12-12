@@ -21,6 +21,9 @@ import { useRouter } from '../router';
 import FleetMap, { MapFence } from './FleetMap';
 import ActivityLog, { LogEntry } from './ActivityLog';
 import {
+  batteryLevel,
+  batteryThresholdsText,
+  batteryWhy,
   DroneFreshness,
   DroneReadiness,
   fmt,
@@ -34,7 +37,7 @@ import {
 import { FenceInfo } from './GeofenceAdmin';
 import { homeOf, insidePolygon } from './geo';
 import type { Job, Shape } from './apps/registry';
-import type { PluginInfo } from './apps/external';
+import type { PluginInfo } from './apps/sandbox';
 import type { VideoStatus } from './CameraView';
 
 interface FleetScreenProps {
@@ -169,20 +172,13 @@ const FleetScreen: React.FC<FleetScreenProps> = ({
 
     // 1. Battery
     const pct = d.battery.percent;
-    const batState: SemanticState = stale
-      ? 'stale'
-      : pct == null
-      ? 'stale'
-      : d.battery.low_remaining_time || pct <= 20
-      ? 'crit'
-      : pct <= 35
-      ? 'warn'
-      : 'ok';
+    const batState: SemanticState = stale || pct == null ? 'stale' : batteryLevel(d);
     const batVal = stale ? (
       staleVal
     ) : pct != null ? (
       <>
-        <span className="mono">{fmt(pct, 0)}%</span> · <span className="mono">—</span> to reserve
+        <span className="mono">{fmt(pct, 0)}%</span>
+        {batState !== 'ok' && <> · {batteryWhy(d)}</>} · <span data-testid="battery-thresholds">{batteryThresholdsText(d)}</span>
       </>
     ) : (
       <span className="mono">—</span>
@@ -308,7 +304,7 @@ const FleetScreen: React.FC<FleetScreenProps> = ({
       </>
     );
 
-    const BatIcon = pct == null || pct >= 75 ? BatteryFull : pct >= 35 ? BatteryMedium : BatteryLow;
+    const BatIcon = batteryLevel(d) !== 'ok' ? BatteryLow : pct == null || pct >= 75 ? BatteryFull : BatteryMedium;
 
     return [
       { key: 'bat', icon: <BatIcon className="ui-icon" />, label: 'Battery', value: batVal, tone: stateToDotTone(batState) },
@@ -405,7 +401,8 @@ const FleetScreen: React.FC<FleetScreenProps> = ({
               const itemPatrol = patrols[n];
               const cBadge = getControlBadge(item?.controller, operator, plugins);
               const pct = item?.battery.percent;
-              const BatIcon = pct == null || pct >= 75 ? BatteryFull : pct >= 35 ? BatteryMedium : BatteryLow;
+              const BatIcon =
+                batteryLevel(item) !== 'ok' ? BatteryLow : pct == null || pct >= 75 ? BatteryFull : BatteryMedium;
               const progressPct =
                 itemPatrol && (itemPatrol.running || itemPatrol.paused)
                   ? Math.round((itemPatrol.progress || 0) * 100)
