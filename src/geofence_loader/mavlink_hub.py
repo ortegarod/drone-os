@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Local MAVLink UDP/Serial multiplexer for DroneOS companion services.
 
-Binds a single upstream PX4 MAVLink transport — either serial (/dev/pixhawk-usb on
-Raspberry Pi 5) or SITL onboard UDP (127.0.0.1:14540+i <-> 127.0.0.1:14580+i per
+Binds a single upstream PX4 MAVLink transport — either serial (the TELEM1 UART,
+/dev/px4-mavlink on the companion, RTS/CTS on) or SITL onboard UDP
+(127.0.0.1:14540+i <-> 127.0.0.1:14580+i per
 PX4 ROMFS/px4fmu_common/init.d-posix/px4-rc.mavlink:4-5, 28) — and fans MAVLink
 datagrams out to dedicated localhost UDP ports so geofence_loader, flight_spooler,
 PX4 parameter tools, and ADSB_VEHICLE traffic_bridge never contend for one socket
@@ -13,12 +14,33 @@ import argparse
 import errno
 import logging
 import select
+import signal
 import socket
 import sys
 import threading
 import time
 
 PEER_IDLE_TIMEOUT_S = 120.0
+# Link health: log the autopilot HEARTBEAT age every HEALTH_LOG_PERIOD_S, warn above
+# HEARTBEAT_STALE_S (PX4 sends HEARTBEAT at 1 Hz on every MAVLink instance).
+HEALTH_LOG_PERIOD_S = 10.0
+HEARTBEAT_STALE_S = 3.0
+
+
+def parse_upstream_spec(spec):
+    """'udp:host:port' or 'serial:/dev/x[:baud[:rtscts]]' -> dict. Raises ValueError otherwise."""
+    if spec.startswith("serial:"):
+        parts = spec.split(":")
+        if len(parts) > 4 or not parts[1]:
+            raise ValueError(f"bad serial upstream {spec!r} (expected serial:/dev/...:baud[:rtscts])")
+        baud = int(parts[2]) if len(parts) >= 3 and parts[2] else 115200
+        flow = parts[3] if len(parts) == 4 else ""
+        if flow not in ("", "rtscts"):
+            raise ValueError(f"bad serial flow control {flow!r} in {spec!r} (only 'rtscts' is supported)")
+        return {"kind": "serial", "device": parts[1], "baud": baud, "rtscts": flow == "rtscts"}
+    if spec.startswith("udp:"):
+        return {"kind": "udp", "target": parse_host_port(spec[4:])}
+    raise ValueError(f"Unsupported --upstream {spec!r} (expected udp:host:port or serial:/dev/...:baud[:rtscts])")
 
 
 def parse_host_port(spec):
@@ -161,11 +183,12 @@ class _UdpUpstream:
 
 
 class _SerialUpstream:
-    """Frame-aware MAVLink v1/v2 serial upstream with auto-reconnect for /dev/pixhawk-usb."""
+    """Frame-aware MAVLink v1/v2 serial upstream with auto-reconnect (TELEM UART adapter)."""
 
-    def __init__(self, device, baud, log):
+    def __init__(self, device, baud, log, rtscts=False):
         self.device = device
         self.baud = int(baud)
+        self.rtscts = bool(rtscts)
         self.log = log
         self._conn = None
         self._lock = threading.Lock()
@@ -182,7 +205,12 @@ class _SerialUpstream:
             from pymavlink import mavutil
 
             self._conn = mavutil.mavlink_connection(self.device, baud=self.baud, robust_parsing=True)
-            self.log.info("serial upstream connected: %s @ %d", self.device, self.baud)
+            if self.rtscts:
+                # PX4 TELEM1/TELEM2 have RTS/CTS; without it a log-download burst overruns the UART
+                self._conn.set_rtscts(True)
+            self.log.info(
+                "serial upstream connected: %s @ %d%s", self.device, self.baud, " (RTS/CTS)" if self.rtscts else ""
+            )
             return True
         except Exception as exc:
             self.log.warning("waiting for serial upstream %s: %s", self.device, type(exc).__name__)
@@ -257,17 +285,18 @@ class MavlinkHub:
         self.hub_sock.setblocking(False)
         self.listen_addr = self.hub_sock.getsockname()
 
-        if upstream_spec.startswith("serial:"):
-            parts = upstream_spec.split(":")
-            dev = parts[1]
-            baud = int(parts[2]) if len(parts) >= 3 else 115200
-            self.upstream = _SerialUpstream(dev, baud, self.log)
-        elif upstream_spec.startswith("udp:"):
-            target = parse_host_port(upstream_spec[4:])
-            ubind = parse_host_port(upstream_bind) if isinstance(upstream_bind, str) and upstream_bind else upstream_bind
-            self.upstream = _UdpUpstream(target, bind_addr=ubind, logger=self.log)
+        up = parse_upstream_spec(upstream_spec)
+        if up["kind"] == "serial":
+            self.upstream = _SerialUpstream(up["device"], up["baud"], self.log, rtscts=up["rtscts"])
         else:
-            raise ValueError(f"Unsupported --upstream {upstream_spec!r} (expected udp:host:port or serial:/dev/...:baud)")
+            ubind = parse_host_port(upstream_bind) if isinstance(upstream_bind, str) and upstream_bind else upstream_bind
+            self.upstream = _UdpUpstream(up["target"], bind_addr=ubind, logger=self.log)
+
+        now = time.monotonic()
+        self._started = now
+        self._last_heartbeat = None
+        self._heartbeat_stale = False
+        self._next_health_log = now + HEALTH_LOG_PERIOD_S
 
         self._stop = threading.Event()
         self._thread = None
@@ -300,6 +329,30 @@ class MavlinkHub:
                 self.hub_sock.sendto(packet, addr)
             except (BlockingIOError, InterruptedError, ConnectionRefusedError, OSError):
                 continue
+
+    def _note_upstream_packet(self, packet, now):
+        if not _is_autopilot_heartbeat(packet):
+            return
+        if self._heartbeat_stale:
+            gap = now - (self._last_heartbeat if self._last_heartbeat is not None else self._started)
+            self.log.info("PX4 HEARTBEAT back on upstream %s after %.1f s", self.upstream_spec, gap)
+            self._heartbeat_stale = False
+        self._last_heartbeat = now
+
+    def _health_tick(self, now):
+        """Log the PX4 HEARTBEAT age every HEALTH_LOG_PERIOD_S; warn as soon as it passes HEARTBEAT_STALE_S."""
+        ref = self._last_heartbeat if self._last_heartbeat is not None else self._started
+        age = now - ref
+        seen = "" if self._last_heartbeat is not None else " (none seen since start)"
+        if age > HEARTBEAT_STALE_S and not self._heartbeat_stale:
+            self._heartbeat_stale = True
+            self.log.warning("no PX4 HEARTBEAT on upstream %s for %.1f s%s", self.upstream_spec, age, seen)
+        if now >= self._next_health_log:
+            self._next_health_log = now + HEALTH_LOG_PERIOD_S
+            if self._heartbeat_stale:
+                self.log.warning("PX4 link down: HEARTBEAT age %.1f s on upstream %s%s", age, self.upstream_spec, seen)
+            else:
+                self.log.info("PX4 link ok: HEARTBEAT age %.1f s", age)
 
     def _drain_hub_sock(self):
         now = time.monotonic()
@@ -343,11 +396,12 @@ class MavlinkHub:
             if self.hub_sock in ready:
                 self._drain_hub_sock()
             if ufd is not None and ufd in ready:
+                now = time.monotonic()
                 for pkt in self.upstream.recv_packets():
+                    self._note_upstream_packet(pkt, now)
                     self._fanout_to_peers(pkt)
-            elif ufd is None:
-                # Serial device not yet present; poll _ensure_open via fileno() next tick
-                pass
+            # ufd None: serial device not yet present; fileno() retries _ensure_open next tick
+            self._health_tick(time.monotonic())
 
 
 def parse_args(argv=None):
@@ -355,7 +409,7 @@ def parse_args(argv=None):
     ap.add_argument(
         "--upstream",
         required=True,
-        help="PX4 upstream: udp:127.0.0.1:14580 or serial:/dev/pixhawk-usb:115200",
+        help="PX4 upstream: udp:127.0.0.1:14580 or serial:/dev/px4-mavlink:921600:rtscts",
     )
     ap.add_argument(
         "--upstream-bind",
@@ -388,6 +442,8 @@ def main(argv=None):
         static_peers=args.peer,
         upstream_bind=args.upstream_bind or None,
     )
+    # docker stop / systemctl stop: leave the loop (within its 0.2 s select) and exit 0, not 143 (killed by SIGTERM)
+    signal.signal(signal.SIGTERM, lambda *_: hub._stop.set())
     try:
         hub.serve_forever()
     except KeyboardInterrupt:

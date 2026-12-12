@@ -1,3 +1,18 @@
+# Clean stop (docker stop -> exit 0 well inside the 10 s timeout): every ROS service has `init: true` and its command
+# ends by exec-ing the node itself, never `ros2 run` (that Python wrapper ignores SIGTERM as PID 1 and doesn't pass it
+# on, so Docker SIGKILLs after 10 s: exit 137). `ros2 launch` stops cleanly only on SIGINT (stop_signal), and
+# MicroXRCEAgent has no signal handler at all, so it runs under a shell that turns SIGTERM into a clean exit.
+# Checked by scripts/ci/test_compose_invariants.py.
+# The one DDS transport profile (config/dds/fastdds_localhost.xml): UDPv4 on 127.0.0.1 only, no shared memory.
+# Long-syntax bind so a missing file stops the service instead of falling back to Fast DDS's default transports.
+x-dds-profile: &dds_profile
+  type: bind
+  source: ../../config/dds/fastdds_localhost.xml
+  target: /etc/droneos/fastdds_localhost.xml
+  read_only: true
+  bind:
+    create_host_path: false
+
 services:
   drone_core3:
     build:
@@ -5,20 +20,21 @@ services:
       dockerfile: drone_core.dev.Dockerfile
     container_name: drone_core_node3
     network_mode: "host"
+    ipc: "host"
     restart: unless-stopped
+    init: true
     volumes:
+      - *dds_profile
       - ../../src:/root/ws_droneOS/src
       - ../../build:/root/ws_droneOS/build
       - ../../install:/root/ws_droneOS/install
       - ../../logs:/root/ws_droneOS/logs
       - ../../.git:/root/ws_droneOS/.git:ro
       - ${HOME}/.local/state/droneos:/var/lib/droneos:ro
-      - ../../config/fastdds/fastdds_config_dev_simple.xml:/root/ws_droneOS/fastdds_config.xml
     environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-      - ROS_LOG_SEVERITY_THRESHOLD=debug
       - ROS_DOMAIN_ID=0
-      - FASTRTPS_DEFAULT_PROFILES_FILE=/root/ws_droneOS/fastdds_config.xml
     depends_on:
       - micro_agent
     command:
@@ -27,9 +43,13 @@ services:
       - |
         . /opt/ros/humble/setup.bash
         cd /root/ws_droneOS
-        colcon build --packages-select drone_interfaces px4_msgs drone_core
+        # drone_core, drone_core2 and drone_core3 share build/ and install/ and start together: one colcon build at
+        # a time, then give the outputs back to the host user (root-owned files break host builds).
+        flock build/.droneos_colcon.lock bash -c 'colcon build --packages-select drone_interfaces px4_msgs drone_core;
+          chown -R ${UID:-1000}:${GID:-1000} build install'
         . install/setup.bash
-        ros2 run drone_core drone_core --ros-args \
+        exec install/drone_core/lib/drone_core/drone_core --ros-args \
+          --log-level ${ROS_LOG_LEVEL:-info} \
           -r __node:=drone3 \
           -p drone_name:=drone3 \
           -p px4_namespace:=/px4_2/fmu/ \

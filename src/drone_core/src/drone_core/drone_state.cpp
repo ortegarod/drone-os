@@ -39,13 +39,6 @@ DroneState::DroneState(rclcpp::Node* node, const std::string& ns, const std::str
         [this](const px4_msgs::msg::VehicleStatus::SharedPtr msg) { this->vehicle_status_callback(msg); });
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %s", name_.c_str(), status_topic.c_str());
 
-    // Landing state is derived from vehicle_status (vehicle_land_detected is not in PX4 v1.15.4 dds_topics.yaml).
-    if (!node_->has_parameter("rc_input_mode")) {
-        // Must match PX4 COM_RC_IN_MODE. 4 = "Stick input disabled" (commander_params.c:179): PX4 then always
-        // reports manual_control_signal_lost, which is not a fault for us.
-        node_->declare_parameter<int>("rc_input_mode", 4);
-    }
-
     std::string global_pos_topic = ns_ + "out/vehicle_global_position";
     global_pos_sub_ = node_->create_subscription<px4_msgs::msg::VehicleGlobalPosition>(
         global_pos_topic,
@@ -95,6 +88,26 @@ DroneState::DroneState(rclcpp::Node* node, const std::string& ns, const std::str
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %sout/vehicle_attitude, %sout/estimator_status_flags",
                 name_.c_str(), ns_.c_str(), ns_.c_str());
 
+    // Landed state source. PX4 v1.15.4 does not bridge vehicle_land_detected (dds_topics.yaml); its landed bit
+    // reaches us as estimator_status_flags.cs_in_air. PX4 v1.18 bridges vehicle_land_detected (dds_topics.yaml:61).
+    if (!node_->has_parameter("landed_source")) {
+        node_->declare_parameter<std::string>("landed_source", "estimator_status_flags");
+    }
+    std::string source = node_->get_parameter("landed_source").as_string();
+    if (source != "estimator_status_flags" && source != "vehicle_land_detected") {
+        RCLCPP_WARN(node_->get_logger(), "[%s][State] landed_source '%s' unknown; using estimator_status_flags",
+                    name_.c_str(), source.c_str());
+        source = "estimator_status_flags";
+    }
+    landed_source_ = source;
+    if (landed_source_ == "vehicle_land_detected") {
+        land_detected_sub_ = node_->create_subscription<px4_msgs::msg::VehicleLandDetected>(
+            ns_ + "out/vehicle_land_detected", rclcpp::QoS(1).best_effort(),
+            [this](const px4_msgs::msg::VehicleLandDetected::SharedPtr msg) { on_in_air(!msg->landed); });
+    }
+    RCLCPP_INFO(node_->get_logger(), "[%s][State] Landed state from %sout/%s", name_.c_str(), ns_.c_str(),
+                landed_source_.c_str());
+
     // out/telemetry_status and out/wind are not bridged on PX4 v1.15.4 (dds_topics.yaml); fields stay 0 (deprecated).
 
     std::string triplet_topic = ns_ + "out/position_setpoint_triplet";  // dds_topics.yaml:38
@@ -103,7 +116,7 @@ DroneState::DroneState(rclcpp::Node* node, const std::string& ns, const std::str
         rclcpp::QoS(1).best_effort(),
         [this](const px4_msgs::msg::PositionSetpointTriplet::SharedPtr msg) {
             static const char* kTypes[] = {"POSITION", "VELOCITY", "LOITER", "TAKEOFF", "LAND", "IDLE"};  // PositionSetpoint.msg:5-10
-            std::lock_guard<std::mutex> lock(home_mutex_);
+            std::lock_guard<std::mutex> lock(ref_target_mutex_);
             target_.target_valid = msg->current.valid;
             target_.target_lat = msg->current.lat;
             target_.target_lon = msg->current.lon;
@@ -121,6 +134,13 @@ DroneState::DroneState(rclcpp::Node* node, const std::string& ns, const std::str
             }
         });
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %s", name_.c_str(), triplet_topic.c_str());
+
+    // PX4 Home: same topic and type as PX4 v1.18's bridge (dds_topics.yaml:103); home_publisher on v1.15.4
+    std::string home_topic = ns_ + "out/home_position";
+    home_sub_ = node_->create_subscription<px4_msgs::msg::HomePosition>(
+        home_topic, rclcpp::QoS(1).best_effort(),
+        [this](const px4_msgs::msg::HomePosition::SharedPtr msg) { this->home_position_callback(msg); });
+    RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %s", name_.c_str(), home_topic.c_str());
 
     // Mode completion events (dds_topics.yaml:17) re-published as /<drone>/mode_completed
     mode_completed_pub_ = node_->create_publisher<drone_interfaces::msg::ModeCompleted>(
@@ -162,9 +182,6 @@ DroneState::DroneState(rclcpp::Node* node, const std::string& ns, const std::str
     telemetry_data_.valid = false;
     wind_data_.valid = false;
 
-    // Initialize flight timer
-    flight_start_time_ = std::chrono::steady_clock::now();
-
     // Create publisher for aggregated drone state
     std::string state_topic = "/" + name_ + "/drone_state";
     state_pub_ = node_->create_publisher<drone_interfaces::msg::DroneState>(
@@ -188,6 +205,7 @@ DroneState::~DroneState() {
     gps_sub_.reset();
     failsafe_sub_.reset();
     triplet_sub_.reset();
+    home_sub_.reset();
     mode_completed_sub_.reset();
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscriptions released.", name_.c_str());
 }
@@ -231,20 +249,128 @@ void DroneState::vehicle_status_callback(const px4_msgs::msg::VehicleStatus::Sha
         health_.nav_state_user_intention = nav_state_name(msg->nav_state_user_intention);
     }
 
-    // Landing state from vehicle_status: takeoff_time is set on "Takeoff detected" and reset on disarm
-    // (Commander.cpp:2093-2098, 656).
-    LandingState new_landing_state = LandingState::LANDED;
-    if (msg->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED) {
-        new_landing_state = (msg->takeoff_time == 0) ? LandingState::ON_GROUND : LandingState::AIRBORNE;
+    // takeoff_time is set on "Takeoff detected" and cleared on disarm (Commander.cpp:2093-2098, 656); it only
+    // tells ON_GROUND (armed, not yet taken off) from LANDED (touched down) when the land detector says landed.
+    const bool armed = msg->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+    bool latched = false, disarmed = false;
+    std::string reason;
+    {
+        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::lock_guard<std::mutex> lock(landed_mutex_);
+        const bool was_armed = status_rx_ && status_armed_;
+        const LandingState before = compute_landing_state(now);
+        if (was_armed && !armed) {
+            const uint8_t r = msg->latest_disarming_reason;
+            const bool forced_stop = r == DISARM_KILL_SWITCH || r == DISARM_LOCKDOWN || r == DISARM_FAILURE_DETECTOR;
+            disarmed = true;
+            last_disarm_reason_ = disarm_reason_name(r);
+            reason = last_disarm_reason_;
+            // PX4 refuses a normal disarm in the air (Commander.cpp:625-650), so this is a forced one. The disarm
+            // itself makes the land detector say "landed" (landed = !armed); if that reached us first, "in air"
+            // a moment ago still counts (not for AUTO_DISARM_LAND, which PX4 only does COM_DISARM_LAND after landing).
+            const bool just_in_air = in_air_true_ns_ != 0 && now - in_air_true_ns_ <= DISARM_IN_AIR_WINDOW_NS &&
+                                     r != DISARM_AUTO_DISARM_LAND;
+            latched = before == LandingState::AIRBORNE || just_in_air ||
+                      (before == LandingState::UNKNOWN && forced_stop);
+            disarmed_in_air_ = latched;
+        } else if (!was_armed && armed) {
+            disarmed_in_air_ = false;
+        }
+        status_rx_ = true;
+        status_armed_ = armed;
+        takeoff_time_us_ = msg->takeoff_time;
+        status_timestamp_us_ = msg->timestamp;
     }
-    LandingState previous_state = current_landing_state_.exchange(new_landing_state, std::memory_order_relaxed);
+    if (latched) {
+        RCLCPP_ERROR(node_->get_logger(), "[%s][State] DISARMED IN AIR: PX4 disarmed while in the air (reason %s)",
+                     name_.c_str(), reason.c_str());
+    } else if (disarmed) {
+        RCLCPP_INFO(node_->get_logger(), "[%s][State] Disarmed (reason %s)", name_.c_str(), reason.c_str());
+    }
+    update_landing_state();
+}
 
-    if (new_landing_state != previous_state) {
-        RCLCPP_INFO(node_->get_logger(),
-                    "[%s][State] Landing State changed: %s -> %s",
-                    name_.c_str(),
-                    landing_state_enum_to_string(previous_state).c_str(),
-                    landing_state_enum_to_string(new_landing_state).c_str());
+std::string DroneState::disarm_reason_name(uint8_t reason) {
+    // Indexed by Px4DisarmReason (PX4 v1.15.4 arm_disarm_reason_t, src/lib/events/enums.json)
+    static const char* names[] = {"TRANSITION_TO_STANDBY", "RC_STICK", "RC_SWITCH", "COMMAND_INTERNAL",
+                                  "COMMAND_EXTERNAL", "MISSION_START", "AUTO_DISARM_LAND", "AUTO_DISARM_PREFLIGHT",
+                                  "KILL_SWITCH", "LOCKDOWN", "FAILURE_DETECTOR", "SHUTDOWN", "UNIT_TEST",
+                                  "RC_BUTTON"};
+    return reason < sizeof(names) / sizeof(names[0]) ? names[reason] : "REASON_" + std::to_string(reason);
+}
+
+bool DroneState::disarmed_in_air() const {
+    std::lock_guard<std::mutex> lock(landed_mutex_);
+    return disarmed_in_air_;
+}
+
+std::string DroneState::last_disarm_reason() const {
+    std::lock_guard<std::mutex> lock(landed_mutex_);
+    return last_disarm_reason_;
+}
+
+void DroneState::on_in_air(bool in_air) {
+    {
+        std::lock_guard<std::mutex> lock(landed_mutex_);
+        in_air_ = in_air;
+        in_air_rx_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (in_air) in_air_true_ns_ = in_air_rx_ns_;
+    }
+    update_landing_state();
+}
+
+LandingState DroneState::compute_landing_state(int64_t now_ns) const {
+    if (!status_rx_) return LandingState::UNKNOWN;
+    if (!status_armed_) return LandingState::LANDED;
+    if (in_air_rx_ns_ == 0 || now_ns - in_air_rx_ns_ > LANDED_STATE_STALE_NS) return LandingState::UNKNOWN;
+    if (in_air_) return LandingState::AIRBORNE;
+    return takeoff_time_us_ == 0 ? LandingState::ON_GROUND : LandingState::LANDED;
+}
+
+std::string DroneState::landed_problem_locked(int64_t now_ns) const {
+    if (!status_rx_) return "PX4 landed state unknown: no vehicle_status received";
+    if (!status_armed_) return "";
+    if (in_air_rx_ns_ == 0) return "PX4 landed state unknown: no " + landed_source_ + " received";
+    if (now_ns - in_air_rx_ns_ > LANDED_STATE_STALE_NS) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "PX4 landed state unknown: %s stale (%.1f s old)", landed_source_.c_str(),
+                      (now_ns - in_air_rx_ns_) / 1e9);
+        return buf;
+    }
+    return "";
+}
+
+LandingState DroneState::get_landing_state() const {
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lock(landed_mutex_);
+    return compute_landing_state(now);
+}
+
+std::string DroneState::landed_state_problem() const {
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lock(landed_mutex_);
+    return landed_problem_locked(now);
+}
+
+void DroneState::update_landing_state() {
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    LandingState next;
+    std::string why;
+    {
+        std::lock_guard<std::mutex> lock(landed_mutex_);
+        next = compute_landing_state(now);
+        why = landed_problem_locked(now);
+    }
+    const LandingState prev = current_landing_state_.exchange(next, std::memory_order_relaxed);
+    if (next != prev) {
+        RCLCPP_INFO(node_->get_logger(), "[%s][State] Landing State changed: %s -> %s%s%s", name_.c_str(),
+                    landing_state_enum_to_string(prev).c_str(), landing_state_enum_to_string(next).c_str(),
+                    why.empty() ? "" : " (", why.empty() ? "" : (why + ")").c_str());
     }
 }
 
@@ -270,9 +396,9 @@ void DroneState::vehicle_global_position_callback(const px4_msgs::msg::VehicleGl
         latest_lat_ = msg->lat;
         latest_lon_ = msg->lon;
         latest_alt_ = msg->alt;
+        latest_alt_ellipsoid_ = msg->alt_ellipsoid;
     }
 
-    update_home(msg->lat, msg->lon, msg->alt, lat_lon_ok && alt_ok);
     last_global_pos_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count(), relaxed);
 
@@ -302,7 +428,7 @@ void DroneState::vehicle_local_position_callback(const px4_msgs::msg::VehicleLoc
     static constexpr auto relaxed = std::memory_order_relaxed;
 
     if (msg->xy_global) {
-        std::lock_guard<std::mutex> lock(home_mutex_);
+        std::lock_guard<std::mutex> lock(ref_target_mutex_);
         ref_valid_ = true;
         ref_lat_ = msg->ref_lat;
         ref_lon_ = msg->ref_lon;
@@ -360,10 +486,6 @@ NavState DroneState::get_nav_state() const {
     return current_nav_state_.load(std::memory_order_relaxed);
 }
 
-LandingState DroneState::get_landing_state() const {
-    return current_landing_state_.load(std::memory_order_relaxed);
-}
-
 PositionFixState DroneState::get_position_fix_state() const {
     return current_pos_fix_state_.load(std::memory_order_relaxed);
 }
@@ -418,6 +540,26 @@ bool DroneState::get_latest_global_position(double& lat, double& lon, float& alt
         if (health_.flags_valid && health_.global_position_invalid) return false;
     }
     return valid;
+}
+
+float DroneState::get_latest_altitude_ellipsoid() const {
+    double lat = 0.0, lon = 0.0;
+    float alt = 0.0f;
+    if (!get_latest_global_position(lat, lon, alt)) {
+        return NAN;
+    }
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return std::isfinite(latest_alt_ellipsoid_) ? latest_alt_ellipsoid_ : NAN;
+}
+
+void DroneState::set_traffic_state(const std::string& state) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    traffic_state_ = state;
+}
+
+std::string DroneState::get_traffic_state() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return traffic_state_;
 }
 
 bool DroneState::is_local_position_stale() const {
@@ -600,11 +742,13 @@ void DroneState::sensor_gps_callback(const px4_msgs::msg::SensorGps::SharedPtr m
 }
 
 void DroneState::failsafe_flags_callback(const px4_msgs::msg::FailsafeFlags::SharedPtr msg) {
-    const bool rc_disabled = rc_input_disabled();
-    const bool manual_lost = msg->manual_control_signal_lost && !rc_disabled;
+    double rc_mode = -1.0;
+    const bool rc_mode_known = px4_param("COM_RC_IN_MODE", rc_mode);
+    const bool manual_lost = msg->manual_control_signal_lost && !(rc_mode_known && rc_mode == 4.0);
 
     // Active PX4 failsafe conditions, named after FailsafeFlags.msg fields (px4_msgs release/1.15 lines 25-57).
-    // Filtered: manual_control_signal_lost when stick input is disabled (COM_RC_IN_MODE=4, always set then);
+    // Filtered: manual_control_signal_lost only when live COM_RC_IN_MODE is 4 (stick input disabled: PX4 then always
+    // sets it and its failsafe ignores it, ManualControlSelector.cpp:73-86, failsafe.cpp:429-431);
     // auto_mission_missing (we do not use PX4 Mission mode); offboard_control_signal_lost outside OFFBOARD.
     std::vector<std::string> reasons;
     auto add = [&reasons](bool on, const char* name) { if (on) reasons.emplace_back(name); };
@@ -672,7 +816,10 @@ void DroneState::failsafe_flags_callback(const px4_msgs::msg::FailsafeFlags::Sha
     if (msg->flight_time_limit_exceeded) failsafe_data_.active_warnings.push_back("Flight time limit exceeded");
     if (msg->local_position_accuracy_low) failsafe_data_.active_warnings.push_back("Position accuracy low");
 
-    if (manual_lost) failsafe_data_.critical_failures.push_back("Manual control signal lost");
+    if (manual_lost) {
+        failsafe_data_.critical_failures.push_back(rc_mode_known ? "Manual control signal lost"
+                                                                 : "Manual control signal lost (COM_RC_IN_MODE unknown)");
+    }
     if (msg->gcs_connection_lost) failsafe_data_.critical_failures.push_back("GCS connection lost");
     if (msg->geofence_breached) failsafe_data_.critical_failures.push_back("Geofence breached");
     if (msg->battery_unhealthy) failsafe_data_.critical_failures.push_back("Battery unhealthy");
@@ -690,34 +837,95 @@ DroneState::HealthData DroneState::get_health() const {
     return health_;
 }
 
-bool DroneState::rc_input_disabled() const {
-    int mode = 4;
-    node_->get_parameter("rc_input_mode", mode);
-    return mode == 4;
+void DroneState::home_position_callback(const px4_msgs::msg::HomePosition::SharedPtr msg) {
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    bool moved = false;
+    uint32_t prev_count = 0;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        moved = home_rx_ns_ != 0 && msg->update_count != home_update_count_;
+        prev_count = home_update_count_;
+        home_hpos_ = msg->valid_hpos;
+        home_alt_ok_ = msg->valid_alt;
+        home_lpos_ = msg->valid_lpos;
+        home_flags_ok_ = msg->valid_hpos && msg->valid_alt && msg->valid_lpos;
+        home_lat_ = msg->lat;
+        home_lon_ = msg->lon;
+        home_alt_ = msg->alt;
+        home_x_ = msg->x;
+        home_y_ = msg->y;
+        home_z_ = msg->z;
+        home_update_count_ = msg->update_count;
+        home_rx_ns_ = now;
+    }
+    if (moved && get_arming_state() == ArmingState::ARMED) {
+        // PX4 re-sets Home on arming and at takeoff (Commander.cpp:2103-2110); it moves the RTL target and the
+        // height reference, so record every change made while armed.
+        RCLCPP_INFO(node_->get_logger(),
+                    "[%s][State] PX4 Home changed while armed (update_count %u -> %u): %.7f, %.7f, %.2f m AMSL, "
+                    "local %.2f, %.2f, %.2f", name_.c_str(), prev_count, msg->update_count, msg->lat, msg->lon,
+                    msg->alt, msg->x, msg->y, msg->z);
+    }
 }
 
-void DroneState::update_home(double lat, double lon, float alt, bool valid) {
-    // Same rule as PX4 (Commander.cpp:1801): home follows the vehicle while disarmed and landed.
-    if (!valid || get_arming_state() != ArmingState::DISARMED) return;
-    std::lock_guard<std::mutex> lock(home_mutex_);
-    home_valid_ = true;
-    home_lat_ = lat;
-    home_lon_ = lon;
-    home_alt_ = alt;
+DroneState::HomeData DroneState::get_home() const {
+    HomeData h;
+    bool hpos, alt_ok, lpos;
+    int64_t rx;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        h.valid = home_flags_ok_;
+        hpos = home_hpos_; alt_ok = home_alt_ok_; lpos = home_lpos_;
+        h.lat = home_lat_;
+        h.lon = home_lon_;
+        h.alt_amsl = home_alt_;
+        h.x = home_x_;
+        h.y = home_y_;
+        h.z = home_z_;
+        h.update_count = home_update_count_;
+        rx = home_rx_ns_;
+    }
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    char buf[128];
+    if (rx == 0) {
+        h.valid = false;
+        h.problem = "no home_position received";
+    } else if (now - rx > HOME_STALE_NS) {
+        h.valid = false;
+        std::snprintf(buf, sizeof(buf), "home_position stale (%.1f s old)", (now - rx) / 1e9);
+        h.problem = buf;
+    } else if (!h.valid) {
+        std::snprintf(buf, sizeof(buf), "PX4 Home not set (valid_hpos=%d, valid_alt=%d, valid_lpos=%d)",
+                      hpos, alt_ok, lpos);
+        h.problem = buf;
+    }
+    return h;
 }
 
-bool DroneState::get_home(double& lat, double& lon, float& alt_amsl) const {
-    std::lock_guard<std::mutex> lock(home_mutex_);
-    lat = home_lat_;
-    lon = home_lon_;
-    alt_amsl = home_alt_;
-    return home_valid_;
+float DroneState::height_above_home(const HomeData& home) const {
+    float x, y, z;
+    if (!home.valid || !get_latest_local_position(x, y, z)) return NAN;
+    return home.z - z;
+}
+
+void DroneState::log_home_transition() {
+    const HomeData h = get_home();
+    if (static_cast<int>(h.valid) == home_logged_valid_) return;
+    home_logged_valid_ = h.valid;
+    if (h.valid) {
+        RCLCPP_INFO(node_->get_logger(), "[%s][State] PX4 Home valid: %.7f, %.7f, %.2f m AMSL, local %.2f, %.2f, %.2f "
+                    "(update_count %u)", name_.c_str(), h.lat, h.lon, h.alt_amsl, h.x, h.y, h.z, h.update_count);
+    } else {
+        RCLCPP_WARN(node_->get_logger(), "[%s][State] PX4 Home invalid: %s", name_.c_str(), h.problem.c_str());
+    }
 }
 
 bool DroneState::local_to_global(float north, float east, double& lat, double& lon) const {
     double ref_lat, ref_lon;
     {
-        std::lock_guard<std::mutex> lock(home_mutex_);
+        std::lock_guard<std::mutex> lock(ref_target_mutex_);
         if (!ref_valid_) return false;
         ref_lat = ref_lat_ * M_PI / 180.0;
         ref_lon = ref_lon_ * M_PI / 180.0;
@@ -740,12 +948,12 @@ bool DroneState::local_to_global(float north, float east, double& lat, double& l
 }
 
 DroneState::TargetData DroneState::get_target() const {
-    std::lock_guard<std::mutex> lock(home_mutex_);
+    std::lock_guard<std::mutex> lock(ref_target_mutex_);
     return target_;
 }
 
 bool DroneState::get_triplet_current(double& lat, double& lon, int64_t& rx_ns) const {
-    std::lock_guard<std::mutex> lock(home_mutex_);
+    std::lock_guard<std::mutex> lock(ref_target_mutex_);
     lat = triplet_lat_;
     lon = triplet_lon_;
     rx_ns = triplet_rx_ns_;
@@ -808,9 +1016,33 @@ bool DroneState::get_wind_data(WindData& data) const {
 }
 
 uint32_t DroneState::get_flight_time_elapsed() const {
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - flight_start_time_);
-    return static_cast<uint32_t>(elapsed.count());
+    std::lock_guard<std::mutex> lock(landed_mutex_);
+    if (!status_armed_ || takeoff_time_us_ == 0 || status_timestamp_us_ <= takeoff_time_us_) {
+        return 0;
+    }
+    return static_cast<uint32_t>((status_timestamp_us_ - takeoff_time_us_) / 1000000ULL);
+}
+
+uint32_t DroneState::get_flight_time_limit() const {
+    double limit_s = 0.0;
+    if (!px4_param("COM_FLT_TIME_MAX", limit_s) || !(limit_s > 0.0)) {
+        return 0;
+    }
+    return static_cast<uint32_t>(std::min(limit_s, 4294967295.0));
+}
+
+void DroneState::set_px4_param_source(Px4ParamSource source) {
+    std::lock_guard<std::mutex> lock(px4_param_mutex_);
+    px4_param_source_ = std::move(source);
+}
+
+bool DroneState::px4_param(const std::string& name, double& value) const {
+    Px4ParamSource source;
+    {
+        std::lock_guard<std::mutex> lock(px4_param_mutex_);
+        source = px4_param_source_;
+    }
+    return source && source(name, value);
 }
 
 void DroneState::publish_state() {
@@ -842,7 +1074,12 @@ void DroneState::publish_state() {
     // State
     msg.nav_state = raw_nav_state_.load() == 255 ? nav_state_enum_to_string(get_nav_state()) : nav_state_name(raw_nav_state_.load());
     msg.arming_state = arming_state_enum_to_string(get_arming_state());
+    update_landing_state();
     msg.landing_state = landing_state_enum_to_string(get_landing_state());
+    msg.landed_state_valid = msg.landing_state != "UNKNOWN";
+    msg.landed_source = landed_source_;
+    msg.disarmed_in_air = disarmed_in_air();
+    msg.last_disarm_reason = last_disarm_reason();
 
     // Global position
     double lat, lon;
@@ -851,6 +1088,8 @@ void DroneState::publish_state() {
     msg.latitude = lat;
     msg.longitude = lon;
     msg.altitude = alt;
+    msg.altitude_ellipsoid = msg.global_position_valid ? get_latest_altitude_ellipsoid() : NAN;
+    msg.traffic_state = get_traffic_state();
 
     // Battery
     BatteryData battery;
@@ -904,6 +1143,17 @@ void DroneState::publish_state() {
     msg.nav_state_user_intention = h.nav_state_user_intention;
     msg.battery_low_remaining_time = h.battery_low_remaining_time;
     msg.home_position_valid = h.flags_valid && !h.home_position_invalid;
+    log_home_transition();
+    const HomeData home = get_home();
+    msg.home_valid = home.valid;
+    msg.home_lat = home.lat;
+    msg.home_lon = home.lon;
+    msg.home_alt_amsl = home.alt_amsl;
+    msg.home_x = home.x;
+    msg.home_y = home.y;
+    msg.home_z = home.z;
+    msg.home_update_count = home.update_count;
+    msg.height_above_home = height_above_home(home);
     const AttitudeHealth ah = get_attitude_health();
     msg.roll_deg = ah.roll_deg;
     msg.pitch_deg = ah.pitch_deg;
@@ -914,7 +1164,7 @@ void DroneState::publish_state() {
     // Flight time
     msg.altitude_rate = finite_or_zero(vz);
     msg.flight_time_elapsed = get_flight_time_elapsed();
-    msg.flight_time_limit = 1800;
+    msg.flight_time_limit = get_flight_time_limit();
 
     const TargetData tg = get_target();
     msg.target_valid = tg.target_valid;
@@ -971,11 +1221,16 @@ void DroneState::estimator_flags_callback(const px4_msgs::msg::EstimatorStatusFl
     if (m->cs_rng_fault) w.push_back("rangefinder_fault");                                           // :35
     const bool ok = m->cs_tilt_align && m->cs_yaw_align && aiding && !m->cs_fake_pos && !dead_reckoning &&
                     !m->reject_hor_pos;
-    std::lock_guard<std::mutex> lock(att_mutex_);
-    est_flags_valid_ = true;
-    est_position_ok_ = ok;
-    est_warnings_ = std::move(w);
-    est_rx_ = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(att_mutex_);
+        est_flags_valid_ = true;
+        est_position_ok_ = ok;
+        est_warnings_ = std::move(w);
+        est_rx_ = std::chrono::steady_clock::now();
+    }
+    if (landed_source_ == "estimator_status_flags") {
+        on_in_air(m->cs_in_air);                                                                     // :14
+    }
 }
 
 DroneState::AttitudeHealth DroneState::get_attitude_health() const {

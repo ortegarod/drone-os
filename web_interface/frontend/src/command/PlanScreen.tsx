@@ -22,11 +22,11 @@ import {
 } from '../components/ui';
 import { useRouter } from '../router';
 import FleetMap, { MapFence } from './FleetMap';
-import { DroneReadiness, sortDroneNames } from './status';
+import { cruiseCapOf, DroneReadiness, DRONEOS_MAX_ALT_M, sortDroneNames } from './status';
 import { FenceInfo } from './GeofenceAdmin';
-import { homeOf, LatLon, toLocal } from './geo';
+import { homeOf, LatLon, NO_HOME, toLocal } from './geo';
 import type { AppCtx, JobType, MapHandlers, Shape } from './apps/registry';
-import type { PluginInfo } from './apps/external';
+import type { PluginInfo } from './apps/sandbox';
 import {
   boxPolygon,
   checkPointsAgainstFence,
@@ -71,7 +71,8 @@ interface PlanScreenProps {
   externalJobs: JobType[];
   fenceInfo: FenceInfo | null;
   geofenceRadiusM: number | null;
-  maxAltitudeConfigM: number | null;
+  maxAltitudeConfigM: number | null;   // live PX4 ceiling (or its pin); null = none
+  maxSpeedMps: number | null;          // the release's speed cap from GET /config
   busy: boolean;
   appCtx: AppCtx;
   plannedMission: PlannedMission | null;
@@ -90,6 +91,7 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
   fenceInfo,
   geofenceRadiusM,
   maxAltitudeConfigM,
+  maxSpeedMps,
   appCtx,
   onSetPlannedMission,
   onNotify,
@@ -197,22 +199,28 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
     ArrowRight,
   } = Icons;
 
-  // Load saved patrol route from patrol plugin if available when selecting Patrol
+  // Load saved patrol route from patrol plugin if available when selecting Patrol. The plugin keeps one route per
+  // drone, in N/E metres from that drone's Home: on a drone switch the previous drone's points must not carry over,
+  // or launching flies them and saves them as this drone's route.
+  const routeDroneRef = React.useRef<string | null>(null);
   useEffect(() => {
     if (missionPlugin !== 'patrol' || !selected) return;
     let alive = true;
+    const switched = routeDroneRef.current !== null && routeDroneRef.current !== selected;
+    routeDroneRef.current = selected;
+    if (switched) setRoutePts([]);
     api<Record<string, { points?: NE[] }>>('GET', '/plugins/patrol/routes')
       .then(r => {
         const pts = r?.[selected]?.points;
-        if (alive && Array.isArray(pts) && pts.length > 0 && routePts.length === 0) {
-          setRoutePts(pts);
+        if (alive && Array.isArray(pts) && pts.length > 0) {
+          setRoutePts(prev => (prev.length === 0 ? pts : prev));
         }
       })
       .catch(() => {});
     return () => {
       alive = false;
     };
-  }, [missionPlugin, selected]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [missionPlugin, selected]);
 
   const savePatrolRoute = (pts: NE[]) => {
     setRoutePts(pts);
@@ -379,7 +387,7 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
 
   const handleMapClick = (ll: LatLon) => {
     if (!home) {
-      onNotify('Select an online drone with a valid Home GPS fix to place points on the map.', false);
+      onNotify(selected ? `${NO_HOME}: points are placed in meters from it.` : 'Select a drone first', false);
       return;
     }
     const local = toLocal(home, ll);
@@ -501,7 +509,7 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
 
   // P7 Live Check Strip computation
   const checks = useMemo(() => {
-    const maxAlt = activeFence ? fenceBandMaxM! : maxAltitudeConfigM ?? 120;
+    const maxAlt = activeFence ? fenceBandMaxM! : maxAltitudeConfigM ?? DRONEOS_MAX_ALT_M;
     const minAllowedAlt = activeFence ? fenceFloorM! : missionPlugin === 'inspect' ? 45 : 5;
 
     let routeOk = false;
@@ -683,16 +691,34 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
     } else if (!Number.isFinite(altitude) || altitude > maxAlt || altitude < minAllowedAlt) {
       altState = 'crit';
       altOk = false;
-      altText = `${altitude} m outside ${minAllowedAlt}–${maxAlt} m allowed range`;
+      altText = `${altitude} m outside ${minAllowedAlt}–${maxAlt} m allowed range${maxAltitudeConfigM == null ? ' (DroneOS bound)' : ''}`;
     } else if (missionPlugin === 'search' && (!Number.isFinite(searchLookAlt) || searchLookAlt < 2 || searchLookAlt > maxAlt)) {
       altState = 'crit';
       altOk = false;
       altText = `Look height ${searchLookAlt} m outside 2–${maxAlt} m allowed range`;
     }
 
+    // Mission speed: inspect up to the release's cap; patrol also up to PX4's cruise speed (MPC_XY_CRUISE)
+    const usesSpeed = missionPlugin === 'inspect' || missionPlugin === 'patrol';
+    const maxSpeed = missionPlugin === 'patrol' ? cruiseCapOf(d, maxSpeedMps) : maxSpeedMps;
+    const maxSpeedSource =
+      missionPlugin === 'patrol' && maxSpeed != null && maxSpeed === d?.limits?.mpc_xy_cruise
+        ? 'PX4 cruise speed (MPC_XY_CRUISE)'
+        : 'release speed limit';
+    const speedText = !usesSpeed
+      ? ''
+      : !Number.isFinite(speed) || speed < 1
+      ? `Speed ${speed} m/s is below the 1 m/s minimum`
+      : maxSpeed != null && speed > maxSpeed
+      ? `Speed ${speed} m/s is above the ${maxSpeed} m/s ${maxSpeedSource}`
+      : '';
+
     return {
       routeOk,
       routeText,
+      speedOk: speedText === '',
+      speedText,
+      maxSpeed,
       fenceOk: fenceRes.ok,
       fenceState: fenceRes.state,
       fenceText: cleanFenceText,
@@ -713,6 +739,8 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
     fenceInfo,
     selected,
     maxAltitudeConfigM,
+    maxSpeedMps,
+    d,
     reportTitle,
     missionPlugin,
     altitude,
@@ -743,7 +771,8 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
     geofenceRadiusM,
   ]);
 
-  const hasRedCheck = !checks.routeOk || !checks.fenceOk || !checks.altOk || !isPluginInstalled(missionPlugin);
+  const hasRedCheck =
+    !checks.routeOk || !checks.fenceOk || !checks.altOk || !checks.speedOk || !isPluginInstalled(missionPlugin);
 
   const continueToPreflight = () => {
     const plugInfo = plugins.find(p => p.id === missionPlugin);
@@ -825,7 +854,7 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
         onShape={handleShapeEvent}
         defaultFollow={false}
         initialMaxZoom={18}
-        homeLabel="Home / launch"
+        homeLabel="Home"
         toolsClassName="fm-tools--plan"
       />
 
@@ -1044,7 +1073,7 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
                 type="number"
                 min={checks.minAllowedAlt}
                 max={checks.maxAlt}
-                unit="m AGL"
+                unit="m above Home"
                 value={altitude}
                 onChange={e => {
                   const v = Number(e.target.value);
@@ -1057,11 +1086,12 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
               <UnitInput
                 type="number"
                 min={1}
-                max={8}
+                max={checks.maxSpeed ?? undefined}
                 step={0.5}
                 unit="m/s"
                 value={speed}
-                onChange={e => setSpeed(Math.max(1, Math.min(8, Number(e.target.value) || 4)))}
+                onChange={e => setSpeed(Number(e.target.value) || 0)}
+                aria-label="Speed (m/s)"
               />
             </FieldRow>
 
@@ -1139,7 +1169,7 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
                 type="number"
                 min={checks.minAllowedAlt}
                 max={checks.maxAlt}
-                unit="m AGL"
+                unit="m above Home"
                 value={altitude}
                 onChange={e => {
                   const v = Number(e.target.value);
@@ -1151,11 +1181,12 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
               <UnitInput
                 type="number"
                 min={1}
-                max={10}
+                max={checks.maxSpeed ?? undefined}
                 step={0.5}
                 unit="m/s"
                 value={speed}
-                onChange={e => setSpeed(Math.max(1, Math.min(10, Number(e.target.value) || 5)))}
+                onChange={e => setSpeed(Number(e.target.value) || 0)}
+                aria-label="Speed (m/s)"
               />
             </FieldRow>
             <FieldRow label="Loops">
@@ -1189,7 +1220,7 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
                 type="number"
                 min={activeFence ? checks.minAllowedAlt : 20}
                 max={activeFence ? checks.maxAlt : 45}
-                unit="m AGL"
+                unit="m above Home"
                 value={searchLookAlt}
                 onChange={e => {
                   const v = Number(e.target.value);
@@ -1201,8 +1232,8 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
               <UnitInput
                 type="number"
                 min={activeFence ? checks.minAllowedAlt : 45}
-                max={activeFence ? checks.maxAlt : 120}
-                unit="m AGL"
+                max={checks.maxAlt}
+                unit="m above Home"
                 value={altitude}
                 onChange={e => {
                   const v = Number(e.target.value);
@@ -1260,7 +1291,7 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
                 type="number"
                 min={activeFence ? checks.minAllowedAlt : 20}
                 max={activeFence ? checks.maxAlt : 60}
-                unit="m AGL"
+                unit="m above Home"
                 value={altitude}
                 onChange={e => {
                   const v = Number(e.target.value);
@@ -1326,13 +1357,24 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
                 </>
               ) : (
                 <>
-                  <span className="mono">{altitude} m</span> · ceiling <span className="mono">{checks.maxAlt} m</span>
+                  <span className="mono">{altitude} m</span> above Home
+                  {maxAltitudeConfigM != null && (
+                    <>
+                      {' '}· ceiling <span className="mono">{checks.maxAlt} m</span>
+                    </>
+                  )}
                 </>
               )
             ) : (
               checks.altText
             )}
           </Chip>
+
+          {!checks.speedOk && (
+            <Chip tone="crit" icon={<X className="ui-icon--sm" />}>
+              {checks.speedText}
+            </Chip>
+          )}
 
           <Chip
             tone={checks.estMinutes != null ? 'active' : 'neutral'}
@@ -1370,12 +1412,14 @@ const PlanScreen: React.FC<PlanScreenProps> = ({
           </Button>
           <Button
             variant="primary"
-            disabled={hasRedCheck || isViewer || !selected}
+            disabled={hasRedCheck || isViewer || !selected || !home}
             disabledReason={
               isViewer
                 ? 'Viewer role: read-only'
                 : !selected
                 ? 'Select a drone first'
+                : !home
+                ? NO_HOME
                 : hasRedCheck
                 ? 'Fix failing (red) plan checks before continuing to preflight'
                 : undefined

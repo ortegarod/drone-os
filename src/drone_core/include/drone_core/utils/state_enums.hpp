@@ -31,15 +31,12 @@ enum class NavState {
 std::string nav_state_enum_to_string(NavState state);
 std::string sensor_gps_fix_type_to_string(uint8_t fix_type);
 
-// Landing State Enum based on VehicleLandDetected flags
+// Landed state from PX4's land detector (DroneState::get_landing_state has the table)
 enum class LandingState {
-    UNKNOWN,
-    AIRBORNE,
-    GROUND_CONTACT, // Ground contact detected, but not landed
-    MAYBE_LANDED,   // Higher confidence landing detection
-    LANDED,         // Confirmed landed
-    FREEFALL,       // Freefall detected
-    ON_GROUND       // Armed, PX4 has not detected takeoff yet (vehicle_status.takeoff_time == 0)
+    UNKNOWN,        // no vehicle_status yet, or armed with the land detector input missing/stale
+    AIRBORNE,       // armed, land detector: in air
+    LANDED,         // disarmed, or armed and touched down after takeoff
+    ON_GROUND       // armed, land detector: landed, PX4 has not detected takeoff yet (vehicle_status.takeoff_time == 0)
 };
 std::string landing_state_enum_to_string(LandingState state);
 

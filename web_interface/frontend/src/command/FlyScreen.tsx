@@ -28,6 +28,9 @@ import FleetMap, { MapFence, ShapeEvent } from './FleetMap';
 import CameraView, { VideoStatus } from './CameraView';
 import { AlertAck, AlertCard, AlertItem } from './alerts';
 import {
+  batteryLevel,
+  batteryThresholdsText,
+  DRONEOS_MAX_ALT_M,
   DroneFreshness,
   DroneReadiness,
   fmt,
@@ -37,12 +40,13 @@ import {
   patrolAt,
   patrolTotal,
   PreflightData,
+  px4Failsafe,
   sortDroneNames,
 } from './status';
 import { FenceInfo } from './GeofenceAdmin';
-import { distance, homeOf, insidePolygon, LatLon, toLocal } from './geo';
+import { distance, homeOf, insidePolygon, LatLon, NO_HOME, toLocal } from './geo';
 import type { AppCtx, Job, JobType, Shape } from './apps/registry';
-import type { PluginInfo } from './apps/external';
+import type { PluginInfo } from './apps/sandbox';
 
 export type FlyLayoutMode = 'split' | 'video' | 'map';
 type ManualClickMode = 'none' | 'goto' | 'orbit';
@@ -64,6 +68,7 @@ interface FlyScreenProps {
   onVideoStatusChange: (drone: string, st: VideoStatus) => void;
   fenceInfo: FenceInfo | null;
   geofenceRadiusM: number | null;
+  ceilingM: number | null;   // live PX4 GF_MAX_VER_DIST (or its pin); null = PX4 sets no ceiling
   overlays: Shape[];
   onShape?: (shape: Shape, ev: ShapeEvent) => void;
   flownTracks: Record<string, Array<[number, number]>>;
@@ -125,6 +130,7 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
   onVideoStatusChange,
   fenceInfo,
   geofenceRadiusM,
+  ceilingM,
   overlays,
   onShape,
   flownTracks,
@@ -144,7 +150,8 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
   const [miniMapCollapsed, setMiniMapCollapsed] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [clickMode, setClickMode] = useState<ManualClickMode>('none');
-  const [manualAlt, setManualAlt] = useState(50);
+  const [manualAltText, setManualAltText] = useState('50');
+  const manualAlt = Number(manualAltText);
   const [orbitRadius, setOrbitRadius] = useState(25);
   const [orbitSpeed, setOrbitSpeed] = useState(4);
   const [targetMarker, setTargetMarker] = useState<LatLon | null>(null);
@@ -183,6 +190,23 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
     : home && geofenceRadiusM
     ? { center: home, radius: geofenceRadiusM }
     : null;
+
+  // Manual altitude bound: PX4's ceiling and the site fence, whichever is lower; DroneOS's own bound without either
+  const fenceCeilingM = polyFence && (fenceInfo?.drones[selected]?.applies ?? false) ? polyFence.max_altitude_m : null;
+  const altBound =
+    ceilingM != null && (fenceCeilingM == null || ceilingM <= fenceCeilingM)
+      ? { m: ceilingM, source: 'PX4 ceiling (GF_MAX_VER_DIST)' }
+      : fenceCeilingM != null
+      ? { m: fenceCeilingM, source: 'site fence ceiling' }
+      : { m: DRONEOS_MAX_ALT_M, source: 'DroneOS bound' };
+  const manualAltError =
+    manualAltText.trim() === '' || !Number.isFinite(manualAlt)
+      ? 'Enter an altitude'
+      : manualAlt < 2
+      ? `${manualAlt} m is below the 2 m minimum`
+      : manualAlt > altBound.m
+      ? `${manualAlt} m is above the ${altBound.m} m ${altBound.source}`
+      : undefined;
 
   const {
     BatteryFull,
@@ -256,14 +280,8 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
   // ---- B1 Safety Bar cells (with ST1 3s stale rule) ----
   const b1 = useMemo(() => {
     const pct = d?.battery.percent;
-    const batState: SemanticState =
-      isStale || pct == null
-        ? 'stale'
-        : d?.battery.low_remaining_time || pct <= 20
-        ? 'crit'
-        : pct <= 35
-        ? 'warn'
-        : 'ok';
+    const batLevel = batteryLevel(d);
+    const batState: SemanticState = isStale || pct == null ? 'stale' : batLevel;
 
     const fd = selected ? fenceInfo?.drones[selected] : undefined;
     const breached = (d?.failsafe_reasons || []).some(r => r.includes('geofence'));
@@ -371,6 +389,12 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
 
   const doTakeoff = () => run('Take off', () => command(selected, 'takeoff', { altitude: manualAlt }));
 
+  // A pending map pick is measured from PX4 Home: drop it if Home is lost
+  const hasHome = !!home;
+  useEffect(() => {
+    if (!hasHome) setClickMode('none');
+  }, [hasHome]);
+
   const handleMapClick = async (p: LatLon) => {
     if (clickMode === 'none' || !home || !selected || isViewer) return;
     const { north, east } = toLocal(home, p);
@@ -410,7 +434,7 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
 
   const clickHint =
     clickMode === 'goto'
-      ? `Click the map to send ${selected} there at ${manualAlt} m AGL`
+      ? `Click the map to send ${selected} there at ${manualAlt} m above Home`
       : clickMode === 'orbit'
       ? `Click the point ${selected} should orbit (radius ${orbitRadius} m at ${orbitSpeed} m/s)`
       : null;
@@ -426,6 +450,9 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
     ? 'Command in progress…'
     : undefined;
 
+  // Go to / orbit targets are sent in meters from PX4 Home
+  const clickTargetReason =
+    commonGuard || (!d?.armed ? 'Take off first' : !home ? NO_HOME : manualAltError);
   const holdReason = commonGuard || (!d?.armed ? `${selected} is on the ground` : undefined);
   const resumeReason =
     commonGuard || (!patrol?.paused ? 'No paused onboard patrol/mission to resume' : undefined);
@@ -461,15 +488,13 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
       ? Math.round(distance({ lat: d.gps.lat, lon: d.gps.lon }, { lat: d.target.lat, lon: d.target.lon }))
       : null;
 
-  const liveParams = (d?.capabilities as any)?.px4_params || {};
-  const linkLossNode =
-    liveParams.NAV_DLL_ACT === 2 ? (
-      <>
-        Hold <span className="mono">{liveParams.COM_DL_LOSS_T ?? '—'} s</span>, then return home
-      </>
-    ) : (
-      <span className="mono">—</span>
-    );
+  const linkLoss = px4Failsafe(d, 'link_loss');
+  const otherFailsafes: Array<{ label: string; fs: ReturnType<typeof px4Failsafe> }> = [
+    { label: 'RC signal lost', fs: px4Failsafe(d, 'rc_loss') },
+    { label: 'Battery low', fs: px4Failsafe(d, 'low_battery') },
+    { label: 'Fence crossed', fs: px4Failsafe(d, 'geofence') },
+    { label: 'Flight time', fs: px4Failsafe(d, 'flight_time') },
+  ];
 
   const topAlert = unackAlerts.find(a => a.drone === selected) || unackAlerts[0] || null;
   const activeExternalLive = activeJob ? externalJobs.find(j => j.id === activeJob.plugin) : undefined;
@@ -562,7 +587,8 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
             const itemFr = freshness[n];
             const itemPatrol = patrols[n];
             const pct = item?.battery.percent;
-            const BatIcon = pct == null || pct >= 75 ? BatteryFull : pct >= 35 ? BatteryMedium : BatteryLow;
+            const BatIcon =
+              batteryLevel(item) !== 'ok' ? BatteryLow : pct == null || pct >= 75 ? BatteryFull : BatteryMedium;
             const progressPct =
               itemPatrol && (itemPatrol.running || itemPatrol.paused)
                 ? Math.round((itemPatrol.progress || 0) * 100)
@@ -744,8 +770,28 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
             label="After mission"
             value={activeJob || patrol?.running ? 'Return home and land' : <span className="mono">—</span>}
           />
-          <Metric size="sm" mono={false} label="If link is lost" value={linkLossNode} />
+          <Metric
+            size="sm"
+            mono={false}
+            label="If link is lost"
+            value={<span data-testid="failsafe-link_loss">{linkLoss.text}</span>}
+            tone={linkLoss.known ? 'default' : 'warn'}
+          />
         </div>
+
+        <details className="v1-fly-failsafes">
+          <summary>PX4 failsafes</summary>
+          <dl>
+            {otherFailsafes.map(({ label, fs }) => (
+              <React.Fragment key={fs.trigger}>
+                <dt>{label}</dt>
+                <dd data-testid={`failsafe-${fs.trigger}`} className={fs.known ? undefined : 'is-unknown'}>
+                  {fs.text}
+                </dd>
+              </React.Fragment>
+            ))}
+          </dl>
+        </details>
 
         {activeExternalLive && activeJob && (
           <div className="v1-mp-ext">
@@ -759,18 +805,20 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
               <UnitInput
                 type="number"
                 min={2}
-                max={120}
-                unit="m AGL"
-                value={manualAlt}
-                onChange={e => setManualAlt(Math.max(2, Math.min(120, Number(e.target.value) || 50)))}
+                max={altBound.m}
+                unit="m above Home"
+                value={manualAltText}
+                onChange={e => setManualAltText(e.target.value)}
                 wrapClassName="v1-unit-compact"
-                aria-label="Manual altitude (m AGL)"
+                aria-label="Manual altitude (m above Home)"
+                aria-invalid={!!manualAltError}
+                title={`Max ${altBound.m} m above Home (${altBound.source})`}
               />
               <Button
                 size="sm"
                 variant="success"
-                disabled={!!commonGuard || !!d?.armed}
-                disabledReason={commonGuard || (d?.armed ? 'Already armed' : undefined)}
+                disabled={!!commonGuard || !!d?.armed || !!manualAltError}
+                disabledReason={commonGuard || (d?.armed ? 'Already armed' : manualAltError)}
                 onClick={doTakeoff}
               >
                 Take off
@@ -778,8 +826,8 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
               <Button
                 size="sm"
                 variant={clickMode === 'goto' ? 'accent' : 'secondary'}
-                disabled={!!commonGuard || !d?.armed}
-                disabledReason={commonGuard || (!d?.armed ? 'Take off first' : undefined)}
+                disabled={!!clickTargetReason}
+                disabledReason={clickTargetReason}
                 onClick={() => setClickMode(m => (m === 'goto' ? 'none' : 'goto'))}
               >
                 {clickMode === 'goto' ? 'Cancel go-to' : 'Go to'}
@@ -787,8 +835,8 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
               <Button
                 size="sm"
                 variant={clickMode === 'orbit' ? 'accent' : 'secondary'}
-                disabled={!!commonGuard || !d?.armed}
-                disabledReason={commonGuard || (!d?.armed ? 'Take off first' : undefined)}
+                disabled={!!clickTargetReason}
+                disabledReason={clickTargetReason}
                 onClick={() => setClickMode(m => (m === 'orbit' ? 'none' : 'orbit'))}
               >
                 {clickMode === 'orbit' ? 'Cancel orbit' : 'Orbit'}
@@ -815,6 +863,11 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
                 aria-label="Orbit speed (m/s)"
               />
             </div>
+            {manualAltError && (
+              <small className="v1-field-error" role="alert" data-testid="manual-alt-error">
+                {manualAltError}
+              </small>
+            )}
           </div>
         )}
       </Glass>
@@ -826,7 +879,7 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
           icon={<ArrowUpFromLine className="ui-icon--sm" />}
           label="Altitude"
           value={isStale ? staleShort : fmt(d?.position.altitude, 0)}
-          unit={isStale ? undefined : 'm AGL'}
+          unit={isStale || d?.position.altitude == null ? undefined : 'm above Home'}
           tone={isStale ? 'stale' : 'default'}
           className="v1-tele-cell"
         />
@@ -844,8 +897,22 @@ const FlyScreen: React.FC<FlyScreenProps> = ({
           size="lg"
           icon={<BatteryMedium className="ui-icon--sm" />}
           label="Battery"
-          value={isStale ? staleShort : fmt(d?.battery.percent, 0)}
-          unit={isStale ? undefined : '% · —'}
+          value={
+            isStale ? (
+              staleShort
+            ) : (
+              <span title={batteryThresholdsText(d)} data-testid="safety-battery">
+                {fmt(d?.battery.percent, 0)}
+              </span>
+            )
+          }
+          unit={
+            isStale
+              ? undefined
+              : b1.batState === 'ok' || b1.batState === 'stale'
+              ? '%'
+              : `% · PX4 ${d?.battery.warning && d.battery.warning !== 'NONE' ? d.battery.warning : 'TIME LOW'}`
+          }
           tone={stateToMetricTone(b1.batState)}
           className="v1-tele-cell"
         />

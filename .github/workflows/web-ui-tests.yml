@@ -5,10 +5,14 @@ on:
     branches: [main]
     paths:
       - 'web_interface/**'
+      - 'plugins/*/ui/**'
+      - 'dispatch/ui/**'
       - '.github/workflows/web-ui-tests.yml'
   pull_request:
     paths:
       - 'web_interface/**'
+      - 'plugins/*/ui/**'
+      - 'dispatch/ui/**'
       - '.github/workflows/web-ui-tests.yml'
 
 jobs:

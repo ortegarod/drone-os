@@ -148,10 +148,25 @@ export default { Planner, Live, Report, overlay, status };
 
 `window.DroneOS` provides:
 - `React` and `h` (`React.createElement`)
-- `api(method, path, body)`: authenticated call to `/api/v1<path>` (e.g. `api('GET', '/geofence')`, `api('GET', '/plugins/<id>/reports')`)
-- `command(drone, cmd, body)`: shortcut for `POST /api/v1/drones/<drone>/<cmd>`
-- `blobUrl(path)`: fetches an authenticated `/api/v1<path>` binary response (such as report JPEGs) and returns a cached object URL
-- `version`: plugin host API version (`1`)
+- `api(method, path, body)`: a fleet API call to `/api/v1<path>` (e.g. `api('GET', '/geofence')`, `api('GET', '/plugins/<id>/reports')`); rejects with an error carrying `status` when it fails
+- `blobUrl(path)`: a binary response under your own `/plugins/<id>/` (such as report JPEGs) as a cached object URL
+- `ui`: the command center's shared components
+- `version` (`2`) and `sandboxed: true`
+
+**Your UI runs sandboxed.** Each view (Planner, Live, and a hidden one that computes `overlay` and `status`) runs
+in its own `<iframe sandbox="allow-scripts">`: an opaque origin with no cookies, no storage, no access to the
+command center's page, and a Content-Security-Policy with `connect-src 'none'` (no `fetch`, WebSocket or
+outside images; your own photos come through `blobUrl`). `window.DroneOS.api`, `blobUrl` and everything on `ctx`
+are messages to the command center, which makes the call for you with the operator's session and only if your
+plugin may make it:
+- any method on your own `/plugins/<id>/...`;
+- `GET /geofence`, `/config`, `/me`, `/drones`, `/drones/<drone>`, `/drones/<drone>/job`, `/jobs?plugin=<id>`;
+- `POST /drones/<drone>/job` with `{"plugin": "<id>", ...}` (starting a job of your own type).
+
+Anything else is answered `403` (`plugin <id> may not call ...`). The fleet API still checks the operator's role
+on every call. There is no `DroneOS.command`: use `ctx.returnHome()`, or a call to your own service. Modals and
+popups stay inside your panel. If your module fails to load or doesn't start within 5 s, the panel shows
+"Plugin UI failed to load" with the reason; the job itself keeps running.
 
 `ctx` has: `drone`, `d` (live state), `job` (current job or null), `home`, `busy`,
 `run(label, fn)` (runs a call with a toast + log refresh), `api(method, path, body)` (fleet API),

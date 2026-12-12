@@ -5,7 +5,7 @@ package_name = "traffic_bridge"
 setup(
     name=package_name,
     version="0.1.0",
-    py_modules=["traffic_bridge"],
+    py_modules=["traffic_bridge", "daa_geometry"],
     data_files=[
         ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
         (f"share/{package_name}", ["package.xml"]),

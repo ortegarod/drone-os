@@ -17,10 +17,13 @@ using px4_msgs::msg::VehicleCommand;
 using namespace std::chrono_literals;
 
 namespace {
-constexpr float kTakeoffDefault = 10.0f, kTakeoffMin = 2.0f, kTakeoffMax = 120.0f;  // 120 = GF_MAX_VER_DIST
+// DroneOS's own request bounds (not PX4 values). PX4's live GF_MAX_VER_DIST / GF_MAX_HOR_DIST are checked on top;
+// a request outside any of them is refused with the reason, never clamped.
+constexpr float kTakeoffDefault = 10.0f, kTakeoffMin = 2.0f;                         // m above Home
+constexpr float kDroneOsMaxHeightM = 120.0f;                                         // m above Home: regulatory ceiling
 constexpr std::chrono::milliseconds kTakeoffPositionWait{5000};  // takeoff_to: max wait for a valid global position
-constexpr float kGotoSpeedMin = 1.0f, kGotoSpeedMax = 10.0f;                         // MPC_XY_CRUISE = 10
-constexpr float kOrbitRadiusMin = 2.0f, kOrbitRadiusMax = 300.0f;                    // 300 = GF_MAX_HOR_DIST
+constexpr float kGotoSpeedMin = 1.0f;                     // m/s; PX4 caps the rest at MPC_XY_VEL_MAX (FlightTaskAuto.cpp:389)
+constexpr float kOrbitRadiusMin = 2.0f, kDroneOsOrbitRadiusMax = 300.0f;              // m; PX4: 1 .. MC_ORBIT_RAD_MAX
 constexpr float kOrbitSpeedDefault = 3.0f, kOrbitSpeedMax = 10.0f;                   // FlightTaskOrbit.hpp:73
 constexpr float kOrbitAccMax = 2.0f;                                                 // FlightTaskOrbit.hpp:74
 constexpr uint8_t kOrbitYawFaceCenter = 0, kOrbitYawTangent = 3;                     // msg/OrbitStatus.msg:2,5
@@ -28,6 +31,9 @@ constexpr float kPx4MainModeAuto = 4.0f, kPx4SubModeLoiter = 3.0f;              
 constexpr float kForceDisarmMagic = 21196.0f;                                        // MAVLink MAV_CMD_COMPONENT_ARM_DISARM param2 force value
 constexpr std::chrono::milliseconds kKillConfirmTimeout{1000};                       // Commander.cpp:1896-1898 vehicle_status publish interval (500 ms) x2
 constexpr std::chrono::milliseconds kKillPollInterval{25};                           // <= 50 ms vehicle_status arming_state poll
+constexpr uint8_t kNavStateHold = 4;                                                 // VehicleStatus.msg:38 AUTO_LOITER
+constexpr std::chrono::milliseconds kHoldConfirmPoll{25};
+constexpr std::chrono::milliseconds kHoldConfirmTimeout{2000};                       // vehicle_status publishes on change, else 2 Hz
 
 double distance_m(double lat1, double lon1, double lat2, double lon2) {
     constexpr double R = 6371000.0;
@@ -40,6 +46,41 @@ int64_t steady_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 }  // namespace
+
+std::string DroneController::height_limit_problem(const std::string& what, float height_m) const {
+    char m[160];
+    if (height_m > kDroneOsMaxHeightM) {
+        std::snprintf(m, sizeof(m), "%s refused: %.1f m above Home is above DroneOS's %.0f m height limit", what.c_str(),
+                      height_m, kDroneOsMaxHeightM);
+        return m;
+    }
+    // PX4 geofence ceiling above Home (geofence_params.c:105; 0 = none). Not reported: only the DroneOS bound applies.
+    double gf_ver = 0.0;
+    if (drone_state_->px4_param("GF_MAX_VER_DIST", gf_ver) && gf_ver > 0.0 && height_m > gf_ver) {
+        std::snprintf(m, sizeof(m), "%s refused: %.1f m above Home is above PX4's GF_MAX_VER_DIST (%.0f m)", what.c_str(),
+                      height_m, gf_ver);
+        return m;
+    }
+    return "";
+}
+
+std::string DroneController::effective_speed_note(float requested_mps) const {
+    char m[128];
+    double cruise = 0.0, vel_max = 0.0;
+    if (requested_mps <= 0.0f) {
+        if (drone_state_->px4_param("MPC_XY_CRUISE", cruise)) {
+            std::snprintf(m, sizeof(m), "%.1f m/s = PX4's MPC_XY_CRUISE", cruise);
+            return m;
+        }
+        return "PX4's MPC_XY_CRUISE speed (not reported)";
+    }
+    if (drone_state_->px4_param("MPC_XY_VEL_MAX", vel_max) && vel_max > 0.0 && requested_mps > vel_max) {
+        std::snprintf(m, sizeof(m), "%.1f m/s: PX4 caps %.1f m/s at MPC_XY_VEL_MAX", vel_max, requested_mps);
+        return m;
+    }
+    std::snprintf(m, sizeof(m), "%.1f m/s", requested_mps);
+    return m;
+}
 
 std::string DroneController::ack_to_string(uint8_t result) {
     switch (result) {
@@ -121,10 +162,29 @@ void DroneController::takeoff_to_callback(rclcpp::Service<drone_interfaces::srv:
     auto reply = [service, header, resp](bool ok, const std::string& m) {
         resp->success = ok; resp->message = m; service->send_response(*header, *resp);
     };
-    const auto health = drone_state_->get_health();
     if (!drone_agent_->is_service_ready()) return reply(false, "PX4 command service not ready");
-    if (get_arming_state() != ArmingState::DISARMED || drone_state_->get_landing_state() != LandingState::LANDED)
-        return reply(false, "takeoff_to requires a disarmed, landed vehicle");
+    const std::string locked = traffic_lockout_reason("takeoff_to");
+    if (!locked.empty()) return reply(false, locked);
+    const std::string not_landed = takeoff_problem("takeoff_to");
+    if (!not_landed.empty()) return reply(false, not_landed);
+    const float height = request->altitude <= 0.0f ? kTakeoffDefault : request->altitude;
+    if (height < kTakeoffMin) {
+        char m[96];
+        std::snprintf(m, sizeof(m), "takeoff_to refused: %.1f m is below the %.0f m minimum takeoff height", height, kTakeoffMin);
+        return reply(false, m);
+    }
+    const std::string too_high = height_limit_problem("takeoff_to", height);
+    if (!too_high.empty()) return reply(false, too_high);
+    const float requested_alt = request->altitude;
+    leave_no_arm_mode("takeoff_to", reply, [this, reply, resp, requested_alt]() {
+        takeoff_to_ready(reply, resp, requested_alt);
+    });
+}
+
+void DroneController::takeoff_to_ready(const std::function<void(bool, const std::string&)>& reply,
+                                       const std::shared_ptr<drone_interfaces::srv::Takeoff::Response>& resp,
+                                       float requested_alt) {
+    const auto health = drone_state_->get_health();
     if (!(health.status_valid && health.pre_flight_checks_pass))
         return reply(false, "PX4 preflight checks fail (can_arm=false)");
 
@@ -132,12 +192,11 @@ void DroneController::takeoff_to_callback(rclcpp::Service<drone_interfaces::srv:
     // so wait up to kTakeoffPositionWait for it instead of refusing on a single sample.
     double lat, lon; float alt;
     if (drone_state_->get_latest_global_position(lat, lon, alt))
-        return takeoff_to_send(reply, resp, request->altitude, alt);
+        return takeoff_to_send(reply, resp, requested_alt, alt);
     RCLCPP_WARN(node_->get_logger(), "[%s][Controller] takeoff_to: waiting up to %lld ms for a valid global position (%s)",
                 name_.c_str(), (long long)kTakeoffPositionWait.count(), drone_state_->global_position_problem().c_str());
     auto timer = std::make_shared<rclcpp::TimerBase::SharedPtr>();
     const auto start = std::chrono::steady_clock::now();
-    const float requested_alt = request->altitude;
     *timer = node_->create_wall_timer(std::chrono::milliseconds(100),
         [this, timer, start, reply, resp, requested_alt]() {
             double la, lo; float al;
@@ -152,8 +211,8 @@ void DroneController::takeoff_to_callback(rclcpp::Service<drone_interfaces::srv:
                 return reply(false, "no valid global position after " + std::to_string(kTakeoffPositionWait.count()) + " ms: " + why);
             }
             // Re-check what may have changed while waiting
-            if (get_arming_state() != ArmingState::DISARMED || drone_state_->get_landing_state() != LandingState::LANDED)
-                return reply(false, "takeoff_to requires a disarmed, landed vehicle");
+            const std::string not_landed = takeoff_problem("takeoff_to");
+            if (!not_landed.empty()) return reply(false, not_landed);
             RCLCPP_INFO(node_->get_logger(), "[%s][Controller] takeoff_to: global position valid after %lld ms",
                         name_.c_str(), (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - start).count());
@@ -164,7 +223,7 @@ void DroneController::takeoff_to_callback(rclcpp::Service<drone_interfaces::srv:
 void DroneController::takeoff_to_send(const std::function<void(bool, const std::string&)>& reply,
                                       const std::shared_ptr<drone_interfaces::srv::Takeoff::Response>& resp,
                                       float requested_altitude, float alt) {
-    const float rel = requested_altitude <= 0.0f ? kTakeoffDefault : std::clamp(requested_altitude, kTakeoffMin, kTakeoffMax);
+    const float rel = requested_altitude <= 0.0f ? kTakeoffDefault : requested_altitude;   // checked by the caller
     const float target_amsl = alt + rel;  // disarmed and landed: current position is home (Commander.cpp:1801)
     resp->target_altitude_amsl = target_amsl;
     release_control_to_px4("takeoff_to");
@@ -187,6 +246,64 @@ void DroneController::takeoff_to_send(const std::function<void(bool, const std::
                     reply(false, DroneAgent::describe(arm_ack));
                 });
         });
+}
+
+// A "land" on the ground, or a flight that ended in RTL/Land, leaves a disarmed PX4 in a mode it won't arm in
+// (safety::px4_mode_prevents_arming). Select Hold first, the way a pilot would, and go on once vehicle_status
+// shows it: Commander re-runs the arming checks in the same cycle as a nav_state change, before it publishes
+// (Commander.cpp:1826-1838), so the next status already carries can_arm for Hold.
+void DroneController::leave_no_arm_mode(const std::string& what, std::function<void(bool, const std::string&)> fail,
+                                        std::function<void()> next) {
+    const uint8_t nav = drone_state_->get_raw_nav_state();
+    if (get_arming_state() != ArmingState::DISARMED || !drone_core::safety::px4_mode_prevents_arming(nav)) {
+        return next();
+    }
+    const std::string mode = drone_state_->nav_state_name(nav);
+    RCLCPP_INFO(node_->get_logger(), "[%s][Controller] %s: PX4 won't arm in %s; switching to Hold first.",
+                name_.c_str(), what.c_str(), mode.c_str());
+    drone_agent_->sendCommand(VehicleCommand::VEHICLE_CMD_DO_SET_MODE, 1.0f, kPx4MainModeAuto, kPx4SubModeLoiter,
+        NAN, NAN, NAN, NAN, [this, what, mode, fail, next](const DroneAgent::Ack& ack) {
+            if (!ack.accepted()) {
+                return fail(false, what + " refused: PX4 won't arm in " + mode + " and refused Hold (" +
+                                   DroneAgent::describe(ack) + ")");
+            }
+            auto holder = std::make_shared<rclcpp::TimerBase::SharedPtr>();
+            auto seen = std::make_shared<int>(0);
+            const auto start = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> lock(timers_mutex_);
+            *holder = node_->create_wall_timer(kHoldConfirmPoll, [this, holder, seen, start, what, mode, fail, next]() {
+                // Two polls in a row, so the health fields of that same vehicle_status are in as well
+                const bool hold = drone_state_->get_raw_nav_state() == kNavStateHold;
+                *seen = hold ? *seen + 1 : 0;
+                const bool expired = std::chrono::steady_clock::now() - start >= kHoldConfirmTimeout;
+                if (*seen < 2 && !expired) return;
+                {
+                    std::lock_guard<std::mutex> tlock(timers_mutex_);
+                    if (!*holder) return;
+                    (*holder)->cancel();
+                    oneshot_timers_.erase(std::remove(oneshot_timers_.begin(), oneshot_timers_.end(), *holder),
+                                          oneshot_timers_.end());
+                    holder->reset();
+                }
+                if (*seen < 2) {
+                    return fail(false, what + " refused: PX4 won't arm in " + mode + " and still showed " +
+                                       drone_state_->nav_state_name(drone_state_->get_raw_nav_state()) +
+                                       " 2 s after accepting Hold");
+                }
+                RCLCPP_INFO(node_->get_logger(), "[%s][Controller] %s: PX4 in Hold (left %s).", name_.c_str(),
+                            what.c_str(), mode.c_str());
+                next();
+            });
+            oneshot_timers_.push_back(*holder);
+        });
+}
+
+std::string DroneController::land_on_ground_problem() const {
+    if (get_arming_state() != ArmingState::DISARMED || drone_state_->get_landing_state() == LandingState::AIRBORNE) {
+        return "";
+    }
+    return "land refused: " + name_ + " is disarmed on the ground, so there is nothing to land (PX4 Land mode would "
+           "only block the next arming)";
 }
 
 // --- Hold: DO_SET_MODE AUTO/LOITER (Commander.cpp:785) = PX4 Hold mode.
@@ -216,12 +333,14 @@ void DroneController::goto_location_callback(rclcpp::Service<drone_interfaces::s
     auto reply = [service, header, resp](bool ok, const std::string& m) {
         resp->success = ok; resp->message = m; service->send_response(*header, *resp);
     };
-    double cur_lat, cur_lon, home_lat, home_lon, lat, lon; float cur_alt, home_alt;
+    double cur_lat, cur_lon, lat, lon; float cur_alt;
     if (!drone_agent_->is_service_ready()) return reply(false, "PX4 command service not ready");
-    if (get_arming_state() != ArmingState::ARMED || drone_state_->get_landing_state() != LandingState::AIRBORNE)
-        return reply(false, "goto_location requires an armed, airborne vehicle");
+    const std::string locked = traffic_lockout_reason("goto_location");
+    if (!locked.empty()) return reply(false, locked);
+    const std::string not_airborne = airborne_problem("goto_location");
+    if (!not_airborne.empty()) return reply(false, not_airborne);
     if (!drone_state_->get_latest_global_position(cur_lat, cur_lon, cur_alt)) return reply(false, "no valid global position");
-    const bool home_ok = drone_state_->get_home(home_lat, home_lon, home_alt);
+    const DroneState::HomeData home = drone_state_->get_home();
     if (request->frame == drone_interfaces::srv::GotoLocation::Request::FRAME_LOCAL) {
         if (!drone_state_->local_to_global(request->north, request->east, lat, lon))
             return reply(false, "local frame origin not available");
@@ -233,10 +352,20 @@ void DroneController::goto_location_callback(rclcpp::Service<drone_interfaces::s
     }
     float alt_amsl = NAN;
     if (request->altitude > 0.0f) {
-        if (!home_ok) return reply(false, "home not known; cannot convert altitude");
-        alt_amsl = home_alt + request->altitude;
+        if (!home.valid) return reply(false, "PX4 Home not valid (" + home.problem + "); cannot convert altitude above Home");
+        const std::string too_high = height_limit_problem("goto_location", request->altitude);
+        if (!too_high.empty()) return reply(false, too_high);
+        alt_amsl = home.alt_amsl + request->altitude;
     }
-    const float speed = request->speed <= 0.0f ? -1.0f : std::clamp(request->speed, kGotoSpeedMin, kGotoSpeedMax);
+    if (request->speed > 0.0f && request->speed < kGotoSpeedMin) {
+        char m[96];
+        std::snprintf(m, sizeof(m), "goto_location refused: speed %.1f m/s is below %.0f m/s (0 = PX4's MPC_XY_CRUISE)",
+                      request->speed, kGotoSpeedMin);
+        return reply(false, m);
+    }
+    // <= 0: PX4 flies at MPC_XY_CRUISE (navigator_main.cpp:297-303); PX4 caps any speed at MPC_XY_VEL_MAX.
+    const float speed = request->speed <= 0.0f ? -1.0f : request->speed;
+    const std::string speed_note = effective_speed_note(speed);
     float yaw = NAN;
     if (request->heading_deg >= 0.0f) {
         float d = std::fmod(request->heading_deg, 360.0f);
@@ -253,15 +382,15 @@ void DroneController::goto_location_callback(rclcpp::Service<drone_interfaces::s
 
     const int64_t sent_ns = steady_ns();
     drone_agent_->sendCommand(VehicleCommand::VEHICLE_CMD_DO_REPOSITION, speed, 1.0f, 0.0f, yaw, lat, lon, alt_amsl,
-        [this, reply, lat, lon, sent_ns](const DroneAgent::Ack& ack) {
+        [this, reply, lat, lon, sent_ns, speed_note](const DroneAgent::Ack& ack) {
             if (!ack.accepted()) return reply(false, DroneAgent::describe(ack));
             // Commander only switches mode; the navigator decides. Confirm it took the target from the bridged
             // position_setpoint_triplet (dds_topics.yaml:38).
-            run_after(1000ms, [this, reply, lat, lon, sent_ns]() {
+            run_after(1000ms, [this, reply, lat, lon, sent_ns, speed_note]() {
                 double tlat, tlon; int64_t rx;
                 const bool have = drone_state_->get_triplet_current(tlat, tlon, rx);
                 if (have && rx > sent_ns && distance_m(tlat, tlon, lat, lon) < 1.0) {
-                    return reply(true, "Going to target (PX4 Hold mode)");
+                    return reply(true, "Going to target (PX4 Hold mode, " + speed_note + ")");
                 }
                 reply(false, "PX4 did not take the target (outside geofence?); vehicle is holding");
             });
@@ -278,12 +407,14 @@ void DroneController::orbit_callback(rclcpp::Service<drone_interfaces::srv::Orbi
     auto reply = [service, header, resp](bool ok, const std::string& m) {
         resp->success = ok; resp->message = m; service->send_response(*header, *resp);
     };
-    double cur_lat, cur_lon, home_lat, home_lon, lat, lon; float cur_alt, home_alt;
+    double cur_lat, cur_lon, lat, lon; float cur_alt;
     if (!drone_agent_->is_service_ready()) return reply(false, "PX4 command service not ready");
-    if (get_arming_state() != ArmingState::ARMED || drone_state_->get_landing_state() != LandingState::AIRBORNE)
-        return reply(false, "orbit requires an armed, airborne vehicle");
+    const std::string locked = traffic_lockout_reason("orbit");
+    if (!locked.empty()) return reply(false, locked);
+    const std::string not_airborne = airborne_problem("orbit");
+    if (!not_airborne.empty()) return reply(false, not_airborne);
     if (!drone_state_->get_latest_global_position(cur_lat, cur_lon, cur_alt)) return reply(false, "no valid global position");
-    const bool home_ok = drone_state_->get_home(home_lat, home_lon, home_alt);
+    const DroneState::HomeData home = drone_state_->get_home();
     if (request->frame == drone_interfaces::srv::Orbit::Request::FRAME_LOCAL) {
         if (!drone_state_->local_to_global(request->north, request->east, lat, lon))
             return reply(false, "local frame origin not available");
@@ -295,10 +426,33 @@ void DroneController::orbit_callback(rclcpp::Service<drone_interfaces::srv::Orbi
     }
     float alt_amsl = NAN;
     if (request->altitude > 0.0f) {
-        if (!home_ok) return reply(false, "home not known; cannot convert altitude");
-        alt_amsl = home_alt + request->altitude;
+        if (!home.valid) return reply(false, "PX4 Home not valid (" + home.problem + "); cannot convert altitude above Home");
+        const std::string too_high = height_limit_problem("orbit", request->altitude);
+        if (!too_high.empty()) return reply(false, too_high);
+        alt_amsl = home.alt_amsl + request->altitude;
     }
-    const float radius = std::clamp(request->radius, kOrbitRadiusMin, kOrbitRadiusMax);
+    const float radius = request->radius;
+    if (!(radius >= kOrbitRadiusMin && radius <= kDroneOsOrbitRadiusMax)) {
+        char m[128];
+        std::snprintf(m, sizeof(m), "orbit refused: radius %.1f m is outside DroneOS's %.0f-%.0f m orbit range", radius,
+                      kOrbitRadiusMin, kDroneOsOrbitRadiusMax);
+        return reply(false, m);
+    }
+    // PX4 geofence cylinder around Home (geofence_params.c:91; 0 = none): the whole circle must fit inside it.
+    double gf_hor = 0.0;
+    if (drone_state_->px4_param("GF_MAX_HOR_DIST", gf_hor) && gf_hor > 0.0) {
+        if (!home.valid) {
+            return reply(false, "orbit refused: PX4 Home not valid (" + home.problem +
+                                "); cannot check the circle against GF_MAX_HOR_DIST");
+        }
+        const double far_edge = distance_m(home.lat, home.lon, lat, lon) + radius;
+        if (far_edge > gf_hor) {
+            char m[160];
+            std::snprintf(m, sizeof(m), "orbit refused: the circle reaches %.0f m from PX4 Home, beyond PX4's "
+                          "GF_MAX_HOR_DIST (%.0f m)", far_edge, gf_hor);
+            return reply(false, m);
+        }
+    }
     float speed = request->speed <= 0.0f ? kOrbitSpeedDefault : std::min(request->speed, kOrbitSpeedMax);
     if (speed * speed >= kOrbitAccMax * radius) speed = std::sqrt(kOrbitAccMax * radius);  // PX4 does the same
     resp->center_latitude = lat;
@@ -343,20 +497,37 @@ void DroneController::create_ack_trigger_services() {
         });
     };
     // COMPONENT_ARM_DISARM param1 1/0 (Commander.cpp:923)
-    arm_service_ = make("arm", [send](auto reply) {
-        send(VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0f, 0.0f, NAN, "Armed", reply);
+    arm_service_ = make("arm", [this, send](auto reply) {
+        if (!drone_agent_->is_service_ready()) return reply(false, "PX4 command service not ready");
+        leave_no_arm_mode("arm", reply, [send, reply]() {
+            send(VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0f, 0.0f, NAN, "Armed", reply);
+        });
     });
     disarm_service_ = make("disarm", [send](auto reply) {
         send(VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 0.0f, 0.0f, NAN, "Disarmed", reply);
     });
     // NAV_LAND (Commander.cpp:1064), NAV_RETURN_TO_LAUNCH (Commander.cpp:1021), DO_FLIGHTTERMINATION
     land_service_ = make("land", [this, send](auto reply) {
+        const std::string grounded = land_on_ground_problem();
+        if (!grounded.empty()) {
+            RCLCPP_WARN(node_->get_logger(), "[%s][Controller] %s", name_.c_str(), grounded.c_str());
+            return reply(false, grounded);
+        }
         release_control_to_px4("land");
-        send(VehicleCommand::VEHICLE_CMD_NAV_LAND, NAN, NAN, NAN, "Landing (PX4 Land mode)", reply);
+        send(VehicleCommand::VEHICLE_CMD_NAV_LAND, NAN, NAN, NAN, "Landing (PX4 Land mode)", reply,
+             [this]() { clear_traffic_episode("operator land"); });
     });
     return_to_launch_service_ = make("return_to_launch", [this, send](auto reply) {
         release_control_to_px4("return_to_launch");
-        send(VehicleCommand::VEHICLE_CMD_NAV_RETURN_TO_LAUNCH, NAN, NAN, NAN, "Returning (PX4 RTL mode)", reply);
+        send(VehicleCommand::VEHICLE_CMD_NAV_RETURN_TO_LAUNCH, NAN, NAN, NAN, "Returning (PX4 RTL mode)", reply,
+             [this]() {
+                 bool clear_rec = false;
+                 {
+                     std::lock_guard<std::mutex> lock(traffic_mutex_);
+                     clear_rec = traffic_episode_active_ && traffic_episode_recovering_;
+                 }
+                 if (clear_rec) clear_traffic_episode("operator return_to_launch");
+             });
     });
     flight_termination_service_ = make("flight_termination", [send](auto reply) {
         send(VehicleCommand::VEHICLE_CMD_DO_FLIGHTTERMINATION, 1.0f, 0.0f, NAN, "Flight termination", reply);
@@ -368,6 +539,8 @@ void DroneController::create_ack_trigger_services() {
     // set_offboard: stream at the current pose, switch 1.1 s later (PX4 needs the stream first:
     // HealthAndArmingChecks/checks/offboardCheck.cpp:47-65), reply with PX4's ack to the switch.
     set_offboard_service_ = make("set_offboard", [this](auto reply) {
+        const std::string locked = traffic_lockout_reason("set_offboard");
+        if (!locked.empty()) return reply(false, locked);
         float cx, cy, cz;
         const float yaw = drone_state_->get_latest_local_yaw();
         if (!drone_agent_->is_service_ready()) return reply(false, "PX4 command service not ready");

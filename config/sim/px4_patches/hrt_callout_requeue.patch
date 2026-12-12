@@ -1,0 +1,38 @@
+diff --git a/platforms/posix/src/px4/common/drv_hrt.cpp b/platforms/posix/src/px4/common/drv_hrt.cpp
+index b510229bc0..0f99b96e05 100644
+--- a/platforms/posix/src/px4/common/drv_hrt.cpp
++++ b/platforms/posix/src/px4/common/drv_hrt.cpp
+@@ -407,6 +407,19 @@ void	hrt_call_at(struct hrt_call *entry, hrt_abstime calltime, hrt_callout callo
+ 	hrt_call_internal(entry, calltime, 0, callout, arg);
+ }
+
++// DroneOS: true if entry is in the callout queue. Call with the hrt lock held.
++static bool
++hrt_call_queued(struct hrt_call *entry)
++{
++	for (sq_entry_t *e = sq_peek(&callout_queue); e != nullptr; e = sq_next(e)) {
++		if (e == &entry->link) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ static void
+ hrt_call_invoke()
+ {
+@@ -450,7 +463,12 @@ hrt_call_invoke()
+ 		}
+
+ 		/* if the callout has a non-zero period, it has to be re-entered */
+-		if (call->period != 0) {
++		// DroneOS: unless it is queued already. The callout ran unlocked, and the work item it scheduled can
++		// re-arm this same entry from its own thread meanwhile (GyroCalibration::Run() calls
++		// ScheduleOnInterval() on arming and disarming). Entering a queued entry again links the queue past
++		// every callout behind it, which then never fires again (sensor_gps_sim, sensor_mag_sim,
++		// battery_simulator, load_mon...).
++		if (call->period != 0 && !hrt_call_queued(call)) {
+ 			// re-check call->deadline to allow for
+ 			// callouts to re-schedule themselves
+ 			// using hrt_call_delay()

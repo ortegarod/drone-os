@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import struct
@@ -79,7 +80,8 @@ def test_payload_full_contract(tmp_path):
     assert p["px4_git_sha"] == "99c40407ff"
     assert p["px4_link_ok"] is True
     assert list(p["px4_params"].keys()) == list(pcp.CONTRACT_PARAMS)
-    assert len(p["px4_params"]) == 32
+    assert len(p["px4_params"]) == len(pcp.CONTRACT_PARAMS)
+    assert "UXRCE_DDS_PTCFG" in p["px4_params"] and "CBRK_USB_CHK" in p["px4_params"]
     assert "UNRELATED" not in p["px4_params"] and "SDLOG_MODE" not in p["px4_params"]
     assert p["com_arm_odid"] == 1
     assert p["onboard_logger_ok"] is True
@@ -207,7 +209,7 @@ def test_stale_link_nulls_params_and_logger_and_reconnect_rereads_params(tmp_pat
     assert fresh["onboard_logger_ok"] is True
     assert fresh["com_arm_odid"] == 1
     assert fresh["px4_sdlog_mode"] == 0
-    assert len(fresh["px4_params"]) == 32
+    assert len(fresh["px4_params"]) == len(pcp.CONTRACT_PARAMS)
 
     # Advance past LINK_STALE_S -> poll_once immediately emits stale state even before next_pub!
     clk.t += pcp.LINK_STALE_S + 1.0
@@ -256,6 +258,7 @@ def test_contract_params_covers_all_bvlos_release_pinned_params():
     # Guard the assertion itself: an unprobed pinned key would be flagged
     drift_check = sorted(set({**pinned, "UNPROBED_TEST_PARAM": 1}) - set(pcp.CONTRACT_PARAMS))
     assert drift_check == ["UNPROBED_TEST_PARAM"]
+    assert pinned["EKF2_BARO_NOISE"] == 3.5
 
 
 def test_contract_params_includes_fence_margin_motion_limits(tmp_path):
@@ -266,8 +269,17 @@ def test_contract_params_includes_fence_margin_motion_limits(tmp_path):
         "MPC_Z_VEL_MAX_UP",
         "MPC_ACC_DOWN_MAX",
         "GF_PREDICT",
+        "NAV_TRAFF_AVOID",
+        "NAV_TRAFF_A_HOR",
+        "NAV_TRAFF_A_VER",
+        "NAV_TRAFF_COLL_T",
+        "SENS_BARO_QNH",
+        "UXRCE_DDS_PTCFG",
+        "CBRK_USB_CHK",
+        "RTL_DESCEND_ALT",
+        "RTL_LAND_DELAY",
     )
-    assert len(pcp.CONTRACT_PARAMS) == 32
+    assert len(pcp.CONTRACT_PARAMS) == 47
     for name in expected:
         assert name in pcp.CONTRACT_PARAMS
     st = pcp.CompanionState(str(tmp_path), clock=Clock())
@@ -407,3 +419,56 @@ def test_cmake_git_version_container_mount_boundary(tmp_path):
     # Restoring src/ returns to clean SHA even with outside files still missing
     tracked_src.write_text("int x = 1;\n", encoding="utf-8")
     assert run_gen() == sha
+
+
+def test_contract_params_include_rc_battery_flight_time():
+    for name in ("COM_RC_IN_MODE", "NAV_RCL_ACT", "COM_RCL_EXCEPT", "COM_DISARM_LAND", "BAT_LOW_THR", "BAT_CRIT_THR",
+                 "BAT_EMERGEN_THR", "COM_FLT_TIME_MAX", "COM_FLTT_LOW_ACT", "MPC_XY_CRUISE"):
+        assert name in pcp.CONTRACT_PARAMS, name
+    assert len(set(pcp.CONTRACT_PARAMS)) == len(pcp.CONTRACT_PARAMS)
+
+
+def test_reports_mavlink_rx_age(tmp_path):
+    clk = Clock(200.0)
+    out = []
+    probe = pcp.Px4CompanionProbe("udpout:127.0.0.1:14550", 1, str(tmp_path), out.append)
+    probe.state.clock = clk
+
+    # Before any packet from PX4, mavlink_rx_age_s is None
+    assert probe.state.payload(wall_now=200.0)["mavlink_rx_age_s"] is None
+
+    # Ignore non-target sysid and non-autopilot HEARTBEAT (MAV_AUTOPILOT_INVALID == 8)
+    probe._conn = FakeConn([
+        Msg("HEARTBEAT", src=2, autopilot=12),
+        Msg("HEARTBEAT", src=1, autopilot=8),
+    ])
+    probe.poll_once(now=clk.t, next_req=999.0, next_pub=0.0, timeout=0)
+    assert out[-1]["mavlink_rx_age_s"] is None
+
+    # PX4 HEARTBEAT updates mavlink_rx_age_s and triggers immediate fresh emission
+    clk.t = 201.0
+    probe._conn = FakeConn([Msg("HEARTBEAT", src=1, autopilot=12)])
+    probe.poll_once(now=clk.t, next_req=999.0, next_pub=999.0, timeout=0)
+    assert out[-1]["mavlink_rx_age_s"] == 0.0
+
+    # Within 5 s silence, age grows without spamming extra emissions before next_pub
+    emit_count = len(out)
+    clk.t = 204.2
+    probe._conn = FakeConn([])
+    probe.poll_once(now=clk.t, next_req=999.0, next_pub=999.0, timeout=0)
+    assert len(out) == emit_count
+    assert probe.state.payload(wall_now=clk.t)["mavlink_rx_age_s"] == 3.2
+
+    # Crossing > 5 s silence immediately emits stale mavlink_rx_age_s even before next_pub
+    clk.t = 206.3
+    probe._conn = FakeConn([])
+    probe.poll_once(now=clk.t, next_req=999.0, next_pub=999.0, timeout=0)
+    assert len(out) == emit_count + 1
+    assert out[-1]["mavlink_rx_age_s"] == 5.3
+
+    # Reconnect HEARTBEAT immediately emits fresh mavlink_rx_age_s=0.0
+    clk.t = 207.0
+    probe._conn = FakeConn([Msg("HEARTBEAT", src=1, autopilot=12)])
+    probe.poll_once(now=clk.t, next_req=999.0, next_pub=999.0, timeout=0)
+    assert len(out) == emit_count + 2
+    assert out[-1]["mavlink_rx_age_s"] == 0.0

@@ -3,7 +3,6 @@
 # Headless operation without RC/GCS (was a local edit of PX4's 4001_gz_x500 airframe):
 COM_RCL_EXCEPT 4
 COM_RC_IN_MODE 4
-NAV_RCL_ACT 0
 NAV_DLL_ACT 2
 COM_DL_LOSS_T 10
 COM_FAIL_ACT_T 5.0
@@ -20,10 +19,20 @@ RTL_RETURN_ALT 30.0
 # RTL_CONE_ANG is PX4 v1.15.4's default half-cone angle (45 deg, rtl_params.c).
 RTL_MIN_DIST 10.0
 RTL_CONE_ANG 45
+# Onboard landing-spot check (drone_landing): every Return pauses RTL_DESCEND_ALT above the pad's ground for
+# RTL_LAND_DELAY s; the check takes over during that pause (pinned in config/bvlos_release.json; the pre-flight gate
+# also wants RTL_DESCEND_ALT >= the site's cruise floor).
+RTL_DESCEND_ALT 25.0
+RTL_LAND_DELAY 30.0
+# Battery capacity, so PX4 publishes its flight-time estimate (battery_status.time_remaining_s = charge x capacity /
+# BAT_AVRG_CURRENT, battery.cpp:333-338) and the pre-flight battery_reserve check can budget two RTL_LAND_DELAY
+# pauses: 5000 mAh, the 4S pack size Holybro recommends for the X500 V2, as a stand-in. The sim has no current sensor,
+# so the charge still follows the simulated voltage. Hardware sets it to the fitted pack (config/px4/x500_companion.params).
+BAT1_CAPACITY 5000
 MPC_LAND_SPEED 0.7
 EKF2_HGT_REF 1
 EKF2_BARO_CTRL 1
-EKF2_BARO_NOISE 15.0
+# EKF2_BARO_NOISE stays at PX4's default 3.5 m, as pinned in config/bvlos_release.json (same as on hardware)
 EKF2_NOAID_TOUT 5000000
 # Geofence backstop (cylinder around home); ceiling matches config/bvlos_release.json (one source of truth);
 # polygon fences come from src/geofence_loader
@@ -38,6 +47,21 @@ MPC_ACC_HOR 3
 MPC_JERK_AUTO 4
 MPC_Z_VEL_MAX_UP 3
 MPC_ACC_DOWN_MAX 3
-# Detect-and-avoid: PX4 navigator returns home on an ADS-B conflict in AUTO modes
-# (navigator_main.cpp:1216-1229); drone_core covers EXTERNAL/OFFBOARD. 0 disabled, 1 warn only, 2 RTL, 3 land, 4 hold.
-NAV_TRAFF_AVOID 2
+# Detect-and-avoid: DroneOS onboard is the single traffic-avoidance authority; PX4 logs and announces
+# ADS-B traffic without navigator action (NAV_TRAFF_AVOID=1 warn only, navigator_main.cpp:1216-1229).
+# 0 disabled, 1 warn only, 2 RTL, 3 land, 4 hold.
+# Thresholds match ASTM F3442 well clear (610 m / 76 m), 45 s warning lookahead, and ISA 1013.25 hPa baro ref.
+NAV_TRAFF_AVOID 1
+NAV_TRAFF_A_HOR 610
+NAV_TRAFF_A_VER 76
+NAV_TRAFF_COLL_T 45
+SENS_BARO_QNH 1013.25
+# Companion DDS participant localhost-only and USB-in-flight arming check enabled (matches config/bvlos_release.json):
+UXRCE_DDS_PTCFG 1
+CBRK_USB_CHK 0
+# Log as the X500 does: PX4's hardware defaults (not pinned in config/bvlos_release.json), arm to disarm with the
+# default topic set. PX4's SITL rcS sets boot-until-disarm and profile 131 (+ estimator replay, + vision) instead:
+# ~200 kB/s while parked, so an idle sim passed the flight spooler's 256 MB ULog download cap in about 20 min.
+# run.sh px4-baseline restarts the logger so these apply.
+SDLOG_MODE 0
+SDLOG_PROFILE 1

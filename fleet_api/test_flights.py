@@ -168,7 +168,7 @@ def test_ros_fleet_on_caps_keeps_px4_firmware_remote_id_and_logger_health():
 def test_build_report_stamps_version_and_detects_amsl_drift():
     samples = [
         {"t": 100.0, "agl": 0.0, "local_x": 0.0, "local_y": 0.0, "altitude": 250.10, "landing_state": "ON_GROUND", "battery_voltage": 16.2},
-        {"t": 115.0, "agl": 5.01, "local_x": 0.0, "local_y": 0.0, "altitude": 252.10, "landing_state": "IN_AIR", "battery_voltage": 15.9},
+        {"t": 115.0, "agl": 5.01, "local_x": 0.0, "local_y": 0.0, "altitude": 252.10, "landing_state": "AIRBORNE", "battery_voltage": 15.9},
         {"t": 130.0, "agl": 0.0, "local_x": 0.0, "local_y": 0.0, "altitude": 244.77, "landing_state": "ON_GROUND", "battery_voltage": 16.0},
     ]
     events = [{"command": "takeoff", "operator": "pilot1", "args": {"altitude": 2.0}}]
@@ -185,9 +185,9 @@ def test_build_report_stamps_version_and_detects_amsl_drift():
 def test_build_report_flags_failsafe_and_rtl_recovery():
     samples = [
         {"t": 1000.0, "agl": 0.0, "altitude": 100.0, "nav_state": "AUTO_TAKEOFF", "landing_state": "TAKING_OFF", "battery_voltage": 16.4},
-        {"t": 1015.0, "agl": 20.0, "altitude": 120.0, "nav_state": "PATROL", "landing_state": "IN_AIR", "battery_voltage": 16.1},
-        {"t": 1020.0, "agl": 20.1, "altitude": 120.1, "nav_state": "AUTO_LOITER", "landing_state": "IN_AIR", "battery_voltage": 16.1, "failsafe_reasons": ["gcs_connection_lost"]},
-        {"t": 1030.0, "agl": 30.05, "altitude": 130.05, "nav_state": "AUTO_RTL", "landing_state": "IN_AIR", "battery_voltage": 16.0, "failsafe_reasons": ["gcs_connection_lost"]},
+        {"t": 1015.0, "agl": 20.0, "altitude": 120.0, "nav_state": "PATROL", "landing_state": "AIRBORNE", "battery_voltage": 16.1},
+        {"t": 1020.0, "agl": 20.1, "altitude": 120.1, "nav_state": "AUTO_LOITER", "landing_state": "AIRBORNE", "battery_voltage": 16.1, "failsafe_reasons": ["gcs_connection_lost"]},
+        {"t": 1030.0, "agl": 30.05, "altitude": 130.05, "nav_state": "AUTO_RTL", "landing_state": "AIRBORNE", "battery_voltage": 16.0, "failsafe_reasons": ["gcs_connection_lost"]},
         {"t": 1040.0, "agl": 0.0, "altitude": 100.1, "nav_state": "AUTO_RTL", "landing_state": "ON_GROUND", "battery_voltage": 16.0},
     ]
     events = [{"command": "patrol", "operator": "patrol", "args": {"altitude": 20.0}}]
@@ -207,7 +207,7 @@ def test_flight_store_csv_export_and_path_traversal_guard(tmp_path, monkeypatch)
     fid = "20261112-054500_drone1"
     rows = [
         {"t": 1700000000.0, "agl": 0.0, "arming_state": "ARMED", "nav_state": "AUTO_TAKEOFF", "landing_state": "ON_GROUND", "latitude": 0.0, "longitude": 0.0, "altitude": 10.0, "battery_voltage": 16.5, "failsafe_reasons": []},
-        {"t": 1700000005.5, "agl": 10.0, "arming_state": "ARMED", "nav_state": "AUTO_RTL", "landing_state": "IN_AIR", "latitude": 0.001, "longitude": 0.001, "altitude": 20.0, "battery_voltage": 16.2, "failsafe_reasons": ["gcs_connection_lost"]},
+        {"t": 1700000005.5, "agl": 10.0, "arming_state": "ARMED", "nav_state": "AUTO_RTL", "landing_state": "AIRBORNE", "latitude": 0.001, "longitude": 0.001, "altitude": 20.0, "battery_voltage": 16.2, "failsafe_reasons": ["gcs_connection_lost"]},
         {"t": 1700000015.0, "agl": 0.0, "arming_state": "DISARMED", "nav_state": "AUTO_RTL", "landing_state": "ON_GROUND", "latitude": 0.0, "longitude": 0.0, "altitude": 10.1, "battery_voltage": 16.1, "failsafe_reasons": []},
     ]
     (tmp_path / f"{fid}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
@@ -281,7 +281,7 @@ def _mk_stamped_row(t_sec, agl, nav="AUTO_LOITER", armed="ARMED", fs=None, arriv
         "header": {"stamp": {"sec": sec, "nanosec": nsec}},
         "arming_state": armed,
         "nav_state": nav,
-        "landing_state": "IN_AIR" if agl > 0.2 else "ON_GROUND",
+        "landing_state": "AIRBORNE" if agl > 0.2 else "ON_GROUND",
         "altitude": round(245.0 + agl, 2),
         "battery_voltage": 16.1,
         "compass_heading": 172.4,
@@ -566,9 +566,9 @@ def test_gps_loss_auto_descend_does_not_false_positive_frozen_amsl_drift():
             "gps_accuracy_vertical": 1.80,
             "nav_state": "AUTO_LOITER",
             "arming_state": "ARMED",
-            "landing_state": "IN_AIR",
+            "landing_state": "AIRBORNE",
         },
-        # GPS lost at ~30 m AGL: VehicleGlobalPosition.alt freezes at 277.02 while baro descends to 0.56 m AGL
+        # GPS lost at ~30 m above Home: VehicleGlobalPosition.alt freezes at 277.02 while baro descends to 0.56 m above Home
         {
             "t": base_t + 25.0,
             "agl": 22.0,
@@ -584,7 +584,7 @@ def test_gps_loss_auto_descend_does_not_false_positive_frozen_amsl_drift():
             "gps_accuracy_vertical": 100.0,
             "nav_state": "AUTO_DESCEND",
             "arming_state": "ARMED",
-            "landing_state": "IN_AIR",
+            "landing_state": "AIRBORNE",
             "failsafe_reasons": ["global_position_invalid", "local_position_invalid"],
             "estimator_warnings": ["dead_reckoning", "no_position_aiding"],
         },
@@ -625,7 +625,7 @@ def test_gps_loss_auto_descend_does_not_false_positive_frozen_amsl_drift():
 
 
 
-def _row(t, agl, nav, x=0.0, y=0.0, land="IN_AIR", armed="ARMED", fs=None, gps="3D", sats=10, pv=True):
+def _row(t, agl, nav, x=0.0, y=0.0, land="AIRBORNE", armed="ARMED", fs=None, gps="3D", sats=10, pv=True):
     return {"t": t, "agl": agl, "altitude": 250.0 + agl, "nav_state": nav, "local_x": x, "local_y": y,
             "landing_state": land, "arming_state": armed, "failsafe_reasons": fs or [], "gps_fix_type": gps,
             "gps_satellites_used": sats, "position_valid": pv, "global_position_valid": pv}
@@ -656,7 +656,7 @@ def test_classifies_rally_point_landing():
     rep = flights.build_report("f2", "drone1", 0, 60, s, [], version=ver_rp)
     codes = [x.get("code") for x in rep["findings"]]
     assert codes[0] == "rally_point_landing" and rep["verdict"] == "NOMINAL"
-    assert "28.3 m from Home" in rep["findings"][0]["title"] and "29.9 m AGL" in rep["findings"][0]["detail"]
+    assert "28.3 m from Home" in rep["findings"][0]["title"] and "29.9 m above Home" in rep["findings"][0]["detail"]
 
 
 def test_classifies_gps_loss_controlled_descent_and_runaway():
@@ -678,7 +678,7 @@ def test_faa_bundle_is_deterministic_and_checksummed(tmp_path):
     import zipfile
     store = flights.FlightStore(tmp_path)
     s = [{"t": 100.0, "agl": 0.0, "altitude": 250.0, "landing_state": "ON_GROUND", "arming_state": "ARMED"},
-         {"t": 110.0, "agl": 20.0, "altitude": 270.0, "landing_state": "IN_AIR", "arming_state": "ARMED"},
+         {"t": 110.0, "agl": 20.0, "altitude": 270.0, "landing_state": "AIRBORNE", "arming_state": "ARMED"},
          {"t": 130.0, "agl": 0.0, "altitude": 250.1, "landing_state": "LANDED", "arming_state": "DISARMED"}]
     fid = "20261123-000000_drone1"
     (tmp_path / f"{fid}.jsonl").write_text("".join(json.dumps(x) + "\n" for x in s))
@@ -767,7 +767,6 @@ def test_offline_flight_report_pending_until_backfill_then_has_onboard_events(tm
     rf._flight_store = store
     rf._events_fn = lambda d, t0, t1: []
     rf._flight_logs = {}
-    rf._home_z = {"drone1": 0.0}
     rf._caps = {"drone1": {"drone_core_git_sha": "facefeed5678"}}
     rf._fence_status = {}
     rf._fence_pushed_hash = {}
@@ -940,6 +939,89 @@ def test_daa_warning_requires_post_warning_response_within_budget():
     assert "5.0 s" in f_slow["detail"] or "5.0 s" in f_slow["title"]
 
 
+def test_daa_report_descend_hold_from_loiter_and_warning_fields():
+    import pytest
+
+    base = 1795410000.0
+    # Drone already in AUTO_LOITER at 30 m; warning arrives at +10 s, DESCEND_HOLD accepted at +11.2 s (nav_state stays AUTO_LOITER)
+    samples = [
+        _row(base + 0.0, 0.0, "AUTO_TAKEOFF", land="ON_GROUND"),
+        _row(base + 5.0, 30.0, "AUTO_LOITER"),
+        _row(base + 11.0, 30.0, "AUTO_LOITER"),
+        _row(base + 20.0, 20.0, "AUTO_LOITER"),
+        _row(base + 45.0, 30.0, "AUTO_RTL"),
+        _row(base + 70.0, 0.0, "AUTO_RTL", land="LANDED", armed="DISARMED"),
+    ]
+    events = [
+        {
+            "time": "2026-11-23T05:00:10Z",
+            "t": base + 10.0,
+            "operator": "traffic",
+            "drone": "drone1",
+            "command": "traffic_alert",
+            "ok": False,
+            "args": {"icao": "abc123", "callsign": "N123", "tier": "warning", "alt_datum": "pressure", "range_m": 1500.0, "rel_alt_m": 60.0},
+        },
+        {
+            "time": "2026-11-23T05:00:11Z",
+            "t": base + 11.2,
+            "operator": "drone_core",
+            "drone": "drone1",
+            "command": "traffic_avoidance_triggered",
+            "ok": True,
+            "args": {"icao": "abc123", "callsign": "N123", "phase": "START", "action": "DESCEND_HOLD", "result": "accepted",
+                     "alt_datum": "pressure", "prev_mode": "AUTO_LOITER", "range_m": 1430.0, "target_alt_amsl_m": 120.0},
+        },
+        {
+            "time": "2026-11-23T05:00:45Z",
+            "t": base + 45.0,
+            "operator": "drone_core",
+            "drone": "drone1",
+            "command": "traffic_avoidance_cleared",
+            "ok": True,
+            "args": {"icao": "abc123", "phase": "CLEARED", "action": "RTL", "result": "accepted", "alt_datum": "pressure"},
+        },
+    ]
+    rep = flights.build_report("daa_descend_drone1", "drone1", base, base + 70.0, samples, events, version=_VER)
+    d = rep["daa"]
+    assert d["warning_alerts"] == 1 and d["avoidance_triggered"] == 1 and d["unanswered_warnings"] == 0
+    assert d["recovered"] is True and d["max_response_delay_s"] == pytest.approx(1.2, abs=0.01)
+    wr = d["warning_responses"][0]
+    assert wr["answered"] is True
+    assert wr["action"] == "DESCEND_HOLD"
+    assert wr["alt_datum"] == "pressure"
+    assert wr["warning_time"] == "2026-11-23T05:00:10Z"
+    assert wr["response_time_s"] == pytest.approx(1.2, abs=0.01)
+    assert rep["verdict"] == "NOMINAL"
+
+    # Ground / manual / PX4-failsafe ALERT_ONLY event also records action="ALERT_ONLY" with datum and response_time_s
+    alert_only_events = [
+        {
+            "time": "2026-11-23T05:10:00Z",
+            "t": base + 10.0,
+            "operator": "traffic",
+            "drone": "drone1",
+            "command": "traffic_alert",
+            "ok": False,
+            "args": {"icao": "def456", "tier": "warning", "alt_datum": "hae", "range_m": 800.0},
+        },
+        {
+            "time": "2026-11-23T05:10:00Z",
+            "t": base + 10.3,
+            "operator": "drone_core",
+            "drone": "drone1",
+            "command": "traffic_avoidance_alert",
+            "ok": True,
+            "args": {"icao": "def456", "phase": "ALERT_ONLY", "action": "NONE", "alt_datum": "hae", "reason": "pilot flying"},
+        },
+    ]
+    d_ao = flights.daa_summary(alert_only_events, [_row(base + 10.0, 25.0, "POSCTL")])
+    assert d_ao["unanswered_warnings"] == 0
+    assert d_ao["warning_responses"][0]["action"] == "ALERT_ONLY"
+    assert d_ao["warning_responses"][0]["alt_datum"] == "hae"
+    assert d_ao["warning_responses"][0]["response_time_s"] == pytest.approx(0.3, abs=0.01)
+
+
 def test_link_loss_outcome_and_return_latency():
     # Link loss while job keeps flying, then normal land -> CRITICAL
     s_ignored = [
@@ -1074,7 +1156,7 @@ def test_report_operator_skips_system_sources():
 def test_gps_fix_reports_unknown_and_worst_airborne():
     s_no_gps = [
         {"t": 0.0, "agl": 0.0, "landing_state": "ON_GROUND", "arming_state": "ARMED"},
-        {"t": 10.0, "agl": 15.0, "landing_state": "IN_AIR", "arming_state": "ARMED"},
+        {"t": 10.0, "agl": 15.0, "landing_state": "AIRBORNE", "arming_state": "ARMED"},
         {"t": 20.0, "agl": 0.0, "landing_state": "LANDED", "arming_state": "DISARMED"},
     ]
     rep_no_gps = flights.build_report("gps_none_drone1", "drone1", 0.0, 20.0, s_no_gps, [], version=_VER)
@@ -1082,8 +1164,8 @@ def test_gps_fix_reports_unknown_and_worst_airborne():
 
     s_degraded = [
         _row(0.0, 0.0, "AUTO_TAKEOFF", land="ON_GROUND", gps="3D"),
-        _row(10.0, 20.0, "AUTO_LOITER", land="IN_AIR", gps="3D"),
-        _row(15.0, 20.0, "AUTO_LOITER", land="IN_AIR", gps="2D"),
+        _row(10.0, 20.0, "AUTO_LOITER", land="AIRBORNE", gps="3D"),
+        _row(15.0, 20.0, "AUTO_LOITER", land="AIRBORNE", gps="2D"),
         _row(25.0, 0.0, "AUTO_LAND", land="LANDED", armed="DISARMED", gps="3D"),
     ]
     rep_deg = flights.build_report("gps_deg_drone1", "drone1", 0.0, 25.0, s_degraded, [], version=_VER)
@@ -1141,7 +1223,7 @@ def test_bundle_uses_flight_time_manifest_and_flags_changed_manifest(tmp_path):
     store = flights.FlightStore(tmp_path)
     s = [
         {"t": 100.0, "agl": 0.0, "local_x": 0.0, "local_y": 0.0, "altitude": 250.0, "landing_state": "ON_GROUND", "arming_state": "ARMED", "gps_fix_type": "3D"},
-        {"t": 110.0, "agl": 20.0, "local_x": 0.0, "local_y": 0.0, "altitude": 270.0, "landing_state": "IN_AIR", "arming_state": "ARMED", "gps_fix_type": "3D"},
+        {"t": 110.0, "agl": 20.0, "local_x": 0.0, "local_y": 0.0, "altitude": 270.0, "landing_state": "AIRBORNE", "arming_state": "ARMED", "gps_fix_type": "3D"},
         {"t": 120.0, "agl": 0.0, "local_x": 0.0, "local_y": 0.0, "altitude": 250.0, "landing_state": "LANDED", "arming_state": "DISARMED", "gps_fix_type": "3D"},
     ]
     # 1. Flight-time manifest snapshotted in version -> bundle uses it over export-time manifest
@@ -1266,11 +1348,95 @@ def test_report_surfaces_onboard_spooler_integrity_flags(tmp_path):
     }
     rep = store.sync_onboard_flight("drone1", entry, onboard_samples=rows, version=dict(_VER))
     findings = rep["findings"]
-    assert any(f["severity"] == "WARNING" and "agl" in (f["title"] + " " + f["detail"]).lower() for f in findings)
+    assert any(f["severity"] == "WARNING" and "height above home" in (f["title"] + " " + f["detail"]).lower() for f in findings)
     assert any(f["severity"] == "WARNING" and "4" in (f["title"] + " " + f["detail"]) and "truncat" in (f["title"] + " " + f["detail"]).lower() for f in findings)
     assert any(f["severity"] == "WARNING" and "6.25" in (f["title"] + " " + f["detail"]) for f in findings)
     assert any(f["severity"] == "INFO" and "3" in (f["title"] + " " + f["detail"]) and "arming" in (f["title"] + " " + f["detail"]).lower() for f in findings)
     assert any(f["severity"] == "WARNING" and "not_stable" in (f["title"] + " " + f["detail"]) for f in findings)
+
+
+def test_pending_ulog_never_reports_ok_and_transitions_cleanly_to_ok(tmp_path):
+    import zipfile
+
+    store = flights.FlightStore(tmp_path / "pending_flights")
+    fid = "20261210-080000_drone1"
+    base_t = 1795700000.0
+    rows = [
+        _mk_stamped_row(base_t, 0.0, nav="AUTO_TAKEOFF"),
+        _mk_stamped_row(base_t + 10.0, 20.0, nav="AUTO_LOITER"),
+        _mk_stamped_row(base_t + 20.0, 0.0, nav="AUTO_LAND", armed="DISARMED"),
+    ]
+    # Live flight recorded at flight_time with NOMINAL baseline before onboard ULog status arrives
+    (store.dir / f"{fid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    live_rep = flights.build_report(fid, "drone1", base_t, base_t + 20.0, rows, [], version=dict(_VER))
+    assert live_rep["verdict"] == "NOMINAL"
+    (store.dir / f"{fid}.report.json").write_text(json.dumps(live_rep), encoding="utf-8")
+
+    entry_pending = {
+        "id": fid,
+        "start_time": base_t,
+        "end_time": base_t + 20.0,
+        "samples_count": len(rows),
+        "complete": True,
+        "px4_ulog_file": None,
+        "px4_ulog_sha256": None,
+        "px4_ulog_bytes": 65536,
+        "px4_ulog_status": "pending",
+        "px4_log_id": 4,
+        "px4_log_mtime_utc": "2026-12-10T08:00:21Z",
+    }
+    assert store.needs_onboard_sync("drone1", entry_pending) == (True, False, fid)
+    rep_p = store.sync_onboard_flight("drone1", entry_pending, onboard_samples=rows)
+    assert rep_p["verdict"] == "WARNING"
+    assert rep_p["recording"]["px4_ulog_status"] == "pending"
+    assert rep_p["recording"]["px4_ulog_sha256"] is None
+    assert rep_p["recording"]["px4_ulog_bytes"] == 65536
+    warn_f = next(f for f in rep_p["findings"] if f.get("code") == "px4_ulog_status_warning")
+    assert warn_f["severity"] == "WARNING"
+    assert "log hash pending" in warn_f["title"].lower()
+    assert "65536" in warn_f["title"]
+
+    # SUMMARY.md in bundle while pending clearly says log hash pending
+    z_p = zipfile.ZipFile(io.BytesIO(flights.build_bundle(store, fid, {"release": "dev", "px4_firmware_version": "1.15.4", "px4_params": {"NAV_DLL_ACT": 2}})))
+    assert "log hash pending on the drone" in z_p.read(f"{fid}/SUMMARY.md").decode()
+
+    # Metadata-only progress update triggers sync and updates px4_ulog_bytes
+    entry_prog = {**entry_pending, "px4_ulog_bytes": 131072}
+    assert store.needs_onboard_sync("drone1", entry_prog) == (False, True, fid)
+    rep_prog = store.sync_onboard_flight("drone1", entry_prog, onboard_samples=None)
+    assert rep_prog["recording"]["px4_ulog_bytes"] == 131072
+
+    # Transition to ok with timing and simulation crosscheck fields clears warning
+    final_sha = "cd" * 32
+    entry_ok = {
+        **entry_pending,
+        "px4_ulog_sha256": final_sha,
+        "px4_ulog_size": 262144,
+        "px4_ulog_bytes": 262144,
+        "px4_ulog_status": "ok",
+        "px4_ulog_download_s": 4.25,
+        "px4_ulog_rate_Bps": 61680.9,
+        "px4_ulog_crosscheck": "match",
+    }
+    assert store.needs_onboard_sync("drone1", entry_ok) == (False, True, fid)
+    rep_ok = store.sync_onboard_flight("drone1", entry_ok, onboard_samples=None)
+    assert rep_ok["verdict"] == "NOMINAL"
+    assert not any(f.get("code") == "px4_ulog_status_warning" for f in rep_ok["findings"])
+    assert rep_ok["recording"]["px4_ulog_sha256"] == final_sha
+    assert rep_ok["recording"]["px4_ulog_download_s"] == 4.25
+    assert rep_ok["recording"]["px4_ulog_rate_Bps"] == 61680.9
+    assert rep_ok["recording"]["px4_ulog_crosscheck"] == "match"
+    csv_meta = flights.parse_csv_metadata(store.get_csv(fid))
+    assert csv_meta["px4_ulog_bytes"] == 262144
+    assert csv_meta["px4_ulog_download_s"] == 4.25
+    assert csv_meta["px4_ulog_rate_Bps"] == 61680.9
+    assert csv_meta["px4_ulog_crosscheck"] == "match"
+
+    # Defensive check: status='ok' without a SHA-256 is never treated as ok
+    rep_bad_ok = flights.build_report("no_sha_drone1", "drone1", base_t, base_t + 20.0, rows, [],
+                                      version=dict(_VER), recording={"px4_ulog_status": "ok", "px4_ulog_sha256": None})
+    assert rep_bad_ok["verdict"] == "WARNING"
+    assert any(f.get("code") == "px4_ulog_status_warning" for f in rep_bad_ok["findings"])
 
 
 def test_geofence_breach_auto_land_is_handled_not_critical():
@@ -1303,7 +1469,7 @@ def test_latlon_rally_distance_and_mismatched_local_ulog_excluded(tmp_path):
     }
     s_gps = [
         {"t": 0.0, "agl": 0.0, "latitude": 47.0, "longitude": 8.0, "altitude": 400.0, "nav_state": "AUTO_TAKEOFF", "landing_state": "ON_GROUND", "arming_state": "ARMED", "gps_fix_type": "3D", "global_position_valid": True},
-        {"t": 20.0, "agl": 30.0, "latitude": 47.0002, "longitude": 8.0, "altitude": 430.0, "nav_state": "AUTO_RTL", "landing_state": "IN_AIR", "arming_state": "ARMED", "gps_fix_type": "3D", "global_position_valid": True},
+        {"t": 20.0, "agl": 30.0, "latitude": 47.0002, "longitude": 8.0, "altitude": 430.0, "nav_state": "AUTO_RTL", "landing_state": "AIRBORNE", "arming_state": "ARMED", "gps_fix_type": "3D", "global_position_valid": True},
         {"t": 40.0, "agl": 0.1, "latitude": 47.0002695, "longitude": 8.0, "altitude": 402.0, "nav_state": "AUTO_RTL", "landing_state": "LANDED", "arming_state": "DISARMED", "gps_fix_type": "3D", "global_position_valid": True},
     ]
     rep_gps = flights.build_report("gps_rp_drone1", "drone1", 0.0, 40.0, s_gps, [], version=ver_gps_rp)
@@ -1366,3 +1532,307 @@ def test_zero_sample_orphan_flight_syncs_and_builds_report(tmp_path):
     assert store.needs_onboard_sync("drone1", entry) == (False, False, fid)
     assert store.get_csv(fid) is not None
     assert flights.build_bundle(store, fid, manifest={"release": "r1"}) is not None
+
+
+def test_onboard_height_above_home_samples_report_like_old_agl_samples(tmp_path):
+    """The onboard recorder now spools height_above_home (null while PX4 Home is unknown) and meta.home; old
+    flights spooled agl. Both report the same heights."""
+    t0 = 1795200000.0
+    old = [_row(t0 + i, h, nav, land="ON_GROUND" if h == 0.0 else "AIRBORNE", armed="DISARMED" if i == 30 else "ARMED")
+           for i, (h, nav) in enumerate([(0.0, "AUTO_TAKEOFF")] + [(15.0, "AUTO_LOITER")] * 29 + [(0.0, "AUTO_LAND")])]
+    new = [{**{k: v for k, v in r.items() if k != "agl"}, "height_above_home": r["agl"]} for r in old]
+    rep_old = flights.build_report("old_drone1", "drone1", t0, t0 + 30, old, [], version=_VER)
+    rep_new = flights.build_report("new_drone1", "drone1", t0, t0 + 30, new, [], version=_VER)
+    assert rep_new["altitude"] == rep_old["altitude"] and rep_new["altitude"]["reported_max_agl_m"] == 15.0
+    assert rep_new["series"] == rep_old["series"]
+    assert rep_new["findings"] == rep_old["findings"] and rep_new["verdict"] == rep_old["verdict"]
+
+    # Home valid only from the 3rd sample on (home_unknown false, meta.home filled later); an in-flight Home
+    # update recorded onboard shows up in the flight's events
+    store = flights.FlightStore(tmp_path / "flights")
+    late = [dict(r, height_above_home=None) if i < 2 else r for i, r in enumerate(new)]
+    home = {"lat": 47.0, "lon": 8.0, "alt_amsl": 400.0, "x": 0.0, "y": 0.0, "z": -2.0, "update_count": 3}
+    ev = {"time": "2026-11-20T06:00:12Z", "t": t0 + 12.0, "operator": "onboard", "drone": "drone1",
+          "command": "home_changed", "ok": True, "message": "PX4 Home updated in flight (update 3 -> 4, moved 0.0 m)",
+          "args": dict(home, update_count=4, prev_update_count=3, moved_m=0.0), "source": "onboard"}
+    entry = {"id": "20261120-070000_drone1", "start_time": t0, "end_time": t0 + 30, "home": home,
+             "home_z": None, "home_unknown": False, "samples_count": len(late), "complete": True,
+             "events_count": 1, "events": [ev]}
+    rep = store.sync_onboard_flight("drone1", entry, onboard_samples=late)
+    assert rep["recording"]["home_unknown"] is False
+    assert not any(f.get("code") == "onboard_home_unknown" for f in rep["findings"])
+    assert rep["altitude"]["reported_max_agl_m"] == 15.0
+    assert [p["agl"] for p in rep["series"][:3]] == [None, None, 15.0]
+    assert any(e.get("command") == "home_changed" for e in rep["events"])
+
+    # Home never valid: heights unknown and flagged
+    never = [dict(r, height_above_home=None) for r in new]
+    rep2 = store.sync_onboard_flight("drone1", {**entry, "id": "20261120-080000_drone1", "home": None,
+                                                "home_unknown": True, "events_count": 0, "events": []},
+                                     onboard_samples=never)
+    assert rep2["altitude"]["reported_max_agl_m"] is None
+    f = next(f for f in rep2["findings"] if f.get("code") == "onboard_home_unknown")
+    assert "PX4 Home was never valid" in f["detail"] and "AGL" not in f["detail"] + f["title"]
+
+
+def _ev(time_s, command, args, operator="drone_core", ok=True):
+    return {"time": time_s, "operator": operator, "drone": "drone1", "command": command, "args": args, "ok": ok}
+
+
+# drone1's DAA events from the SITL hover drill (fleet command log): DESCEND_HOLD at 14:25:58, warnings
+# every ~10 s while the episode lasted, CLEARED (recovery RTL) at 14:27:25. The report used to count the three
+# warnings after the trigger as unanswered.
+HOVER_DRILL_EVENTS = [
+    _ev("2026-12-11T14:25:38Z", "traffic_alert", {"icao": "~f00001", "callsign": "DAACHK", "tier": "caution",
+                                                    "alt_datum": "pressure", "range_m": 4499.9}, operator="traffic"),
+    _ev("2026-12-11T14:25:58Z", "traffic_avoidance_triggered", {
+        "icao": "f00001", "callsign": "DAACHK", "phase": "START", "action": "DESCEND_HOLD", "result": "accepted",
+        "alt_datum": "pressure", "prev_mode": "AUTO_LOITER", "range_m": 3306.3, "by": "drone_core"}),
+    _ev("2026-12-11T14:25:59Z", "traffic_alert", {"icao": "~f00001", "callsign": "DAACHK", "tier": "warning",
+                                                    "alt_datum": "pressure", "range_m": 3294.2}, operator="traffic"),
+    _ev("2026-12-11T14:26:25Z", "traffic_alert", {"icao": "~f00001", "callsign": "DAACHK", "tier": "warning",
+                                                    "alt_datum": "pressure", "range_m": 2013.9}, operator="traffic"),
+    _ev("2026-12-11T14:26:35Z", "traffic_alert", {"icao": "~f00001", "callsign": "DAACHK", "tier": "warning",
+                                                    "alt_datum": "pressure", "range_m": 1380.1}, operator="traffic"),
+    _ev("2026-12-11T14:26:46Z", "traffic_alert", {"icao": "~f00001", "callsign": "DAACHK", "tier": "warning",
+                                                    "alt_datum": "pressure", "range_m": 783.9}, operator="traffic"),
+    _ev("2026-12-11T14:27:25Z", "traffic_avoidance_cleared", {
+        "icao": "f00001", "callsign": "DAACHK", "phase": "CLEARED", "action": "RTL", "result": "no_ack",
+        "alt_datum": "unknown", "by": "drone_core"}, ok=False),
+]
+
+
+def test_warnings_during_an_active_avoidance_episode_are_answered():
+    d = flights.daa_summary(HOVER_DRILL_EVENTS)
+    assert d["warning_alerts"] == 4 and d["avoidance_triggered"] == 1
+    assert d["unanswered_warnings"] == 0 and d["recovered"] is True
+    assert [r["action"] for r in d["warning_responses"]] == ["DESCEND_HOLD"] * 4
+    assert [r["delay_s"] for r in d["warning_responses"]] == [0.0] * 4
+    assert [f["severity"] for f in flights.daa_findings(d) if f["code"] == "traffic_conflict_warning"] == ["INFO"]
+
+
+def test_episode_only_covers_its_own_aircraft_and_its_own_time():
+    other = _ev("2026-12-11T14:26:30Z", "traffic_alert", {"icao": "~a1b2c3", "tier": "warning",
+                                                          "alt_datum": "pressure", "range_m": 900.0}, operator="traffic")
+    after = _ev("2026-12-11T14:27:40Z", "traffic_alert", {"icao": "~f00001", "tier": "warning",
+                                                          "alt_datum": "pressure", "range_m": 700.0}, operator="traffic")
+    d = flights.daa_summary(HOVER_DRILL_EVENTS + [other, after])
+    by = {(r["icao"], r["time"]): r["answered"] for r in d["warning_responses"]}
+    assert by[("~a1b2c3", "2026-12-11T14:26:30Z")] is False   # a different aircraft: not covered
+    assert by[("~f00001", "2026-12-11T14:27:40Z")] is False   # after CLEARED and nothing new: unanswered
+    assert d["unanswered_warnings"] == 2
+
+
+def test_episode_without_cleared_event_lasts_to_the_end_of_the_flight():
+    evs = [e for e in HOVER_DRILL_EVENTS if e["command"] != "traffic_avoidance_cleared"]
+    assert flights.daa_summary(evs)["unanswered_warnings"] == 0
+
+
+def test_px4_link_ok_follows_companion_mavlink_freshness(monkeypatch):
+    """capabilities.px4_link_ok uses the pre-flight check's freshness (mavlink_rx_age_s), not drone_core's slower
+    copy, which stayed true through 7 s of MAVLink loss in SITL."""
+    import fleet as fleetmod
+    import preflight as preflightmod
+
+    clock = [1000.0]
+    monkeypatch.setattr(fleetmod.time, "monotonic", lambda: clock[0])
+    rf = fleetmod.RosFleet("127.0.0.1", 9090)
+    rf._on_caps("drone1", {"data": json.dumps({"px4_firmware_version": "1.15.4", "px4_link_ok": True,
+                                                "px4_link_age_s": None})})
+    assert rf.capabilities("drone1")["px4_link_ok"] is True  # no companion status yet: drone_core's value
+
+    rf._on_companion_status("drone1", {"data": json.dumps({"mavlink_rx_age_s": 0.3})})
+    caps = rf.capabilities("drone1")
+    assert caps["px4_link_ok"] is True and caps["px4_link_age_s"] == 0.3
+
+    # link lost: the spooler keeps reporting a growing age, or stops publishing (age extrapolated)
+    rf._on_companion_status("drone1", {"data": json.dumps({"mavlink_rx_age_s": preflightmod.MAVLINK_MAX_AGE_S + 0.2})})
+    caps = rf.capabilities("drone1")
+    assert caps["px4_link_ok"] is False and caps["px4_link_age_s"] == preflightmod.MAVLINK_MAX_AGE_S + 0.2
+    rf._on_companion_status("drone1", {"data": json.dumps({"mavlink_rx_age_s": 1.0})})
+    clock[0] += 7.0
+    caps = rf.capabilities("drone1")
+    assert caps["px4_link_ok"] is False and caps["px4_link_age_s"] == 8.0
+    rf._on_companion_status("drone1", {"data": json.dumps({"mavlink_rx_age_s": None})})  # no packets at all
+    caps = rf.capabilities("drone1")
+    assert caps["px4_link_ok"] is False and caps["px4_link_age_s"] is None
+
+
+def test_ulog_refusal_reason_reaches_the_report(tmp_path):
+    """The spooler refused a .ulg over its size cap; the reason must land in the report (px4_ulog_error), and an
+    index entry that gains the reason later must trigger a ULog-only re-sync."""
+    store = flights.FlightStore(tmp_path)
+    fid = "20261211-141210_drone1"
+    base_t = 1796998330.0
+    rows = [_mk_stamped_row(round(base_t + i * 0.25, 3), 0.0 if i in (0, 40) else 10.0,
+                            armed="DISARMED" if i == 40 else "ARMED") for i in range(41)]
+    reason = "MAVLink log 36 size 347205578 exceeds cap 268435456"
+    entry = {"id": fid, "start_time": rows[0]["t"], "end_time": rows[-1]["t"], "home_z": 0.0,
+             "samples_count": len(rows), "complete": True, "px4_ulog_status": "error", "px4_ulog_error": None}
+    rep = store.sync_onboard_flight("drone1", entry, onboard_samples=rows, events_fn=lambda d, t0, t1: [],
+                                    version=flights.build_version_stamp(caps={}, git_sha="cafebabe1234"))
+    assert rep["recording"]["px4_ulog_status"] == "error" and rep["recording"]["px4_ulog_error"] is None
+
+    entry = {**entry, "px4_ulog_error": reason}
+    assert store.needs_onboard_sync("drone1", entry) == (False, True, fid)
+    rep = store.sync_onboard_flight("drone1", entry, onboard_samples=None, events_fn=lambda d, t0, t1: [])
+    assert rep["recording"]["px4_ulog_error"] == reason
+    assert any(reason in (f.get("title", "") + f.get("detail", "")) for f in rep["findings"])
+    assert store.needs_onboard_sync("drone1", entry) == (False, False, fid)
+
+
+def test_onboard_sync_leaves_the_next_flight_alone_after_a_quick_rearm(tmp_path):
+    """A drone that re-arms 1 s after disarming: the sync of the finished flight must not take the new flight's open
+    record (that wrote one duplicate report of the old flight per sync tick and split the new flight)."""
+    import threading
+    import fleet as fleetmod
+
+    store = flights.FlightStore(tmp_path)
+    fid = "20261120-060000_drone1"
+    base_t = 1795154400.0
+    onboard_rows = [_mk_stamped_row(round(base_t + i * 0.25, 3), 0.0 if i in (0, 119) else 25.0,
+                                    armed="DISARMED" if i == 119 else "ARMED") for i in range(120)]
+    # The ground recorded the finished flight with a gap, so it still needs the onboard samples
+    cloud_rows = onboard_rows[:40] + onboard_rows[80:]
+    (tmp_path / f"{fid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in cloud_rows))
+    rep0 = flights.build_report(fid, "drone1", base_t, onboard_rows[-1]["t"], cloud_rows, [])
+    (tmp_path / f"{fid}.report.json").write_text(json.dumps(rep0))
+    entry = {"id": fid, "start_time": onboard_rows[0]["t"], "end_time": onboard_rows[-1]["t"], "home_z": 0.0,
+             "samples_count": len(onboard_rows), "complete": True}
+    next_rec = {"id": "20261120-060031_drone1", "path": str(tmp_path / "20261120-060031_drone1.jsonl"),
+                "start_t": onboard_rows[-1]["t"] + 1.0, "version": {}, "rows": []}
+
+    rf = fleetmod.RosFleet.__new__(fleetmod.RosFleet)
+    rf._lock = threading.Lock()
+    rf._stop = threading.Event()
+    rf._flight_store = store
+    rf._events_fn = lambda d, t0, t1: []
+    rf._flight_logs = {"drone1": next_rec}
+    rf._caps = {"drone1": {}}
+    rf._fence_status = {}
+    rf._fence_pushed_hash = {}
+    rf._onboard_flights_index = {"drone1": [entry]}
+    rf._needs_index_refresh = set()
+
+    class _DummyRos:
+        is_connected = True
+
+    rf._ros = _DummyRos()
+
+    def _fake_call(name, service, service_type, args=None):
+        off, lim = int(args["offset"]), int(args["limit"])
+        chunk = onboard_rows[off: off + lim]
+        return {"success": True, "metadata_json": json.dumps(entry), "samples_jsonl": [json.dumps(r) for r in chunk],
+                "has_more": off + len(chunk) < len(onboard_rows)}
+
+    rf.call = _fake_call
+    rf._sync_onboard_flights_once()
+    rf._sync_onboard_flights_once()
+
+    assert rf._flight_logs.get("drone1") is next_rec          # the new flight keeps recording
+    assert [r["id"] for r in store.list_reports(drone="drone1")] == [fid]
+    rep = store.get_report(fid)
+    assert rep["samples_count"] == 120 and rep["recording"]["onboard_backfilled"] is True
+
+
+def _dia_rows(t_disarm, h, reason, latch_lag=False, vacc=1.78):
+    """Flight that ends with PX4 disarming in the air, modeled on the 2026-12-11 sitl2 runs (J e-stop: drone2
+    COMMAND_EXTERNAL at 9.86 m; D2 forced disarm: drone3 COMMAND_INTERNAL at 19.55 m). The stored recordings predate
+    disarmed_in_air on samples, so these rows are synthetic. After the disarm the vehicle falls; its AMSL estimate
+    then reads like a +h m "ground drift", which is what the old reports headlined."""
+    base = 246.5
+    rows = [
+        {**_row(0.0, 0.0, "AUTO_TAKEOFF", land="ON_GROUND"), "altitude": base},
+        {**_row(5.0, h * 0.5, "AUTO_TAKEOFF"), "altitude": base + h * 0.5},
+        {**_row(t_disarm - 0.2, h - 0.02, "AUTO_LOITER"), "altitude": base + h - 0.02},
+        {**_row(t_disarm, h, "AUTO_LOITER", land="LANDED", armed="DISARMED"), "altitude": base + h,
+         "disarmed_in_air": not latch_lag, "last_disarm_reason": reason},
+        {**_row(t_disarm + 0.2, h - 0.2, "AUTO_LOITER", land="LANDED", armed="DISARMED"), "altitude": base + h - 0.2,
+         "disarmed_in_air": True, "last_disarm_reason": reason},
+        {**_row(t_disarm + 1.5, h * 0.4, "AUTO_LOITER", land="LANDED", armed="DISARMED"), "altitude": base + h * 0.4,
+         "disarmed_in_air": True, "last_disarm_reason": reason},
+    ]
+    for r in rows:
+        r["gps_accuracy_vertical"] = vacc
+    return rows
+
+
+def test_forced_disarm_in_air_headlines_critical_finding_not_amsl_drift():
+    # D2: `commander disarm -f` on drone3 at 19.3 m; an unanswered geofence breach is a second CRITICAL finding.
+    s = _dia_rows(36.5, 19.55, "COMMAND_INTERNAL")
+    s[1:1] = [_row(2.0, 5.0, "AUTO_LOITER", x=40.0, fs=["geofence_breached"])]
+    s[0]["altitude"] = 246.52
+    rep = flights.build_report("dia_d2_drone3", "drone3", 0.0, 36.5, s, [], version=_VER)
+    assert rep["verdict"] == "ANOMALY"
+    top = rep["findings"][0]
+    assert top["code"] == "disarmed_in_air" and top["severity"] == "CRITICAL"
+    assert rep["headline"] == top["title"]
+    assert "19.6 m above Home" in top["title"] and "T+36.5 s" in top["title"] and "COMMAND_INTERNAL" in top["title"]
+    assert top["height_above_home_m"] == 19.55 and top["t_rel_s"] == 36.5 and top["disarm_reason"] == "COMMAND_INTERNAL"
+    assert "UTC" in top["detail"]
+    assert any(f["severity"] == "CRITICAL" and f.get("code") == "geofence_breach_rtl" for f in rep["findings"][1:])
+    # The fall is not read as baro drift
+    assert not any("AMSL altitude reference drifted" in f["title"] for f in rep["findings"])
+    assert rep["altitude"]["amsl_drift_m"] is None and "disarmed in the air" in rep["altitude"]["amsl_drift_note"]
+
+
+def test_estop_disarm_in_air_time_is_the_disarm_edge_even_when_the_latch_lags():
+    # J: `droneos kill` on drone2 at 9.8 m (COMMAND_EXTERNAL); drone_core's latch shows up one sample after DISARMED.
+    s = _dia_rows(15.1, 9.86, "COMMAND_EXTERNAL", latch_lag=True)
+    rep = flights.build_report("dia_estop_drone2", "drone2", 0.0, 16.6, s, [], version=_VER)
+    top = rep["findings"][0]
+    assert top["code"] == "disarmed_in_air" and top["severity"] == "CRITICAL"
+    assert top["t_rel_s"] == 15.1 and top["height_above_home_m"] == 9.86
+    assert "COMMAND_EXTERNAL" in rep["headline"] and "9.9 m above Home" in rep["headline"]
+    assert not any("AMSL altitude reference drifted" in f["title"] for f in rep["findings"])
+
+
+def test_normal_landing_has_no_disarmed_in_air_finding():
+    s = [{**_row(0.0, 0.0, "AUTO_TAKEOFF", land="ON_GROUND"), "last_disarm_reason": "AUTO_DISARM_LAND"},
+         _row(10.0, 10.0, "AUTO_LOITER"),
+         {**_row(30.0, 0.0, "AUTO_LAND", land="LANDED", armed="DISARMED"), "disarmed_in_air": False,
+          "last_disarm_reason": "AUTO_DISARM_LAND"}]
+    rep = flights.build_report("dia_none_drone1", "drone1", 0.0, 30.0, s, [], version=_VER)
+    assert not any(f.get("code") == "disarmed_in_air" for f in rep["findings"])
+
+
+def _drift_rows(drift, vacc=1.78, cmd_peak=40.0):
+    rows = [
+        {**_row(0.0, 0.0, "AUTO_TAKEOFF", land="ON_GROUND"), "altitude": 247.82},
+        {**_row(30.0, cmd_peak, "AUTO_LOITER"), "altitude": 247.82 + cmd_peak},
+        {**_row(120.0, 0.0, "AUTO_LAND", x=0.3, land="LANDED", armed="DISARMED"), "altitude": 247.82 + drift},
+    ]
+    for r in rows:
+        r["gps_accuracy_vertical"] = vacc
+    return rows
+
+
+def test_amsl_drift_inside_gnss_height_noise_is_not_an_anomaly():
+    # sitl2 I 'below' drill: -1.80 m between arm and disarm with PX4 SITL's GNSS vacc 1.78 m (SensorGpsSim.cpp:138).
+    evs = [{"command": "takeoff", "operator": "pilot1", "args": {"altitude": 40.0}}]
+    rep = flights.build_report("drift_below_drone2", "drone2", 0.0, 120.0, _drift_rows(-1.80), evs, version=_VER)
+    assert rep["altitude"]["amsl_drift_m"] == -1.8
+    assert rep["verdict"] != "ANOMALY"
+    assert rep["altitude"]["amsl_drift_sigma_m"] == 2.52           # sqrt(1.78^2 + 1.78^2)
+    assert not any("AMSL altitude reference drifted" in f["title"] for f in rep["findings"])
+    # GNSS noise is not evidence of a climb: no drift-inflated overshoot either
+    assert rep["altitude"]["effective_peak_agl_m"] == 40.0 and rep["altitude"]["overshoot_m"] == 0.0
+    assert not any("overshoot" in f["title"].lower() for f in rep["findings"])
+
+
+def test_amsl_drift_beyond_gnss_height_noise_still_flagged():
+    evs = [{"command": "takeoff", "operator": "pilot1", "args": {"altitude": 40.0}}]
+    # 2 sigma = 5.03 m, 3 sigma = 7.55 m with vacc 1.78 m
+    rep_w = flights.build_report("drift_w_drone2", "drone2", 0.0, 120.0, _drift_rows(-6.0), evs, version=_VER)
+    f_w = next(f for f in rep_w["findings"] if "AMSL altitude reference drifted" in f["title"])
+    assert f_w["severity"] == "WARNING" and rep_w["verdict"] == "ANOMALY"
+    assert rep_w["altitude"]["effective_peak_agl_m"] == 46.0
+    rep_c = flights.build_report("drift_c_drone2", "drone2", 0.0, 120.0, _drift_rows(+8.0), evs, version=_VER)
+    f_c = next(f for f in rep_c["findings"] if "AMSL altitude reference drifted" in f["title"])
+    assert f_c["severity"] == "CRITICAL" and rep_c["verdict"] == "ANOMALY"
+    # A receiver claiming 0.3 m vacc: EKF2 floors the GNSS height noise at 1.5 * EKF2_GPS_P_NOISE (0.75 m), so the
+    # same -1.80 m is 1.7 sigma (not flagged) and -2.5 m is beyond 2 sigma (1.06 m * 2 = 2.12 m).
+    assert not any("AMSL" in f["title"] for f in flights.build_report(
+        "drift_rtk_ok", "drone2", 0.0, 120.0, _drift_rows(-1.8, vacc=0.3), evs, version=_VER)["findings"])
+    assert any("AMSL" in f["title"] for f in flights.build_report(
+        "drift_rtk_bad", "drone2", 0.0, 120.0, _drift_rows(-2.5, vacc=0.3), evs, version=_VER)["findings"])

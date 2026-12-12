@@ -1,22 +1,44 @@
 # PX4 external mode "PATROL" (drone_patrol, px4-ros2-interface-lib 1.4.0), one process per drone.
 # Runs the binary already built into ../../install (build: colcon build --packages-select drone_interfaces
 # px4_ros2_cpp drone_patrol). No colcon here so the three containers never build the shared workspace concurrently.
-#   docker compose -f docker-compose.patrol.yml up -d
+# Stop order: patrol/landing (and drone_core) depend on micro_agent, so `docker compose -p dev stop` stops them first
+# and their px4_ros2 unregister reaches PX4 before the agent goes. A plain `docker stop` of every container ignores
+# depends_on. Overlay on docker-compose.dev.yml, which defines micro_agent:
+#   docker compose -p dev -f docker-compose.dev.yml -f docker-compose.patrol.yml up -d patrol patrol2 patrol3
+# Clean stop (docker stop -> exit 0 well inside the 10 s timeout): every ROS service has `init: true` and its command
+# ends by exec-ing the node itself, never `ros2 run` (that Python wrapper ignores SIGTERM as PID 1 and doesn't pass it
+# on, so Docker SIGKILLs after 10 s: exit 137). `ros2 launch` stops cleanly only on SIGINT (stop_signal), and
+# MicroXRCEAgent has no signal handler at all, so it runs under a shell that turns SIGTERM into a clean exit.
+# Checked by scripts/ci/test_compose_invariants.py.
+# The one DDS transport profile (config/dds/fastdds_localhost.xml): UDPv4 on 127.0.0.1 only, no shared memory.
+# Long-syntax bind so a missing file stops the service instead of falling back to Fast DDS's default transports.
+x-dds-profile: &dds_profile
+  type: bind
+  source: ../../config/dds/fastdds_localhost.xml
+  target: /etc/droneos/fastdds_localhost.xml
+  read_only: true
+  bind:
+    create_host_path: false
+
 services:
   patrol:
     image: dev-drone_core:latest
     container_name: patrol_node
     network_mode: "host"
+    ipc: "host"
     restart: unless-stopped
+    init: true
     volumes:
+      - *dds_profile
       - ../../src:/root/ws_droneOS/src
       - ../../build:/root/ws_droneOS/build
       - ../../install:/root/ws_droneOS/install
-      - ../../config/fastdds/fastdds_config_dev_simple.xml:/root/ws_droneOS/fastdds_config.xml
     environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
       - ROS_DOMAIN_ID=0
-      - FASTRTPS_DEFAULT_PROFILES_FILE=/root/ws_droneOS/fastdds_config.xml
+    depends_on:
+      - micro_agent
     command:
       - bash
       - -c
@@ -24,7 +46,8 @@ services:
         . /opt/ros/humble/setup.bash
         cd /root/ws_droneOS
         . install/setup.bash
-        exec ros2 run drone_patrol patrol_node --ros-args \
+        exec install/drone_patrol/lib/drone_patrol/patrol_node --ros-args \
+          --log-level ${ROS_LOG_LEVEL:-info} \
           -r __node:=drone1_patrol \
           -p drone_name:=drone1 \
           -p px4_namespace:=/fmu/
@@ -33,16 +56,20 @@ services:
     image: dev-drone_core:latest
     container_name: patrol_node2
     network_mode: "host"
+    ipc: "host"
     restart: unless-stopped
+    init: true
     volumes:
+      - *dds_profile
       - ../../src:/root/ws_droneOS/src
       - ../../build:/root/ws_droneOS/build
       - ../../install:/root/ws_droneOS/install
-      - ../../config/fastdds/fastdds_config_dev_simple.xml:/root/ws_droneOS/fastdds_config.xml
     environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
       - ROS_DOMAIN_ID=0
-      - FASTRTPS_DEFAULT_PROFILES_FILE=/root/ws_droneOS/fastdds_config.xml
+    depends_on:
+      - micro_agent
     command:
       - bash
       - -c
@@ -50,7 +77,8 @@ services:
         . /opt/ros/humble/setup.bash
         cd /root/ws_droneOS
         . install/setup.bash
-        exec ros2 run drone_patrol patrol_node --ros-args \
+        exec install/drone_patrol/lib/drone_patrol/patrol_node --ros-args \
+          --log-level ${ROS_LOG_LEVEL:-info} \
           -r __node:=drone2_patrol \
           -p drone_name:=drone2 \
           -p px4_namespace:=/px4_1/fmu/
@@ -59,16 +87,20 @@ services:
     image: dev-drone_core:latest
     container_name: patrol_node3
     network_mode: "host"
+    ipc: "host"
     restart: unless-stopped
+    init: true
     volumes:
+      - *dds_profile
       - ../../src:/root/ws_droneOS/src
       - ../../build:/root/ws_droneOS/build
       - ../../install:/root/ws_droneOS/install
-      - ../../config/fastdds/fastdds_config_dev_simple.xml:/root/ws_droneOS/fastdds_config.xml
     environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
       - ROS_DOMAIN_ID=0
-      - FASTRTPS_DEFAULT_PROFILES_FILE=/root/ws_droneOS/fastdds_config.xml
+    depends_on:
+      - micro_agent
     command:
       - bash
       - -c
@@ -76,7 +108,8 @@ services:
         . /opt/ros/humble/setup.bash
         cd /root/ws_droneOS
         . install/setup.bash
-        exec ros2 run drone_patrol patrol_node --ros-args \
+        exec install/drone_patrol/lib/drone_patrol/patrol_node --ros-args \
+          --log-level ${ROS_LOG_LEVEL:-info} \
           -r __node:=drone3_patrol \
           -p drone_name:=drone3 \
           -p px4_namespace:=/px4_2/fmu/

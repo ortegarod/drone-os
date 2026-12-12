@@ -23,7 +23,16 @@ The frontend runs as a Docker container:
 docker compose -f docker/dev/docker-compose.dev.yml up -d frontend
 ```
 
-Access at `http://<server-ip>:3000`
+Access at `http://<server-ip>:3000`. Every address operators use must be listed in `DRONEOS_WEB_ORIGINS` (comma-separated origins, e.g. `http://cc.example.ts.net:3000`); any other address gets `421` with a message saying so.
+
+## Login and security
+
+- The browser never keeps an operator key. The key is entered once (or, on a trusted dev box, auto-login uses a pilot or viewer account; never an admin), checked with the fleet API, and kept by the web server; the page gets an `HttpOnly` session cookie. Sessions end 2 h after the last activity, 12 h after login, on logout, or as soon as the key is revoked. With `DRONEOS_WEB_SESSIONS` set they survive a web-server restart.
+- Writes and WebSocket connections must come from one of the `DRONEOS_WEB_ORIGINS`, and the app can't be framed by other sites.
+- Plugin UIs run in sandboxed frames and can only make the calls their plugin needs; plugin pages such as reports open sandboxed.
+- Details and settings: `web_interface/README.md`.
+
+**Known limitation:** rosbridge on the drone or sim host has no authentication. Anyone who can reach its port can command `drone_core` directly, bypassing the fleet API's operators and roles, so keep it reachable only from the command-center host.
 
 ## Dependencies
 

@@ -18,6 +18,16 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/PatrolPoint.msg"
   "msg/PatrolPlan.msg"
   "msg/PatrolStatus.msg"
+  "msg/TrafficReport.msg"
+  "msg/TrafficFeed.msg"
+  "msg/TrafficConflict.msg"
+  "msg/TrafficStatus.msg"
+  "msg/TrafficAvoidance.msg"
+  "msg/GeoPolygon.msg"
+  "msg/LandingPad.msg"
+  "msg/LandingPads.msg"
+  "msg/LzAssessment.msg"
+  "msg/LzStatus.msg"
   "srv/SetPosition.srv"
   "srv/GetState.srv"
   "srv/UploadMission.srv"
@@ -28,6 +38,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/GotoLocation.srv"
   "srv/Orbit.srv"
   "srv/GetOnboardFlight.srv"
+  "srv/LzCommand.srv"
   DEPENDENCIES std_msgs builtin_interfaces
   # Add other .msg/.srv files here if needed
 )

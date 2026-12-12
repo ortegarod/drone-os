@@ -13,8 +13,8 @@ export interface Job {
   links: Record<string, string>; args: Record<string, any>;
 }
 
-/** Something a job draws on the map, in meters north/east of the selected drone's home. */
-/** Position: north/east meters from home, or lat/lon (e.g. where a photo was actually taken). */
+/** Something a job draws on the map, in meters north/east of the selected drone's PX4 Home. */
+/** Position: north/east meters from PX4 Home, or lat/lon (e.g. where a photo was actually taken). */
 type At = { north?: number; east?: number; lat?: number; lon?: number };
 export type Shape = { id?: string; color?: string; label?: string } & (
   | ({ type: 'circle'; radius: number } & At)
@@ -48,7 +48,7 @@ export interface AppCtx {
   job: Job | null;
   /** The shared map: ask for a click, or draw shapes (with handlers for clicks/edits). */
   map: {
-    /** Ask the operator to click a point on the map; resolves with it (meters from the drone's home), or null if cancelled. */
+    /** Ask the operator to click a point on the map; resolves with it (meters from the drone's PX4 Home), or null if cancelled. */
     pick: (prompt: string) => Promise<{ north: number; east: number } | null>;
     /** Draw shapes from the screen that's open (replaces what it drew before; [] clears). */
     draw: (shapes: Shape[], handlers?: MapHandlers) => void;
@@ -70,8 +70,10 @@ export interface JobType {
   Report?: React.FC<{ ctx: AppCtx; job: Job }>;
   /** Shapes to show on the map while the drone is doing this job (any tab). Pure, no hooks. */
   overlay?: (ctx: AppCtx) => Shape[];
+  /** Plugin UIs (sandbox.tsx): mounted while the drone is on this job; reports overlay(ctx) as it changes. */
+  Background?: React.FC<{ ctx: AppCtx; onOverlay: (shapes: Shape[]) => void }>;
 }
 export type DroneApp = JobType;
 
-// Built-in job UIs: none. Every plugin ships its own (see external.ts): Patrol, Dispatch, Inspect...
+// Built-in job UIs: none. Every plugin ships its own (see sandbox.tsx): Patrol, Dispatch, Inspect...
 export const JOBS: JobType[] = [];

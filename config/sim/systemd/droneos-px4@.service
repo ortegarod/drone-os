@@ -4,6 +4,10 @@ Description=DroneOS sim PX4 SITL (%i)
 
 [Service]
 ExecStart=@SIM_DIR@/scripts/run.sh px4 %i
+# DroneOS PX4 parameter baseline on every start (journalctl --user -t @PREFIX@-px4-baseline@%i); "-": PX4 keeps
+# running if it fails
+ExecStartPost=-@SIM_DIR@/scripts/run.sh px4-baseline %i
+TimeoutStartSec=180
 Restart=on-failure
 RestartSec=10
 StandardOutput=null

@@ -178,6 +178,7 @@ std::string DroneAgent::command_name(uint32_t c)
         case VC::VEHICLE_CMD_NAV_LAND: return "NAV_LAND";
         case VC::VEHICLE_CMD_NAV_RETURN_TO_LAUNCH: return "NAV_RETURN_TO_LAUNCH";
         case VC::VEHICLE_CMD_DO_SET_MODE: return "DO_SET_MODE";
+        case VC::VEHICLE_CMD_DO_CHANGE_ALTITUDE: return "DO_CHANGE_ALTITUDE";
         case VC::VEHICLE_CMD_DO_REPOSITION: return "DO_REPOSITION";
         case VC::VEHICLE_CMD_DO_ORBIT: return "DO_ORBIT";
         case VC::VEHICLE_CMD_DO_FLIGHTTERMINATION: return "DO_FLIGHTTERMINATION";

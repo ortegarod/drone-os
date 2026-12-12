@@ -58,6 +58,16 @@ _FAILSAFE_MODES = ("AUTO_RTL", "AUTO_LAND", "AUTO_DESCEND")
 CEILING_MARGIN_M = 5.0      # headroom below fence ceiling (matches fleet_api/geofence.py RTL_CEILING_MARGIN_M)
 MIN_NO_FLOOR_ALT_M = 2.0    # minimum operating altitude when no fence cruise floor is configured
 DEFAULT_ALT_CAP_M = 40.0    # preferred default operating altitude before clamping into [min, max]
+# DroneOS's own absolute height bound above Home (the fleet API refuses higher), not a PX4 value. The ceiling is
+# the lowest of this, live PX4 GF_MAX_VER_DIST, its release pin and the fence's.
+DRONEOS_MAX_HEIGHT_M = 120.0
+
+
+def _positive(v):
+    """v as a float if it is a finite number > 0 (a PX4 GF_* limit that is set), else None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+        return None
+    return float(v)
 
 
 def altitude_band(fence, default_cap=DEFAULT_ALT_CAP_M):
@@ -70,7 +80,7 @@ def altitude_band(fence, default_cap=DEFAULT_ALT_CAP_M):
     ceil_raw = fa.get("max_altitude_m")
     if ceil_raw is None:
         ceil_raw = f.get("max_altitude_m") if f.get("max_altitude_m") is not None else f.get("max_altitude")
-    ceil_m = float(ceil_raw) if ceil_raw is not None else 120.0
+    ceil_m = float(ceil_raw) if ceil_raw is not None else DRONEOS_MAX_HEIGHT_M
     max_m = round(ceil_m - CEILING_MARGIN_M, 2)
     if min_m > max_m:
         raise ValueError(
@@ -373,16 +383,20 @@ class Job:
             self.sleep(every)
 
     def climb(self, altitude, timeout=120):
-        """Take off (or climb) to `altitude` m above home and wait until it's there. Reach cruise
-        altitude before moving sideways so obstacles stay below the flight path (no obstacle sensors)."""
+        """Take off (or climb) to `altitude` m above PX4 Home and wait until it's there. Reach cruise
+        altitude before moving sideways so obstacles stay below the flight path (no obstacle sensors).
+        The height is unknown (None) while PX4 Home is unknown: that never counts as reached."""
         s = self.state()
         self.drone._require_not_failsafe()
-        if s["armed"] and (s["position"]["altitude"] or 0) >= altitude - 5:
+        h = s["position"]["altitude"]
+        if s["armed"] and h is not None and h >= altitude - 5:
             return s
         self.event(self.drone._cmd("takeoff", altitude=altitude))
-        s = self.wait_until(lambda s: (s["position"]["altitude"] or 0) >= altitude - 2, timeout)
+        s = self.wait_until(lambda s: s["position"]["altitude"] is not None
+                            and s["position"]["altitude"] >= altitude - 2, timeout)
         if s is None:
-            raise DroneError(f"didn't reach {altitude:g} m within {timeout:g} s")
+            raise DroneError(f"didn't reach {altitude:g} m above Home within {timeout:g} s"
+                             + (" (PX4 Home is not known)" if self.state()["position"]["altitude"] is None else ""))
         return s
 
     def home(self):
@@ -391,10 +405,11 @@ class Job:
         self.event(self.drone._cmd("return_home"))
 
     def fence(self):
-        """Where this drone may fly, in meters north/east of its home: {"inclusion": [[n, e], ...],
+        """Where this drone may fly, in meters north/east of its PX4 Home: {"inclusion": [[n, e], ...],
         "exclusions": [[[n, e], ...], ...], "max_altitude": m, "radius": m}. inclusion is the
-        property fence (None if no fence applies to this drone); radius is PX4's own limit around
-        home. Goto/orbit/takeoff outside these are refused, so plan inside them."""
+        property fence (None if no fence applies to this drone); radius / max_altitude are PX4's own
+        limits from and above Home (GF_MAX_HOR_DIST / GF_MAX_VER_DIST; None when the release doesn't pin
+        them). Goto/orbit/takeoff outside these are refused, so plan inside them."""
         s = self.state()
         g = self._c.request("GET", "/api/v1/geofence", timeout=5)
         px4 = (self._c.request("GET", "/api/v1/config", timeout=5) or {}).get("geofence") or {}
@@ -405,9 +420,11 @@ class Job:
             raise DroneError(f"cannot verify geofence: {g['error']}")
         if not f or not d_info.get("applies"):
             return out
-        gps, p = s["gps"], s["position"]
-        k = math.cos(math.radians(gps["lat"]))
-        home = (gps["lat"] - (p["north"] or 0) / _M_PER_DEG, gps["lon"] - (p["east"] or 0) / (_M_PER_DEG * k))
+        h = s.get("home") or {}
+        if not h.get("valid") or h.get("lat") is None or h.get("lon") is None:
+            raise DroneError("cannot place the geofence: PX4 Home is not known")
+        home = (h["lat"], h["lon"])
+        k = math.cos(math.radians(home[0]))
 
         def ne(poly):
             return [[round((a - home[0]) * _M_PER_DEG, 1), round((b - home[1]) * _M_PER_DEG * k, 1)] for a, b in poly]
@@ -425,7 +442,7 @@ class Job:
 
     def detections(self):
         """What the drone's object detector sees right now (~2 Hz): objects with `label`, `score`,
-        `confirmed` (seen in 3+ frames there) and `ground` ({north, east} from home, if known)."""
+        `confirmed` (seen in 3+ frames there) and `ground` ({north, east} from PX4 Home, if known)."""
         return ((self.state().get("detections") or {}).get("objects")) or []
 
     def clock(self):
@@ -469,8 +486,10 @@ class EventStream(threading.Thread):
 
     def __init__(self, job, fn, connect=None):
         super().__init__(daemon=True, name=f"events-{job.id}")
-        q = urllib.parse.urlencode({"token": job._c._token, "drone": job.drone.name})
+        q = urllib.parse.urlencode({"drone": job.drone.name})
         self.url = job._c.api.replace("https://", "wss://").replace("http://", "ws://") + "/api/v1/events?" + q
+        # The token goes in a header: a query string ends up in access logs.
+        self.headers = {"Authorization": f"Bearer {job._c._token}"}
         self.fn, self.stop, self._connect = fn, threading.Event(), connect
 
     def run(self):
@@ -479,7 +498,7 @@ class EventStream(threading.Thread):
             self._connect = connect
         while not self.stop.is_set():
             try:
-                with self._connect(self.url, open_timeout=5) as ws:
+                with self._connect(self.url, open_timeout=5, additional_headers=self.headers) as ws:
                     while not self.stop.is_set():
                         try:
                             e = json.loads(ws.recv(timeout=1))
@@ -578,7 +597,9 @@ class Plugin:
 
     def fence_for(self, drone):
         """Where `drone` may fly (metres north/east of Home) plus floor, ceiling and cylinder radius.
-        Raises ValueError (fail closed) if the geofence state cannot be fetched or verified."""
+        Ceiling and radius are the tightest of the drone's live PX4 limits (GF_MAX_VER_DIST / GF_MAX_HOR_DIST
+        from its state, when set), the release pins and the fence; the ceiling falls back to DroneOS's
+        DRONEOS_MAX_HEIGHT_M. Raises ValueError (fail closed) if the geofence state cannot be fetched or verified."""
         if not drone:
             raise ValueError("cannot verify geofence: missing drone name")
         try:
@@ -596,16 +617,25 @@ class Plugin:
             cfg = self.client.request("GET", "/api/v1/config", timeout=5)
         except Exception:
             cfg = None
-        px4 = (cfg if isinstance(cfg, dict) else {}).get("geofence") or {}
-        px4_max = px4.get("max_altitude_m")
-        px4_radius = px4.get("radius_m")
+        cfg = cfg if isinstance(cfg, dict) else {}
+        px4 = cfg.get("pinned") or cfg.get("geofence") or {}
+        try:
+            view = self.client.request("GET", f"/api/v1/drones/{drone}", timeout=5)
+        except Exception:
+            view = None
+        live = (view if isinstance(view, dict) else {}).get("limits") or {}
+        if not isinstance(live, dict):
+            live = {}
+        ceilings = [c for c in (_positive(live.get("gf_max_ver_dist")), _positive(px4.get("max_altitude_m")))
+                    if c is not None]
+        radii = [r for r in (_positive(live.get("gf_max_hor_dist")), _positive(px4.get("radius_m"))) if r is not None]
         out = {
             "applies": False,
             "inclusion": None,
             "exclusions": [],
             "min_cruise_altitude_m": 0.0,
-            "max_altitude_m": float(px4_max) if isinstance(px4_max, (int, float)) and not isinstance(px4_max, bool) else 120.0,
-            "radius": float(px4_radius) if isinstance(px4_radius, (int, float)) and not isinstance(px4_radius, bool) else None,
+            "max_altitude_m": min(ceilings + [DRONEOS_MAX_HEIGHT_M]),
+            "radius": min(radii) if radii else None,
         }
         if not (d_info or {}).get("applies"):
             return out
@@ -619,7 +649,7 @@ class Plugin:
         raw_ceil = fa.get("max_altitude_m")
         try:
             floor = 0.0 if f.get("min_cruise_altitude_m") is None else _convert(float, f["min_cruise_altitude_m"])
-            ceil_m = out["max_altitude_m"] if raw_ceil is None else _convert(float, raw_ceil)
+            ceil_m = out["max_altitude_m"] if raw_ceil is None else min(_convert(float, raw_ceil), out["max_altitude_m"])
             if isinstance(f.get("min_cruise_altitude_m"), bool) or isinstance(raw_ceil, bool):
                 raise ValueError("bool")
         except (TypeError, ValueError):

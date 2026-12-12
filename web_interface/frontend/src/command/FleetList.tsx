@@ -2,7 +2,7 @@
 import React from 'react';
 import type { FleetDrone } from '../api/fleet';
 import type { Job } from './apps/registry';
-import { PatrolStatus, patrolAt, patrolTotal, reasonText, statusOf } from './status';
+import { aboveHome, PatrolStatus, patrolAt, patrolTotal, reasonText, statusOf } from './status';
 import { homeOf, distance } from './geo';
 
 
@@ -40,8 +40,8 @@ function doing(d: FleetDrone | undefined, p: PatrolStatus | null | undefined, jo
   const mode = (d.mode || '').toUpperCase();
   const pre = job ? `${job.plugin[0].toUpperCase()}${job.plugin.slice(1)} job · ` : '';
   if (mode.includes('RTL') || mode.includes('RETURN')) return `${pre}Returning home${fromHome != null && fromHome > 3 ? ` · ${fromHome.toFixed(0)} m out` : ', descending'}`;
-  if (mode.includes('LAND')) return `Landing · ${fmt(d.position.altitude, 0)} m up`;
-  if (mode.includes('TAKEOFF')) return `${pre}Climbing · ${fmt(d.position.altitude, 0)} m`;
+  if (mode.includes('LAND')) return `Landing · ${aboveHome(d.position.altitude)}`;
+  if (mode.includes('TAKEOFF')) return `${pre}Climbing · ${aboveHome(d.position.altitude)}`;
   if (mode.includes('ORBIT')) return 'Circling a point';
   if (p?.running) return `Patrol: flying to point ${patrolAt(p)} of ${patrolTotal(p)}${togo}`;
   if (p?.paused) return `Patrol paused at point ${patrolAt(p)} of ${patrolTotal(p)}, holding`;
@@ -67,13 +67,13 @@ const FleetList: React.FC<Props> = ({ names, drones, selected, onSelect, patrols
           </div>
           <div className={`cc-drone-doing ${s.tone}`}>{doing(x, patrols[n], jobs[n])}</div>
           <div className="cc-drone-nums">
-            <div><label>Alt</label>{fmt(x?.position.altitude, 0)} m</div>
+            <div><label>Above Home</label>{x?.position.altitude != null ? `${fmt(x.position.altitude, 0)} m` : '—'}</div>
             <div><label>Speed</label>{air ? `${fmt(mv.speed, 1)} m/s` : '–'}</div>
             <div><label>Going</label>{air && mv.course != null
               ? <span><span className="cc-arrow" style={{ transform: `rotate(${mv.course}deg)` }}>↑</span> {compass(mv.course)}</span>
               : air && Math.abs(mv.climb) > 0.4 ? (mv.climb > 0 ? 'up' : 'down') : '–'}</div>
             <div><label>Battery</label>{fmt(x?.battery.percent)}%</div>
-            <div><label>From home</label>{fmt(fh, 0)} m</div>
+            <div><label>From Home</label>{fh != null ? `${fmt(fh, 0)} m` : '—'}</div>
             <div><label>Pilot</label>{x?.controller || '–'}</div>
           </div>
         </button>

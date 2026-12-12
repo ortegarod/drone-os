@@ -7,17 +7,32 @@
 //    owned mode is selected and the vehicle is armed (lib src/components/mode_executor.cpp:296-307).
 //    Airborne: straight to PATROL. Landed: takeoff (NAV_TAKEOFF, param7 AMSL: mode_executor.cpp:217-230) first.
 //    End: RTL / LAND item -> rtl()/land(); otherwise Hold. Leg timeout or other failure -> mission failed + Hold.
+//    The onboard landing-spot check (drone_landing) taking over that final Return is the patrol's success.
 //  - Topics: plan in (/<drone>/patrol/plan), status out (/<drone>/patrol/status, 5 Hz heartbeat).
+//  - PX4 drops a registration whose replies stop for ~1 s and tells nobody (drone_patrol/registration_watch.hpp).
+//    The node watches PATROL (failsafe_flags) and the DAA check (its own replies), reports a drop in PatrolStatus
+//    within 0.2 s, and registers everything again once PX4 says disarmed. Armed, it stays reported (drone_core and
+//    the fleet API alert on it; in BVLOS mode drone_core treats it like surveillance loss).
 #include <rclcpp/rclcpp.hpp>
+#include <px4_ros2/components/health_and_arming_checks.hpp>
 #include <px4_ros2/components/mode.hpp>
 #include <px4_ros2/components/mode_executor.hpp>
-#include <px4_ros2/components/wait_for_fmu.hpp>
 #include <px4_ros2/control/setpoint_types/goto.hpp>
 #include <px4_ros2/odometry/local_position.hpp>
 #include <px4_ros2/odometry/attitude.hpp>
-#include <px4_ros2/vehicle_state/vehicle_status.hpp>
+#include <px4_msgs/msg/arming_check_request.hpp>
+#include <px4_msgs/msg/estimator_status_flags.hpp>
+#include <px4_msgs/msg/failsafe_flags.hpp>
+#include <px4_msgs/msg/vehicle_status.hpp>
 #include <drone_interfaces/msg/patrol_plan.hpp>
 #include <drone_interfaces/msg/patrol_status.hpp>
+#include <drone_interfaces/msg/traffic_status.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
+#include "drone_patrol/patrol_rules.hpp"
+#include "drone_patrol/fmu_wait.hpp"
+#include "drone_patrol/graceful_stop.hpp"
+#include "drone_patrol/registration_watch.hpp"
 #include <Eigen/Core>
 #include <cmath>
 #include <functional>
@@ -141,12 +156,10 @@ public:
 private:
   void startLeg(const Eigen::Vector3f & pos, const Eigen::Vector3f & target, const rclcpp::Time & now)
   {
-    // Leg-timeout rule (computed once at leg start from full 3D leg length and cruise speed):
-    // expected = min(leg / cruise + 10, 300) s; timeout = max(expected, 5) * multiplier.
-    const float cruise = _p.plan.cruise_speed > 0.1f ? _p.plan.cruise_speed : 5.0f;
-    const float expected = std::min((target - pos).norm() / cruise + 10.0f, 300.0f);
-    const float mult = _p.plan.timeout_multiplier > 0.f ? _p.plan.timeout_multiplier : 2.0f;
-    _leg_timeout_s = std::max(expected, 5.0f) * mult;
+    // Leg timeout, computed once at leg start from the full 3D leg length and the speed PX4 will fly
+    // (drone_patrol::leg_timeout_s).
+    const float cruise = drone_patrol::flown_speed(_p.plan.cruise_speed, _p.plan.effective_cruise_speed);
+    _leg_timeout_s = drone_patrol::leg_timeout_s((target - pos).norm(), cruise, _p.plan.timeout_multiplier);
     _leg_start = now;
     _leg_started = true;
     _reached = false;
@@ -195,9 +208,14 @@ public:
   PatrolExecutor(rclcpp::Node & node, PatrolMode & mode, Progress & p, const std::string & prefix)
   : ModeExecutorBase(node, Settings{}, mode, prefix), _node(node), _p(p)
   {
-    // ModeExecutorBase is not a px4_ros2::Context; the owned mode is (lib mode.hpp:103), and its
-    // subscriptions stay live while the mode is inactive.
-    _status = std::make_shared<px4_ros2::VehicleStatus>(mode);
+    // PX4's land detector: estimator_status_flags.cs_in_air = !vehicle_land_detected.landed (EKF2.cpp:2547-2573),
+    // bridged by PX4 v1.15.4 (dds_topics.yaml:26); vehicle_land_detected itself is not.
+    _flags_sub = node.create_subscription<px4_msgs::msg::EstimatorStatusFlags>(
+      prefix + "fmu/out/estimator_status_flags", rclcpp::QoS(1).best_effort(),
+      [this](px4_msgs::msg::EstimatorStatusFlags::SharedPtr msg) {
+        _in_air = msg->cs_in_air;
+        _in_air_rx = std::chrono::steady_clock::now();
+      });
   }
 
   void onActivate() override
@@ -210,17 +228,14 @@ public:
       return hold();
     }
     _p.running = true;
-    // vehicle_land_detected is not bridged by PX4 v1.15 (not in uxrce_dds_client/dds_topics.yaml), so the lib's
-    // LandDetected never receives data. Use vehicle_status (dds_topics.yaml:71): takeoff_time is set on
-    // "Takeoff detected" and reset on disarm (Commander.cpp:2093-2098, 656). Fallback: drone_core's hint
-    // (takeoff_altitude_amsl is NaN when drone_core saw the vehicle airborne).
-    bool landed;
-    if (_status->lastValid(std::chrono::seconds(2))) {
-      landed = !(_status->armed() && _status->last().takeoff_time != 0);
-    } else {
-      landed = std::isfinite(_p.plan.takeoff_altitude_amsl);
+    const double in_air_age_s = _in_air_rx == std::chrono::steady_clock::time_point{} ? -1.0 :
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - _in_air_rx).count();
+    const bool take_off = drone_patrol::should_take_off(in_air_age_s, _in_air, _p.plan.takeoff_altitude_amsl);
+    if (in_air_age_s < 0.0 || in_air_age_s > drone_patrol::kLandedStaleS) {
+      RCLCPP_WARN(_node.get_logger(), "Executor: PX4 land detector input %s; using drone_core's plan (%s)",
+                  in_air_age_s < 0.0 ? "not received" : "stale", take_off ? "on the ground" : "in the air");
     }
-    if (landed) {
+    if (take_off) {
       if (!std::isfinite(_p.plan.takeoff_altitude_amsl)) {
         _p.fail("START from the ground without a takeoff altitude");
         return hold();
@@ -264,7 +279,15 @@ private:
     if (cmd == CMD_RTL) {
       _p.state = "RTL";
       rtl([this](px4_ros2::Result r) {
-          if (r != px4_ros2::Result::Success) {return;}
+          const bool deactivated = r == px4_ros2::Result::Deactivated;
+          if (!drone_patrol::final_return_completes_patrol(r == px4_ros2::Result::Success, deactivated)) {return;}
+          if (deactivated) {   // the landing-spot check (or the pilot) took over the Return: patrol done
+            _p.state = "DONE";
+            _p.reason = drone_patrol::kReturnHandedOver;
+            RCLCPP_INFO(_node.get_logger(), "Executor: %s", drone_patrol::kReturnHandedOver);
+            if (_p.changed) {_p.changed();}
+            return;
+          }
           waitUntilDisarmed([this](px4_ros2::Result) {_p.state = "DONE";});
         });
     } else if (cmd == CMD_LAND) {
@@ -295,7 +318,9 @@ private:
 
   rclcpp::Node & _node;
   Progress & _p;
-  std::shared_ptr<px4_ros2::VehicleStatus> _status;
+  rclcpp::Subscription<px4_msgs::msg::EstimatorStatusFlags>::SharedPtr _flags_sub;
+  bool _in_air{false};
+  std::chrono::steady_clock::time_point _in_air_rx{};
 };
 
 class PatrolNode : public rclcpp::Node
@@ -305,6 +330,7 @@ public:
   : Node("patrol")
   {
     _drone = declare_parameter<std::string>("drone_name", "drone1");
+    _bvlos_param = declare_parameter<bool>("bvlos_mode", false);
     std::string ns = declare_parameter<std::string>("px4_namespace", "/fmu/");   // same param as drone_core
     // lib topics are prefix + "fmu/..." (e.g. lib control/setpoint_types/direct_actuators.cpp:16)
     _prefix = ns.size() >= 4 && ns.compare(ns.size() - 4, 4, "fmu/") == 0 ? ns.substr(0, ns.size() - 4) : ns;
@@ -314,32 +340,142 @@ public:
     _plan_sub = create_subscription<PatrolPlan>("/" + _drone + "/patrol/plan",
         rclcpp::QoS(1).reliable().transient_local(),
         [this](PatrolPlan::SharedPtr msg) {onPlan(*msg);});
-    _status_timer = create_wall_timer(200ms, [this]() {publishStatus();});
+    _traffic_sub = create_subscription<drone_interfaces::msg::TrafficStatus>(
+        "/" + _drone + "/traffic/status", rclcpp::QoS(1).reliable(),
+        [this](drone_interfaces::msg::TrafficStatus::SharedPtr msg) {
+          _surveillance_ok = msg->surveillance_ok;
+          _surveillance_problem = msg->surveillance_problem;
+          _traffic_rx = std::chrono::steady_clock::now();
+        });
+    _caps_sub = create_subscription<std_msgs::msg::String>(
+        "/" + _drone + "/capabilities", rclcpp::QoS(1).reliable().transient_local(),
+        [this](std_msgs::msg::String::SharedPtr msg) {
+          int v = 0;
+          if (drone_patrol::extract_nav_traff_avoid(msg->data, v)) {
+            _nav_traff_avoid_known = true;
+            _nav_traff_avoid = v;
+          } else {
+            _nav_traff_avoid_known = false;
+          }
+        });
+    _bvlos_sub = create_subscription<std_msgs::msg::Bool>(
+        "/" + _drone + "/bvlos_mode", rclcpp::QoS(1).reliable().transient_local(),
+        [this](std_msgs::msg::Bool::SharedPtr msg) {_bvlos_topic = msg->data;});
+    const auto px4_qos = rclcpp::QoS(1).best_effort();
+    _request_sub = create_subscription<px4_msgs::msg::ArmingCheckRequest>(_prefix + "fmu/out/arming_check_request",
+        px4_qos, [this](px4_msgs::msg::ArmingCheckRequest::SharedPtr m) {_daa_watch.requestSeen(m->request_id, mono());});
+    _failsafe_sub = create_subscription<px4_msgs::msg::FailsafeFlags>(_prefix + "fmu/out/failsafe_flags", px4_qos,
+        [this](px4_msgs::msg::FailsafeFlags::SharedPtr m) {
+          if (_registered) {_mode_watch.px4Flag(drone_patrol::px4_mode_missing(m->mode_req_other, _mode->id()), mono());}
+        });
+    _vehicle_status_sub = create_subscription<px4_msgs::msg::VehicleStatus>(_prefix + "fmu/out/vehicle_status", px4_qos,
+        [this](px4_msgs::msg::VehicleStatus::SharedPtr m) {
+          _armed = m->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+          _vehicle_status_t = mono();
+        });
+    _status_timer = create_wall_timer(200ms, [this]() {watchRegistration(); publishStatus();});
     _register_timer = create_wall_timer(1s, [this]() {tryRegister();});
     RCLCPP_INFO(get_logger(), "[%s] drone_patrol up, PX4 topic prefix '%s'", _drone.c_str(), _prefix.c_str());
   }
 
 private:
+  static double mono()
+  {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  void checkDaaArming(px4_ros2::HealthAndArmingCheckReporter & reporter)
+  {
+    _daa_watch.replied();   // the lib publishes the reply right after this callback (health_and_arming_checks.cpp:42-47)
+    get_parameter("bvlos_mode", _bvlos_param);
+    const bool bvlos = _bvlos_topic || _bvlos_param;
+    const double age_s = _traffic_rx == std::chrono::steady_clock::time_point{} ? -1.0 :
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - _traffic_rx).count();
+    const std::string fail = drone_patrol::daa_arming_failure(
+      bvlos, _nav_traff_avoid_known, _nav_traff_avoid, age_s, _surveillance_ok, _surveillance_problem);
+    if (!fail.empty()) {
+      reporter.armingCheckFailureExt(
+        px4_ros2::events::ID("check_daa_health"),
+        px4_ros2::events::Log::Error,
+        fail.c_str());
+    }
+  }
+
   void tryRegister()
   {
     _register_timer->cancel();
-    if (!px4_ros2::waitForFMU(*this, 15s, _prefix)) {
+    if (!drone_patrol::wait_for_fmu_or_shutdown(*this, 15s, _prefix)) {
+      if (drone_patrol::stop_requested() || !rclcpp::ok()) {return;}   // stopping (fmu_wait.hpp)
       RCLCPP_WARN(get_logger(), "No FMU on prefix '%s' yet; retrying", _prefix.c_str());
       _register_timer->reset();
       return;
     }
     _mode = std::make_unique<PatrolMode>(*this, _p, _prefix);
     _executor = std::make_unique<PatrolExecutor>(*this, *_mode, _p, _prefix);
+    _daa_checks = std::make_unique<px4_ros2::HealthAndArmingChecks>(
+      *this, [this](px4_ros2::HealthAndArmingCheckReporter & r) {checkDaaArming(r);}, _prefix);
     _p.changed = [this]() {publishStatus();};
-    if (!_executor->doRegister()) {   // registers mode + executor (lib mode_executor.hpp doRegister)
+    if (!_executor->doRegister() || !_daa_checks->doRegister("DAA")) {
       RCLCPP_ERROR(get_logger(), "Registration with PX4 failed; retrying in 5 s");
+      _daa_checks.reset();
       _executor.reset();
       _mode.reset();
       _register_timer = create_wall_timer(5s, [this]() {tryRegister();});
       return;
     }
     _registered = true;
-    RCLCPP_INFO(get_logger(), "[%s] registered '%s' as nav_state %u", _drone.c_str(), kModeName, _mode->id());
+    _mode_watch.registered(mono());
+    _daa_watch.registered(mono());
+    _last_tick = mono();   // registering blocks this thread; that is not a stall
+    _drop_reported = false;
+    RCLCPP_INFO(get_logger(), "[%s] registered '%s' as nav_state %u + DAA arming check",
+                _drone.c_str(), kModeName, _mode->id());
+    publishStatus();
+  }
+
+  // PX4 may drop PATROL or the DAA check (registration_watch.hpp). Both are answered on this one thread, so PATROL's
+  // drop means the same misses hit the DAA check, which PX4 removes outright: count it lost too.
+  void watchRegistration()
+  {
+    const double t = mono();
+    const double gap = t - _last_tick;
+    _last_tick = t;
+    if (!_registered) {return;}
+    _daa_watch.ranAfter(gap);
+    if (_mode_watch.lost()) {
+      _daa_watch.markLost("DAA arming check dropped with the PATROL mode (" + _mode_watch.problem() + ")");
+    }
+    const bool lost = _mode_watch.lost() || _daa_watch.lost();
+    const double status_age = _vehicle_status_t < 0.0 ? -1.0 : mono() - _vehicle_status_t;
+    const auto action = drone_patrol::registration_action(lost, _armed, status_age);
+    if (action == drone_patrol::RegistrationAction::None) {return;}
+    const std::string why = registrationProblem();
+    if (!_drop_reported) {
+      _drop_reported = true;
+      RCLCPP_ERROR(get_logger(), "[%s] CRITICAL: %s%s", _drone.c_str(), why.c_str(),
+                   action == drone_patrol::RegistrationAction::Alert ? " (armed: registering again after disarm)" : "");
+      publishStatus();
+    }
+    if (action != drone_patrol::RegistrationAction::Reregister) {return;}
+    // Disarmed: unregister what is left, then register again after PX4 has handled that (kReregisterDelayS).
+    RCLCPP_WARN(get_logger(), "[%s] disarmed: registering PATROL and the DAA arming check again", _drone.c_str());
+    _registered = false;
+    _mode_watch.unregistered();
+    _daa_watch.unregistered();
+    _daa_checks.reset();
+    _executor.reset();
+    _mode.reset();
+    publishStatus();
+    _register_timer->cancel();
+    _register_timer = create_wall_timer(
+      std::chrono::milliseconds(static_cast<int>(drone_patrol::kReregisterDelayS * 1000.0)), [this]() {tryRegister();});
+  }
+
+  // The DAA check's problem first (it names PATROL's when that took it along): drone_core's BVLOS rule reads it.
+  std::string registrationProblem() const
+  {
+    const std::string d = _daa_watch.problem();
+    return d.empty() ? _mode_watch.problem() : d;
   }
 
   void onPlan(const PatrolPlan & plan)
@@ -366,7 +502,9 @@ private:
     PatrolStatus s;
     s.stamp = now();
     s.drone = _drone;
-    s.registered = _registered;
+    s.registered = _registered && _mode_watch.inForce();
+    s.daa_check_registered = _registered && _daa_watch.inForce();
+    s.registration_problem = registrationProblem();
     s.mode_name = kModeName;
     s.nav_state = _registered ? _mode->id() : 0;
     s.mission_id = _p.plan.mission_id;
@@ -385,17 +523,35 @@ private:
   std::string _drone, _prefix;
   Progress _p;
   bool _registered{false};
+  drone_patrol::RegistrationWatch _mode_watch{"PATROL mode"};
+  drone_patrol::RegistrationWatch _daa_watch{"DAA arming check"};
+  bool _drop_reported{false};
+  double _last_tick{0.0};
+  bool _armed{false};
+  double _vehicle_status_t{-1.0};
+  bool _bvlos_param{false}, _bvlos_topic{false};
+  bool _nav_traff_avoid_known{false};
+  int _nav_traff_avoid{1};
+  bool _surveillance_ok{false};
+  std::string _surveillance_problem{"traffic status missing"};
+  std::chrono::steady_clock::time_point _traffic_rx{};
   std::unique_ptr<PatrolMode> _mode;
   std::unique_ptr<PatrolExecutor> _executor;
+  std::unique_ptr<px4_ros2::HealthAndArmingChecks> _daa_checks;
   rclcpp::Publisher<PatrolStatus>::SharedPtr _status_pub;
   rclcpp::Subscription<PatrolPlan>::SharedPtr _plan_sub;
+  rclcpp::Subscription<drone_interfaces::msg::TrafficStatus>::SharedPtr _traffic_sub;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr _caps_sub;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr _bvlos_sub;
+  rclcpp::Subscription<px4_msgs::msg::ArmingCheckRequest>::SharedPtr _request_sub;
+  rclcpp::Subscription<px4_msgs::msg::FailsafeFlags>::SharedPtr _failsafe_sub;
+  rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr _vehicle_status_sub;
   rclcpp::TimerBase::SharedPtr _status_timer, _register_timer;
 };
 
 int main(int argc, char * argv[])
 {
-  rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<PatrolNode>());
-  rclcpp::shutdown();
-  return 0;
+  drone_patrol::block_stop_signals();
+  rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
+  return drone_patrol::spin_until_stop_signal(std::make_shared<PatrolNode>());   // unregisters from PX4 on SIGTERM
 }

@@ -1,7 +1,7 @@
 # Sample /drone1/detections for DUR s; project each box bottom-centre to the ground (pose + camera) and
 # match to the spawned targets (PX4 local N/E). Prints per-target hit counts (messages containing it) + false positives.
 import roslibpy, time, json, math, sys
-DUR=float(sys.argv[1]); TAG=sys.argv[2]; GROUND=float(sys.argv[3]) if len(sys.argv)>3 else 1.0  # pose alt of the ground at home
+DUR=float(sys.argv[1]); TAG=sys.argv[2]; GROUND=float(sys.argv[3]) if len(sys.argv)>3 else 0.0  # pose alt (m above PX4 Home) of the ground
 T={"person by hatchback":("person",[(-15.6,-6.0),(-16.5,-5.0)],4.0),
    "hatchback":("car",[(-17.3,-10.0)],5.0),
    "SUV":("car",[(-34.6,-20.0)],6.0),
@@ -12,7 +12,7 @@ got=[]; t=roslibpy.Topic(ros,"/drone1/detections","std_msgs/String"); t.subscrib
 time.sleep(DUR); ros.terminate()
 def ground(o,g):
     c,p=g["camera"],g.get("pose")
-    if not p: return None
+    if not p or p.get("alt") is None: return None  # height above Home unknown
     W,H=c["width"],c["height"]; f=(W/2)/math.tan(math.radians(c["hfov_deg"])/2)
     b=o["box"]; x=((b[0]+b[2])/2*W-W/2)/f; y=(b[3]*H-H/2)/f
     pt=math.radians(c["pitch_deg"]); fwd=math.cos(pt)-y*math.sin(pt); dn=math.sin(pt)+y*math.cos(pt)

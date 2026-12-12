@@ -1,26 +1,20 @@
-"""Live air traffic (ADS-B) for detect-and-avoid: ingest, merge, conflict geometry, SITL injector.
+"""Live air traffic (ADS-B) for detect-and-avoid: ingest, merge, datum-preserving feed, SITL injector.
 
 Sources, merged by ICAO address:
 - a readsb-compatible feed (default https://api.adsb.lol v2 API, ODbL; or a local readsb/dump1090
   SDR box: FLEET_API_ADSB_URL=http://<box>:8080/data/aircraft.json; or "off"). Polled every POLL_S
   only while a drone is online with a valid GPS position, with 429 / Retry-After backoff.
-- onboard receivers: /<drone>/traffic_in (drone side), preferred when fresher.
+- onboard receivers: /<drone>/traffic/onboard (typed drone_interfaces/TrafficFeed), preferred when fresher.
 - injected tracks (POST /api/v1/traffic/inject): dead-reckoned from their start, for SITL drills.
 
-Every track's position is dead-reckoned to "now" along its heading, ground speed and vertical rate,
-while age_s keeps the true age of the underlying position report.
+Altitude datums are never mixed and AMSL is never used:
+- alt_pressure_m (ADS-B alt_baro, standard 1013.25 hPa) vs own standard pressure altitude
+- alt_hae_m (ADS-B alt_geom, WGS84 ellipsoid) vs own vehicle_global_position.alt_ellipsoid
 
-Conflict tiers per drone are DroneOS's own test using the drone's live PX4 params: closing along
-the aircraft's heading line (within NAV_TRAFF_A_HOR horizontally for d_hor + 1000 m, within
-NAV_TRAFF_A_VER vertically, and d_xyz / (|v_aircraft| + |v_drone|) under NAV_TRAFF_COLL_T), with
-conservative proximity rules when heading, speed or altitude is missing:
-  warning  = DroneOS's action test at 1x limits, missing-kinematics within 1x limits, OR px4_acts
-  caution  = DroneOS's test or missing-kinematics proximity with limits doubled (pilot alert)
-  advisory = any aircraft within RADIUS_NM
-PX4 v1.15.4 may also act on its own via NAV_TRAFF_AVOID (AdsbConflict.cpp:45-93): it turns
-ADSB_VEHICLE heading by 180 deg (mavlink_receiver.cpp:2512), uses NAV_TRAFF_A_HOR as the vertical
-gate (:79-80), and rejects only positions past_end of the reciprocal track (geo.cpp:241-246), so it
-can trigger on receding traffic as well. px4_acts reproduces that PX4 test per aircraft.
+The onboard traffic_bridge + drone_core stack is the single traffic-avoidance authority. This service
+ingests/merges tracks, publishes typed /<drone>/traffic/feed, displays conflicts (using the drone's
+fresh onboard TrafficStatus for warning tier when available, and shared daa_geometry for advisory/caution
+and fallback), and emits pilot alerts without commanding any manoeuvre.
 Never logs positions: only counts, ICAO, tiers.
 """
 
@@ -28,48 +22,176 @@ import json
 import logging
 import math
 import os
+import re
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
+
+_TB_DIR = str(Path(__file__).resolve().parent.parent / "src" / "traffic_bridge")
+if _TB_DIR not in sys.path and Path(_TB_DIR).is_dir():
+    sys.path.insert(0, _TB_DIR)
+
+import daa_geometry as dg  # noqa: E402
 
 log = logging.getLogger("fleet_api.traffic")
 
-POLL_S = 10.0                # while a drone is armed (adsb.lol anonymous quota: 500 requests / 24 h; or FLEET_API_ADSB_URL for a local readsb/dump1090 receiver, FLEET_API_ADSB_API_KEY, or off)
+# One failed or timed-out fetch must never make the feed stale, two in a row always must:
+# POLL_S + FETCH_TIMEOUT_S + FETCH_TIMEOUT_S < STALE_S < 3 * POLL_S. A fetch starts every POLL_S on its own thread
+# (not on the 1 Hz tick), the first failure adds no backoff, and FETCH_TIMEOUT_S is a hard deadline for the whole
+# request (DNS, TLS, read), so the retry after a failure always ends before STALE_S.
+POLL_S = 5.0                 # while a drone is armed. adsb.lol publishes daily quotas, no per-request rate (keyless
+                             # 500 requests / 24 h = 41 min of flight at this cadence; feeder key 7,200 = 10 h). Use
+                             # FLEET_API_ADSB_URL for a local readsb/dump1090 receiver, FLEET_API_ADSB_API_KEY, or off.
+FETCH_TIMEOUT_S = 4.0        # whole-request deadline for one fetch
 IDLE_POLL_S = None           # fleet on the ground: no periodic polling; the pre-flight check refreshes on demand
-STALE_S = 15.0               # feed or aircraft position older than this = stale while flying
+STALE_S = 15.0               # feed or aircraft position older than this = stale while flying (safety threshold)
 IDLE_STALE_S = 120.0         # ... feed staleness while every drone is on the ground
-RADIUS_NM = 15.0
-MAX_AGE_S = 30.0             # drop aircraft not seen for this long
+STATUS_STALE_S = 3.0         # onboard /<drone>/traffic/status freshness window over rosbridge
+RADIUS_NM = dg.RADIUS_NM
+MAX_AGE_S = 30.0             # drop aircraft not seen for this long in ground display
 INJECT_TTL_S = 900.0
 MAX_BACKOFF_S = 86400.0      # cap any server-provided Retry-After / ratelimit reset wait at 24 h
 EPOCH_MIN = 1e9              # header values above this are Unix epoch seconds
-EARTH_R = 6371000.0          # PX4 CONSTANTS_RADIUS_OF_EARTH (src/lib/geo/geo.h:57)
-EXTENSION_M = 1000.0         # PX4 TRAFFIC_TO_UAV_DISTANCE_EXTENSION (src/lib/adsb/AdsbConflict.h:63)
-DEFAULT_LIMITS = {"NAV_TRAFF_A_HOR": 500.0, "NAV_TRAFF_A_VER": 500.0, "NAV_TRAFF_COLL_T": 60.0}
-TIERS = ("none", "advisory", "caution", "warning")
+EARTH_R = dg.EARTH_R
+DEFAULT_LIMITS = {
+    "NAV_TRAFF_A_HOR": dg.DEFAULT_H_WC_M,
+    "NAV_TRAFF_A_VER": dg.DEFAULT_V_WC_M,
+    "NAV_TRAFF_COLL_T": dg.DEFAULT_LOOKAHEAD_S,
+}
+TIERS = dg.TIER_NAMES
 FT, KT, FPM = 0.3048, 0.514444, 0.00508
 M_PER_DEG = 111320.0
-NM = 1852.0
+NM = dg.NM
+
+SOURCE_UNKNOWN = 0
+SOURCE_NETWORK_FEED = 1
+SOURCE_ONBOARD_RECEIVER = 2
+SOURCE_INJECTED = 3
+
+_ADSB_CATEGORY_TO_EMITTER = {
+    "A0": 0, "A1": 1, "A2": 2, "A3": 3, "A4": 4, "A5": 5, "A6": 6, "A7": 7,
+    "B0": 0, "B1": 9, "B2": 10, "B3": 11, "B4": 12, "B6": 14, "B7": 15,
+    "C0": 0, "C1": 17, "C2": 18, "C3": 19,
+}
 
 
 def _num(v):
-    if isinstance(v, bool):
-        return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
+    return dg.clean_float(v)
 
 
-def _wrap_pi(rad):
-    return (rad + math.pi) % (2.0 * math.pi) - math.pi
+# Optional TrafficReport values and their validity flags (drone_interfaces/msg/TrafficReport). Unknown is sent as 0
+# with the flag false, never NaN: rosbridge's JSON parser rejects NaN and then drops everything else on the connection.
+REPORT_FLAGGED_FIELDS = (
+    ("alt_pressure_m", "alt_pressure_valid"),
+    ("alt_hae_m", "alt_hae_valid"),
+    ("course_deg", "course_valid"),
+    ("ground_speed_mps", "ground_speed_valid"),
+    ("vertical_rate_mps", "vertical_rate_valid"),
+    ("baro_rate_mps", "baro_rate_valid"),
+    ("geom_rate_mps", "geom_rate_valid"),
+)
+
+
+def _value_and_flag(v):
+    f = _num(v)
+    return (0.0, False) if f is None else (float(f), True)
+
+
+def _flagged(msg, key, flag):
+    """None when the *_valid flag is false (unknown, never 0); without the flag, NaN/null is unknown."""
+    if msg.get(flag) is False:
+        return None
+    return _num(msg.get(key))
+
+
+def _icao_int(icao):
+    if isinstance(icao, bool) or icao is None:
+        return None
+    if isinstance(icao, int):
+        return icao & 0xFFFFFF
+    hexs = re.sub(r"[^0-9a-fA-F]", "", str(icao or ""))
+    if not hexs:
+        return None
+    return int(hexs, 16) & 0xFFFFFF
+
+
+def _emitter_uint8(val):
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val & 0xFF
+    if isinstance(val, str):
+        s = val.strip().upper()
+        if s in _ADSB_CATEGORY_TO_EMITTER:
+            return _ADSB_CATEGORY_TO_EMITTER[s]
+        if s.isdigit():
+            return int(s) & 0xFF
+    return 0
+
+
+def _source_uint8(src):
+    if isinstance(src, int) and src in (SOURCE_NETWORK_FEED, SOURCE_ONBOARD_RECEIVER, SOURCE_INJECTED):
+        return src
+    s = str(src or "").strip().lower()
+    if s == "inject":
+        return SOURCE_INJECTED
+    if s == "onboard":
+        return SOURCE_ONBOARD_RECEIVER
+    if s:
+        return SOURCE_NETWORK_FEED
+    return SOURCE_UNKNOWN
+
+
+def _ros_header(now):
+    sec = int(max(0.0, now))
+    nanosec = int(round((max(0.0, now) - sec) * 1e9))
+    if nanosec >= 1_000_000_000:
+        sec += 1
+        nanosec -= 1_000_000_000
+    return {"stamp": {"sec": sec, "nanosec": nanosec}, "frame_id": ""}
+
+
+def _aircraft_to_ros_report(ac, now):
+    """Build a dict matching drone_interfaces/msg/TrafficReport for /<drone>/traffic/feed."""
+    icao_int = _icao_int(ac.get("icao_address") if ac.get("icao_address") is not None else ac.get("icao")) or 0
+    src_str = str(ac.get("source") or "")
+    course = _num(ac.get("course_deg"))
+    if course is None:
+        course = _num(ac.get("heading_deg"))
+    sq = ac.get("squawk")
+    sq_valid = sq is not None and not isinstance(sq, bool) and str(sq).strip().isdigit()
+    pos_age = _num(ac.get("position_age_s"))
+    if pos_age is None:
+        pos_age = _num(ac.get("age_s"))
+    out = {
+        "header": _ros_header(now),
+        "icao_address": int(icao_int),
+        "callsign": str(ac.get("callsign") or ""),
+        "source": int(_source_uint8(src_str)),
+        "feed_name": str(ac.get("feed_name") or src_str),
+        "lat": float(_num(ac.get("lat")) or 0.0),
+        "lon": float(_num(ac.get("lon")) or 0.0),
+    }
+    values = {k: ac.get(k) for k, _ in REPORT_FLAGGED_FIELDS}
+    values["course_deg"] = course
+    for key, flag in REPORT_FLAGGED_FIELDS:
+        out[key], out[flag] = _value_and_flag(values[key])
+    out.update({
+        "position_age_s": float(max(0.0, pos_age or 0.0)),
+        "extrapolated": bool(ac.get("extrapolated", False)),
+        "emitter_type": int(_emitter_uint8(ac.get("emitter_type"))),
+        "squawk": (int(sq) & 0xFFFF) if sq_valid else 0,
+        "squawk_valid": bool(sq_valid),
+    })
+    return out
 
 
 def server_backoff_s(code, headers, now, fails):
-    """Compute retry wait (s) from HTTP error status and headers; epoch (>1e9) subtracts now, capped at 24 h."""
-    exp_wait = min(300.0, 10.0 * 2 ** max(0, fails - 1))
+    """Compute retry wait (s) from HTTP error status and headers; epoch (>1e9) subtracts now, capped at 24 h.
+    Without a server-given wait, the first failure retries at the normal cadence (no extra wait: one failed fetch
+    must not make the feed stale), then 10, 20, 40 ... s up to 300 s."""
+    exp_wait = 0.0 if fails <= 1 else min(300.0, 10.0 * 2 ** (fails - 2))
     if code != 429 or not headers:
         return exp_wait
     ra = _num(headers.get("Retry-After"))
@@ -89,8 +211,8 @@ def server_backoff_s(code, headers, now, fails):
 
 
 def parse_feed(data, source="adsb.lol"):
-    """readsb / adsb.lol v2 JSON ({"ac": [...]} or {"aircraft": [...]}) -> contract aircraft dicts.
-    Skips aircraft with no position or on the ground; missing altitude stays None (co-altitude)."""
+    """readsb / adsb.lol v2 JSON ({"ac": [...]} or {"aircraft": [...]}) -> datum-preserving aircraft dicts.
+    Skips aircraft with no position or on the ground; keeps alt_pressure_m and alt_hae_m separately."""
     rows = (data or {}).get("ac")
     if rows is None:
         rows = (data or {}).get("aircraft") or []
@@ -102,32 +224,43 @@ def parse_feed(data, source="adsb.lol"):
             continue
         if a.get("alt_baro") == "ground" or a.get("alt_geom") == "ground":
             continue
-        geom, baro = _num(a.get("alt_geom")), _num(a.get("alt_baro"))
-        if geom is not None:
-            alt_m, alt_type = round(geom * FT, 1), "geometric"
-        elif baro is not None:
-            alt_m, alt_type = round(baro * FT, 1), "baro"
-        else:
-            alt_m, alt_type = None, None
-        rate = _num(a.get("geom_rate"))
-        if rate is None:
-            rate = _num(a.get("baro_rate"))
+        baro = _num(a.get("alt_baro"))
+        geom = _num(a.get("alt_geom"))
+        alt_pressure_m = round(baro * FT, 1) if baro is not None else None
+        alt_hae_m = round(geom * FT, 1) if geom is not None else None
+        baro_rate = _num(a.get("baro_rate"))
+        geom_rate = _num(a.get("geom_rate"))
+        baro_rate_mps = round(baro_rate * FPM, 2) if baro_rate is not None else None
+        geom_rate_mps = round(geom_rate * FPM, 2) if geom_rate is not None else None
+        vrate_mps = (
+            baro_rate_mps
+            if baro_rate_mps is not None
+            else (geom_rate_mps if geom_rate_mps is not None else 0.0)
+        )
+        course = _num(a.get("track")) if _num(a.get("track")) is not None else _num(a.get("true_heading"))
         gs = _num(a.get("gs"))
         sq = a.get("squawk")
         seen = _num(a.get("seen_pos"))
         if seen is None:
             seen = _num(a.get("seen"))
+        age = round(max(0.0, seen or 0.0), 1)
         out.append({
             "icao": icao,
             "callsign": (str(a.get("flight") or "").strip() or None),
-            "lat": lat, "lon": lon,
-            "alt_m": alt_m, "alt_type": alt_type,
-            "heading_deg": _num(a.get("track")) if _num(a.get("track")) is not None else _num(a.get("true_heading")),
+            "lat": lat,
+            "lon": lon,
+            "alt_pressure_m": alt_pressure_m,
+            "alt_hae_m": alt_hae_m,
+            "course_deg": course,
+            "heading_deg": course,
             "ground_speed_mps": round(gs * KT, 2) if gs is not None else None,
-            "vertical_rate_mps": round(rate * FPM, 2) if rate is not None else 0.0,
+            "vertical_rate_mps": vrate_mps,
+            "baro_rate_mps": baro_rate_mps,
+            "geom_rate_mps": geom_rate_mps,
             "squawk": int(sq) if str(sq or "").isdigit() else None,
             "emitter_type": a.get("category"),
-            "age_s": round(max(0.0, seen or 0.0), 1),
+            "age_s": age,
+            "position_age_s": age,
             "source": source,
         })
     return out
@@ -135,197 +268,104 @@ def parse_feed(data, source="adsb.lol"):
 
 def _ne(lat0, lon0, lat, lon):
     """North/east metres of (lat, lon) from (lat0, lon0): flat earth, fine within ~30 nm."""
-    return (lat - lat0) * M_PER_DEG, (lon - lon0) * M_PER_DEG * math.cos(math.radians(lat0))
+    return dg.ne_offset_m(lat0, lon0, lat, lon)
 
 
 def _offset(lat0, lon0, n, e):
-    cos_lat = math.cos(math.radians(lat0))
-    return lat0 + n / M_PER_DEG, lon0 + (e / (M_PER_DEG * cos_lat) if abs(cos_lat) > 1e-12 else 0.0)
+    return dg.latlon_offset(lat0, lon0, n, e)
 
 
 def dead_reckon(ac, dt):
-    """Extrapolate aircraft position forward by dt seconds along heading_deg, ground_speed_mps, vertical_rate_mps."""
-    dt = max(0.0, _num(dt) or 0.0)
-    lat, lon = _num(ac.get("lat")), _num(ac.get("lon"))
-    alt = _num(ac.get("alt_m"))
-    hdg = _num(ac.get("heading_deg"))
-    gs = _num(ac.get("ground_speed_mps"))
-    vr = _num(ac.get("vertical_rate_mps"))
-    if dt > 0.0 and lat is not None and lon is not None and hdg is not None and gs is not None and gs >= 0.0:
-        rad = math.radians(hdg)
-        lat, lon = _offset(lat, lon, gs * dt * math.cos(rad), gs * dt * math.sin(rad))
-    if dt > 0.0 and alt is not None and vr is not None:
-        alt = round(alt + vr * dt, 1)
-    elif alt is not None:
-        alt = round(alt, 1)
-    return {**ac, "lat": lat, "lon": lon, "alt_m": alt}
+    """Extrapolate aircraft position and datum altitudes forward by dt seconds."""
+    out = dg.dead_reckon_track(ac, dt)
+    out.pop("alt_m", None)
+    out.pop("alt_type", None)
+    if out.get("course_deg") is not None or "heading_deg" in ac:
+        out["heading_deg"] = out.get("course_deg")
+    return out
 
 
-def px4_conflict(drone, ac, limits=None):
-    """Exact reproduction of PX4 v1.15.4 AdsbConflict::detect_traffic_conflict after handle_message_adsb_vehicle.
-
-    References (PX4-Autopilot tag v1.15.4):
-    - mavlink_receiver.cpp:2512: t.heading = adsb.heading_rad - pi (reciprocal heading)
-    - navigator_main.cpp:1262-1266: requires VALID_COORDS | VALID_HEADING | VALID_VELOCITY | VALID_ALTITUDE
-    - AdsbConflict.cpp:45-93: prediction_distance = d_hor + 1000 m (:65), get_distance_to_line (:72-77;
-      geo.cpp:218-260 rejects only past_end), |alt_now - tr.altitude| < crosstrack_separation (A_HOR, :79-80),
-      and d_xyz / (xyz_traffic_speed + xyz_uav_speed) < NAV_TRAFF_COLL_T (:84-89).
-    """
-    uav_lat, uav_lon, uav_alt = _num(drone.get("lat")), _num(drone.get("lon")), _num(drone.get("alt_m"))
-    ac_lat, ac_lon, ac_alt = _num(ac.get("lat")), _num(ac.get("lon")), _num(ac.get("alt_m"))
-    hdg_deg, gs = _num(ac.get("heading_deg")), _num(ac.get("ground_speed_mps"))
-    if None in (uav_lat, uav_lon, uav_alt, ac_lat, ac_lon, ac_alt, hdg_deg, gs) or gs < 0.0:
-        return False
-    lim = {**DEFAULT_LIMITS, **{k: v for k, v in (limits or {}).items() if _num(v) is not None}}
-    a_hor = float(lim["NAV_TRAFF_A_HOR"])
-    coll_t = float(lim["NAV_TRAFF_COLL_T"])
-
-    # get_distance_to_point_global_wgs84 (geo.cpp:366-388)
-    uav_lat_r, uav_lon_r = math.radians(uav_lat), math.radians(uav_lon)
-    ac_lat_r, ac_lon_r = math.radians(ac_lat), math.radians(ac_lon)
-    d_lat = uav_lat_r - ac_lat_r
-    d_lon = uav_lon_r - ac_lon_r
-    a = math.sin(d_lat / 2.0) ** 2 + math.sin(d_lon / 2.0) ** 2 * math.cos(ac_lat_r) * math.cos(uav_lat_r)
-    d_hor = abs(EARTH_R * 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a))))
-    d_vert = abs(uav_alt - ac_alt)
-
-    vr = _num(ac.get("vertical_rate_mps")) or 0.0
-    vn, ve, vd = _num(drone.get("vn")) or 0.0, _num(drone.get("ve")) or 0.0, _num(drone.get("vd")) or 0.0
-    rel_speed = math.hypot(gs, vr) + math.sqrt(vn * vn + ve * ve + vd * vd)
-
-    # waypoint_from_heading_and_distance (geo.cpp:141-158) with reciprocal heading (mavlink_receiver.cpp:2512)
-    bearing = (math.radians(hdg_deg % 360.0) - math.pi) % (2.0 * math.pi)
-    rr = (d_hor + EXTENSION_M) / EARTH_R
-    sin_end_lat = math.sin(ac_lat_r) * math.cos(rr) + math.cos(ac_lat_r) * math.sin(rr) * math.cos(bearing)
-    end_lat_r = math.asin(max(-1.0, min(1.0, sin_end_lat)))
-    end_lon_r = ac_lon_r + math.atan2(
-        math.sin(bearing) * math.sin(rr) * math.cos(ac_lat_r),
-        math.cos(rr) - math.sin(ac_lat_r) * math.sin(end_lat_r),
-    )
-
-    # get_distance_to_line (geo.cpp:218-260)
-    dl_end = end_lat_r - uav_lat_r
-    do_end = end_lon_r - uav_lon_r
-    a_end = math.sin(dl_end / 2.0) ** 2 + math.sin(do_end / 2.0) ** 2 * math.cos(uav_lat_r) * math.cos(end_lat_r)
-    dist_to_end = EARTH_R * 2.0 * math.atan2(math.sqrt(a_end), math.sqrt(max(0.0, 1.0 - a_end)))
-    if dist_to_end < 0.1:
-        cs_ok = False
-    else:
-        b_end = _wrap_pi(math.atan2(
-            math.sin(end_lon_r - uav_lon_r) * math.cos(end_lat_r),
-            math.cos(uav_lat_r) * math.sin(end_lat_r) - math.sin(uav_lat_r) * math.cos(end_lat_r) * math.cos(end_lon_r - uav_lon_r),
-        ))
-        b_trk = _wrap_pi(math.atan2(
-            math.sin(end_lon_r - ac_lon_r) * math.cos(end_lat_r),
-            math.cos(ac_lat_r) * math.sin(end_lat_r) - math.sin(ac_lat_r) * math.cos(end_lat_r) * math.cos(end_lon_r - ac_lon_r),
-        ))
-        b_diff = _wrap_pi(b_trk - b_end)
-        past_end = b_diff > (math.pi / 2.0) or b_diff < -(math.pi / 2.0)
-        cs_ok = (not past_end) and (abs(dist_to_end * math.sin(b_diff)) < a_hor)
-
-    vert_ok = d_vert < a_hor
-    d_xyz = math.hypot(d_hor, d_vert)
-    ttc_ok = rel_speed > 1.1920929e-7 and (d_xyz / rel_speed) < coll_t
-    return bool(cs_ok and vert_ok and ttc_ok)
+def _own_from_drone(drone):
+    """Build ownship state for daa_geometry using pressure and HAE datums only (never AMSL)."""
+    own_p = _num(drone.get("own_alt_pressure_m"))
+    own_p_ok = drone.get("own_pressure_valid", own_p is not None) is not False and own_p is not None
+    own_h = _num(drone.get("own_alt_hae_m"))
+    if own_h is None:
+        own_h = _num(drone.get("alt_hae_m"))
+    own_h_ok = drone.get("own_hae_valid", own_h is not None) is not False and own_h is not None
+    return {
+        "lat": _num(drone.get("lat")),
+        "lon": _num(drone.get("lon")),
+        "own_pressure_valid": own_p_ok,
+        "own_alt_pressure_m": own_p if own_p_ok else None,
+        "own_hae_valid": own_h_ok,
+        "own_alt_hae_m": own_h if own_h_ok else None,
+        "vn": _num(drone.get("vn")) or 0.0,
+        "ve": _num(drone.get("ve")) or 0.0,
+        "vd": _num(drone.get("vd")) or 0.0,
+    }
 
 
 def geometry(drone, ac, limits=None):
-    """Drone {lat, lon, alt_m, vn, ve, vd} vs aircraft -> range/CPA numbers, px4_acts, and conflict tier."""
-    lim = {**DEFAULT_LIMITS, **{k: v for k, v in (limits or {}).items() if _num(v) is not None}}
-    a_hor, a_ver, coll_t = float(lim["NAV_TRAFF_A_HOR"]), float(lim["NAV_TRAFF_A_VER"]), float(lim["NAV_TRAFF_COLL_T"])
-    n, e = _ne(drone["lat"], drone["lon"], ac["lat"], ac["lon"])          # aircraft rel. to drone
-    d_hor = math.hypot(n, e)
-    ac_alt, dr_alt = _num(ac.get("alt_m")), _num(drone.get("alt_m"))
-    # Unknown altitude fails closed: treat as co-altitude, never 0 m MSL.
-    d_vert = 0.0 if (ac_alt is None or dr_alt is None) else (ac_alt - dr_alt)
-    hdg_deg = _num(ac.get("heading_deg"))
-    gs_raw = _num(ac.get("ground_speed_mps"))
-    gs = gs_raw if (gs_raw is not None and gs_raw >= 0.0) else None
-    tvu = _num(ac.get("vertical_rate_mps")) or 0.0
-    vn, ve, vd = _num(drone.get("vn")) or 0.0, _num(drone.get("ve")) or 0.0, _num(drone.get("vd")) or 0.0
-    uav_speed = math.sqrt(vn * vn + ve * ve + vd * vd)
-    d_xyz = math.hypot(d_hor, d_vert)
-    px4_acts = px4_conflict(drone, ac, lim)
-
-    if hdg_deg is not None and gs is not None:
-        hdg = math.radians(hdg_deg)
-        tvn, tve = gs * math.cos(hdg), gs * math.sin(hdg)
-        along = -n * math.cos(hdg) - e * math.sin(hdg)                  # drone ahead of the aircraft (m)
-        cross = abs(-n * math.sin(hdg) + e * math.cos(hdg))
-        length = d_hor + EXTENSION_M
-        on_line = gs > 0.5 and 0.0 <= along <= length
-        speed = math.hypot(gs, tvu) + uav_speed
-        ttc = d_xyz / speed if speed > 1e-6 else None
-
-        def hit(k):
-            return on_line and cross < a_hor * k and abs(d_vert) < a_ver * k and ttc is not None and ttc < coll_t * k
-
-        # classic closest approach (horizontal), for display
-        rvn, rve = tvn - vn, tve - ve
-        rv2 = rvn * rvn + rve * rve
-        t_cpa = max(0.0, -(n * rvn + e * rve) / rv2) if rv2 > 1e-6 else 0.0
-        cpa = math.hypot(n + rvn * t_cpa, e + rve * t_cpa)
-        closing = -(n * rvn + e * rve) / d_hor if d_hor > 1e-6 else 0.0
-        prox_warn = gs <= 0.5 and d_hor <= a_hor and abs(d_vert) <= a_ver
-        prox_caut = gs <= 0.5 and d_hor <= 2.0 * a_hor and abs(d_vert) <= 2.0 * a_ver
-        tier = (
-            "warning" if (hit(1.0) or px4_acts or prox_warn)
-            else "caution" if (hit(2.0) or prox_caut)
-            else "advisory" if d_hor <= RADIUS_NM * NM
-            else "none"
-        )
-        return {
-            "icao": ac["icao"], "callsign": ac.get("callsign"), "tier": tier, "px4_acts": px4_acts,
-            "stale": bool(ac.get("stale", False)),
-            "range_m": round(d_hor, 1), "rel_alt_m": round(d_vert, 1), "crosstrack_m": round(cross, 1),
-            "closing_mps": round(closing, 2), "ttc_s": round(ttc, 1) if ttc is not None else None,
-            "t_cpa_s": round(t_cpa, 1), "cpa_m": round(cpa, 1),
-        }
-
-    # Unknown heading or speed fails closed via proximity rule (1x both -> warning; 2x both -> caution).
-    cross = abs(-n * math.sin(math.radians(hdg_deg)) + e * math.cos(math.radians(hdg_deg))) if hdg_deg is not None else None
-    speed = (math.hypot(gs, tvu) + uav_speed) if gs is not None else None
-    ttc = (d_xyz / speed) if (speed is not None and speed > 1e-6) else None
-    if d_hor <= a_hor and abs(d_vert) <= a_ver:
-        tier = "warning"
-    elif d_hor <= 2.0 * a_hor and abs(d_vert) <= 2.0 * a_ver:
-        tier = "caution"
-    elif d_hor <= RADIUS_NM * NM:
-        tier = "advisory"
-    else:
-        tier = "none"
+    """Evaluate conflict geometry in a common altitude datum (pressure first, then HAE, else co-altitude)."""
+    lim = {
+        **DEFAULT_LIMITS,
+        **{k: v for k, v in (drone.get("limits") or {}).items() if _num(v) is not None},
+        **{k: v for k, v in (limits or {}).items() if _num(v) is not None},
+    }
+    ev = dg.evaluate_aircraft(_own_from_drone(drone), ac, lim)
+    if ev is None:
+        return None
+    rr = ev["range_rate_mps"]
+    closing = round(-rr, 2) if rr is not None else None
+    t_lowc = ev["time_to_loss_of_wc_s"]
     return {
-        "icao": ac["icao"], "callsign": ac.get("callsign"), "tier": tier, "px4_acts": False,
+        "icao": ac["icao"],
+        "callsign": ac.get("callsign"),
+        "tier": ev["tier"],
+        "alt_datum": ev["alt_datum"],
         "stale": bool(ac.get("stale", False)),
-        "range_m": round(d_hor, 1), "rel_alt_m": round(d_vert, 1),
-        "crosstrack_m": round(cross, 1) if cross is not None else None,
-        "closing_mps": None, "ttc_s": round(ttc, 1) if ttc is not None else None,
-        "t_cpa_s": None, "cpa_m": None,
+        "kinematics_assumed": bool(ev["kinematics_assumed"]),
+        "range_m": ev["range_m"],
+        "bearing_deg": ev["bearing_deg"],
+        "rel_alt_m": ev["rel_alt_m"],
+        "vertical_rate_mps": ev["vertical_rate_mps"],
+        "range_rate_mps": rr,
+        "closing_mps": closing,
+        "time_to_loss_of_wc_s": t_lowc,
+        "ttc_s": t_lowc,
+        "t_cpa_s": ev["t_cpa_s"],
+        "hmd_m": ev["hmd_m"],
+        "cpa_m": ev["hmd_m"],
+        "vmd_m": ev["vmd_m"],
     }
 
 
 class TrafficService:
-    """One per fleet API. drones_fn() -> {name: {lat, lon, alt_m, vn, ve, vd, limits}} (online drones
-    with a valid position); publish_fn(name, msg) sends /<name>/traffic_feed; alert_fn(name, conflict)
-    is told when a drone's conflict with an aircraft rises to caution or warning."""
+    """One per fleet API. drones_fn() -> {name: {lat, lon, own_alt_pressure_m, own_alt_hae_m, vn, ve, vd, limits}};
+    publish_fn(name, msg) sends typed /<name>/traffic/feed; alert_fn(name, conflict) is told when a drone's
+    conflict with an aircraft rises to caution or warning."""
 
     _advance = staticmethod(dead_reckon)
 
     def __init__(self, drones_fn, publish_fn=None, alert_fn=None, base_url=None, api_key=None,
-                 fetch_fn=None, clock=time.time):
+                 fetch_fn=None, clock=time.time, bvlos_fn=None):
         url = base_url if base_url is not None else os.environ.get("FLEET_API_ADSB_URL", "https://api.adsb.lol")
         self.base_url = (url or "").rstrip("/")
         self.enabled = self.base_url.lower() not in ("", "off", "none")
         self.local = self.base_url.endswith(".json")     # e.g. http://<sdr-box>:8080/data/aircraft.json
         self.api_key = api_key if api_key is not None else os.environ.get("FLEET_API_ADSB_API_KEY")
         self.drones_fn, self.publish_fn, self.alert_fn = drones_fn, publish_fn, alert_fn
+        self.bvlos_fn = bvlos_fn
         self.fetch_fn = fetch_fn or self._http_fetch
         self.clock = clock
         self._lock = threading.RLock()
         self._tick_lock = threading.Lock()
         self._poll_lock = threading.Lock()
+        self._refreshing = False   # refresh_async: one background refresh at a time
         self._feed = {}        # icao -> raw aircraft (from the feed), with "_t"
         self._onboard = {}     # (drone, icao) -> raw aircraft (from that drone), with "_t"
+        self._status = {}      # drone -> (rx_time, parsed TrafficStatus dict)
         self._inject = {}      # icao -> {"start": aircraft, "t0": t}
         self._tiers = {}       # (drone, icao) -> last tier
         self._conflicts = {}
@@ -345,10 +385,31 @@ class TrafficService:
             url = f"{self.base_url}/v2/point/{lat:.4f}/{lon:.4f}/{int(math.ceil(radius_nm))}"
         headers = {"User-Agent": "DroneOS-fleet-api (+https://droneos.dev)", "Accept": "application/json"}
         if self.api_key:
-            headers["api-auth"] = self.api_key
+            headers["x-api-key"] = self.api_key       # adsb.lol's documented key header (raises the daily quota)
+            headers["api-auth"] = self.api_key        # the older name, kept for readsb-style re-APIs that use it
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as r:
             return json.loads(r.read())
+
+    def _fetch_with_deadline(self, *args):
+        """fetch_fn with a hard FETCH_TIMEOUT_S deadline: urllib's timeout is per socket operation and DNS has none,
+        so a slow handshake could otherwise run into the next poll. A late answer is dropped."""
+        box = {}
+
+        def call():
+            try:
+                box["data"] = self.fetch_fn(*args)
+            except BaseException as e:  # handed to the poller below
+                box["error"] = e
+
+        t = threading.Thread(target=call, name="adsb-fetch", daemon=True)
+        t.start()
+        t.join(FETCH_TIMEOUT_S)
+        if t.is_alive():
+            raise TimeoutError(f"no answer in {FETCH_TIMEOUT_S:.0f} s")
+        if "error" in box:
+            raise box["error"]
+        return box["data"]
 
     @staticmethod
     def _flying(drones):
@@ -379,6 +440,28 @@ class TrafficService:
                     return False
             return self._poll_locked(drones, now_val, force=True)
 
+    def refresh_async(self, max_age=60.0):
+        """ensure_fresh on a background thread. GET /preflight reads the cached feed (its age is in the check detail)
+        and never waits for the network: one adsb.lol fetch can take the whole FETCH_TIMEOUT_S."""
+        if not self.enabled:
+            return False
+        with self._lock:
+            if self._refreshing:
+                return False
+            self._refreshing = True
+
+        def run():
+            try:
+                self.ensure_fresh(max_age)
+            except Exception:
+                log.exception("background ADS-B refresh failed")
+            finally:
+                with self._lock:
+                    self._refreshing = False
+
+        threading.Thread(target=run, name="adsb-refresh", daemon=True).start()
+        return True
+
     def poll(self, drones, now, force=False):
         """One poll if due. Centre = mean of the active drones, radius covers them all + RADIUS_NM."""
         if not drones:
@@ -395,7 +478,7 @@ class TrafficService:
         lon0 = sum(d["lon"] for d in drones.values()) / len(drones)
         spread = max(math.hypot(*_ne(lat0, lon0, d["lat"], d["lon"])) for d in drones.values()) / NM
         try:
-            data = self.fetch_fn(lat0, lon0, min(250.0, RADIUS_NM + spread))
+            data = self._fetch_with_deadline(lat0, lon0, min(250.0, RADIUS_NM + spread))
         except urllib.error.HTTPError as e:
             with self._lock:
                 self._fails += 1
@@ -408,7 +491,7 @@ class TrafficService:
         except Exception as e:  # network, JSON
             with self._lock:
                 self._fails += 1
-                wait = min(300.0, 10.0 * 2 ** (self._fails - 1))
+                wait = server_backoff_s(None, None, now, self._fails)
                 self.backoff_until = now + wait
                 self.last_error = f"{type(e).__name__}; retry in {wait:.0f} s"
                 err = self.last_error
@@ -433,26 +516,150 @@ class TrafficService:
             now = self.clock() if now is None else now
             return self._feed_ok_locked(now, drones)
 
-    # -- other sources -----------------------------------------------------------
-    def on_traffic_in(self, drone, msg, now=None):
+    # -- onboard topics & injector --------------------------------------------
+    def on_traffic_onboard(self, drone, msg, now=None):
+        """Ingest typed /<drone>/traffic/onboard (drone_interfaces/TrafficFeed) from rosbridge."""
+        if not isinstance(msg, dict):
+            return
         with self._lock:
             now = self.clock() if now is None else now
-            for a in (msg or {}).get("aircraft") or []:
-                icao = str(a.get("icao") or "").strip().lower()
-                if icao and _num(a.get("lat")) is not None and _num(a.get("lon")) is not None:
-                    age = max(0.0, _num(a.get("age_s")) or 0.0)
-                    self._onboard[(drone, icao)] = {
-                        **a, "icao": icao, "source": "onboard", "via": drone, "_t": now - age,
-                    }
+            for a in msg.get("aircraft") or []:
+                if not isinstance(a, dict):
+                    continue
+                raw_icao = a.get("icao")
+                if raw_icao:
+                    icao = str(raw_icao).strip().lower()
+                else:
+                    icao_int = _icao_int(a.get("icao_address"))
+                    icao = f"{icao_int:06x}" if icao_int is not None else ""
+                lat, lon = _num(a.get("lat")), _num(a.get("lon"))
+                if not icao or lat is None or lon is None:
+                    continue
+                age = max(0.0, _num(a.get("position_age_s")) if _num(a.get("position_age_s")) is not None else (_num(a.get("age_s")) or 0.0))
+                course = _flagged(a, "course_deg", "course_valid")
+                if course is None:
+                    course = _num(a.get("heading_deg"))
+                sq_valid = a.get("squawk_valid")
+                sq_raw = a.get("squawk")
+                if sq_valid is False:
+                    squawk = None
+                elif sq_raw is not None and not isinstance(sq_raw, bool) and str(sq_raw).strip().isdigit():
+                    squawk = int(sq_raw) & 0xFFFF
+                else:
+                    squawk = None
+                self._onboard[(drone, icao)] = {
+                    "icao": icao,
+                    "callsign": (str(a.get("callsign") or "").strip() or None),
+                    "lat": lat,
+                    "lon": lon,
+                    "alt_pressure_m": _flagged(a, "alt_pressure_m", "alt_pressure_valid"),
+                    "alt_hae_m": _flagged(a, "alt_hae_m", "alt_hae_valid"),
+                    "course_deg": course,
+                    "heading_deg": course,
+                    "ground_speed_mps": _flagged(a, "ground_speed_mps", "ground_speed_valid"),
+                    "vertical_rate_mps": _flagged(a, "vertical_rate_mps", "vertical_rate_valid") or 0.0,
+                    "baro_rate_mps": _flagged(a, "baro_rate_mps", "baro_rate_valid"),
+                    "geom_rate_mps": _flagged(a, "geom_rate_mps", "geom_rate_valid"),
+                    "squawk": squawk,
+                    "emitter_type": a.get("emitter_type"),
+                    "age_s": round(age, 1),
+                    "position_age_s": round(age, 1),
+                    "source": "onboard",
+                    "via": drone,
+                    "_t": now - age,
+                }
+
+    def on_traffic_status(self, drone, msg, now=None):
+        """Ingest typed /<drone>/traffic/status (drone_interfaces/TrafficStatus) from rosbridge."""
+        if not isinstance(msg, dict):
+            return
+        now = self.clock() if now is None else now
+        own_p_ok = bool(msg.get("own_pressure_valid", False))
+        own_p = _num(msg.get("own_alt_pressure_m")) if own_p_ok else None
+        own_h_ok = bool(msg.get("own_hae_valid", False))
+        own_h = _num(msg.get("own_alt_hae_m")) if own_h_ok else None
+        parsed_conflicts = []
+        for c in msg.get("conflicts") or []:
+            if not isinstance(c, dict):
+                continue
+            icao_int = _icao_int(c.get("icao_address") if c.get("icao_address") is not None else c.get("icao"))
+            if icao_int is None:
+                continue
+            t_raw = c.get("tier", 0)
+            if isinstance(t_raw, str) and t_raw in TIERS:
+                tier_str = t_raw
+            else:
+                ti = int(t_raw or 0)
+                tier_str = TIERS[ti] if 0 <= ti < len(TIERS) else "none"
+            d_raw = c.get("alt_datum", 0)
+            if isinstance(d_raw, str) and d_raw in dg.DATUM_NAMES:
+                datum_str = d_raw
+            else:
+                di = int(d_raw or 0)
+                datum_str = dg.DATUM_NAMES[di] if 0 <= di < len(dg.DATUM_NAMES) else "unknown"
+            rr = _num(c.get("range_rate_mps"))
+            t_lowc = _num(c.get("time_to_loss_of_wc_s"))
+            hmd = _num(c.get("hmd_m"))
+            parsed_conflicts.append({
+                "icao": f"{icao_int:06x}",
+                "callsign": (str(c.get("callsign") or "").strip() or None),
+                "tier": tier_str,
+                "alt_datum": datum_str,
+                "range_m": _num(c.get("range_m")) or 0.0,
+                "bearing_deg": _num(c.get("bearing_deg")),
+                "rel_alt_m": _num(c.get("rel_alt_m")) if datum_str != "unknown" else None,
+                "vertical_rate_mps": _num(c.get("vertical_rate_mps")) or 0.0,
+                "range_rate_mps": rr,
+                "closing_mps": round(-rr, 2) if rr is not None else None,
+                "time_to_loss_of_wc_s": t_lowc,
+                "ttc_s": t_lowc,
+                "t_cpa_s": _num(c.get("t_cpa_s")),
+                "hmd_m": hmd,
+                "cpa_m": hmd,
+                "vmd_m": _num(c.get("vmd_m")),
+                "position_age_s": _num(c.get("position_age_s")) or 0.0,
+                "kinematics_assumed": bool(c.get("kinematics_assumed", False)),
+                "stale": (_num(c.get("position_age_s")) or 0.0) > STALE_S,
+            })
+        entry = {
+            "surveillance_ok": bool(msg.get("surveillance_ok", False)),
+            "surveillance_problem": str(msg.get("surveillance_problem") or ""),
+            "px4_feed_ok": bool(msg.get("px4_feed_ok", False)),
+            "own_pressure_valid": own_p is not None,
+            "own_alt_pressure_m": own_p,
+            "own_hae_valid": own_h is not None,
+            "own_alt_hae_m": own_h,
+            "h_wc_m": _num(msg.get("h_wc_m")),
+            "v_wc_m": _num(msg.get("v_wc_m")),
+            "lookahead_s": _num(msg.get("lookahead_s")),
+            "conflicts": parsed_conflicts,
+        }
+        with self._lock:
+            self._status[drone] = (now, entry)
+
+    def status_for(self, drone, now=None):
+        with self._lock:
+            rec = self._status.get(drone)
+            if rec is None:
+                return None
+            now = self.clock() if now is None else now
+            rx, st = rec
+            age = max(0.0, now - rx)
+            return {**st, "age_s": round(age, 2), "fresh": age <= STATUS_STALE_S}
 
     def inject(self, spec, drones, now=None):
-        """spec: {drone, north_m, east_m, rel_alt_m} (relative to a drone) or {lat, lon, alt_m};
-        heading_deg, speed_mps, vertical_rate_mps, callsign, icao optional."""
+        """spec: {drone, north_m, east_m, rel_alt_m} (sets pressure & HAE from drone's own datums)
+        or {lat, lon, alt_pressure_m?, alt_hae_m?} (requires at least one explicit datum altitude)."""
         def _req_num(val, name):
             f = _num(val)
             if f is None:
                 raise ValueError(f"invalid numeric {name}: {val!r}")
             return f
+
+        if not isinstance(spec, dict):
+            raise ValueError("inject spec must be an object")
+        if spec.get("alt_m") is not None:
+            raise ValueError("ambiguous alt_m is not supported; provide rel_alt_m with drone, or alt_pressure_m / alt_hae_m with lat/lon")
 
         with self._lock:
             now = self.clock() if now is None else now
@@ -460,7 +667,10 @@ class TrafficService:
                 lat, lon = _req_num(spec["lat"], "lat"), _req_num(spec["lon"], "lon")
                 if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
                     raise ValueError("lat/lon out of range")
-                alt = _req_num(spec["alt_m"], "alt_m") if spec.get("alt_m") is not None else 0.0
+                alt_p = _req_num(spec["alt_pressure_m"], "alt_pressure_m") if spec.get("alt_pressure_m") is not None else None
+                alt_h = _req_num(spec["alt_hae_m"], "alt_hae_m") if spec.get("alt_hae_m") is not None else None
+                if alt_p is None and alt_h is None:
+                    raise ValueError("lat/lon injection requires alt_pressure_m and/or alt_hae_m")
             else:
                 d = (drones or {}).get(spec.get("drone") or "")
                 if not d:
@@ -469,18 +679,40 @@ class TrafficService:
                 e_m = _req_num(spec["east_m"], "east_m") if spec.get("east_m") is not None else 0.0
                 rel_alt = _req_num(spec["rel_alt_m"], "rel_alt_m") if spec.get("rel_alt_m") is not None else 0.0
                 lat, lon = _offset(d["lat"], d["lon"], n_m, e_m)
-                alt = (d.get("alt_m") or 0.0) + rel_alt
-            hdg = (_req_num(spec["heading_deg"], "heading_deg") % 360.0) if spec.get("heading_deg") is not None else 0.0
+                own = _own_from_drone(d)
+                own_p = own["own_alt_pressure_m"] if own["own_pressure_valid"] else None
+                own_h = own["own_alt_hae_m"] if own["own_hae_valid"] else None
+                if own_p is None and own_h is None:
+                    raise ValueError(f"drone {spec.get('drone')!r} has no valid pressure or HAE altitude")
+                alt_p = round(own_p + rel_alt, 1) if own_p is not None else None
+                alt_h = round(own_h + rel_alt, 1) if own_h is not None else None
+
+            raw_course = spec["course_deg"] if spec.get("course_deg") is not None else spec.get("heading_deg")
+            course = (_req_num(raw_course, "course_deg") % 360.0) if raw_course is not None else 0.0
             spd = _req_num(spec["speed_mps"], "speed_mps") if spec.get("speed_mps") is not None else 0.0
+            if spd < 0.0:
+                raise ValueError("speed_mps must be >= 0")
             vrate = _req_num(spec["vertical_rate_mps"], "vertical_rate_mps") if spec.get("vertical_rate_mps") is not None else 0.0
             icao = str(spec.get("icao") or f"~f0{len(self._inject) + 1:04x}").lower()
-            ac = {"icao": icao, "callsign": spec.get("callsign") or "DRILL", "lat": lat, "lon": lon,
-                  "alt_m": round(alt, 1), "alt_type": "geometric",
-                  "heading_deg": hdg,
-                  "ground_speed_mps": spd,
-                  "vertical_rate_mps": vrate,
-                  "squawk": spec.get("squawk"), "emitter_type": spec.get("emitter_type") or "A1",
-                  "age_s": 0.0, "source": "inject"}
+            ac = {
+                "icao": icao,
+                "callsign": spec.get("callsign") or "DRILL",
+                "lat": lat,
+                "lon": lon,
+                "alt_pressure_m": round(alt_p, 1) if alt_p is not None else None,
+                "alt_hae_m": round(alt_h, 1) if alt_h is not None else None,
+                "course_deg": course,
+                "heading_deg": course,
+                "ground_speed_mps": spd,
+                "vertical_rate_mps": vrate,
+                "baro_rate_mps": vrate if alt_p is not None else None,
+                "geom_rate_mps": vrate if alt_h is not None else None,
+                "squawk": spec.get("squawk"),
+                "emitter_type": spec.get("emitter_type") or "A1",
+                "age_s": 0.0,
+                "position_age_s": 0.0,
+                "source": "inject",
+            }
             self._inject[icao] = {"start": ac, "t0": now}
             log.info("traffic inject %s", icao)
             return dead_reckon(ac, 0.0)
@@ -513,21 +745,23 @@ class TrafficService:
         for icao, a in self._feed.items():
             age = max(0.0, now - a["_t"])
             dr = dead_reckon({k: v for k, v in a.items() if k != "_t"}, age)
-            entry = {**dr, "age_s": round(age, 1), "stale": bool(flying and age > STALE_S), "extrapolated": True}
+            entry = {**dr, "age_s": round(age, 1), "position_age_s": round(age, 1),
+                     "stale": bool(flying and age > STALE_S), "extrapolated": True}
             best[icao] = entry
             non_onboard[icao] = entry
         for (via_drone, icao), a in self._onboard.items():
             age = max(0.0, now - a["_t"])
             seen_onboard.setdefault(via_drone, set()).add(icao)
             dr = dead_reckon({k: v for k, v in a.items() if k != "_t"}, age)
-            entry = {**dr, "age_s": round(age, 1), "stale": bool(flying and age > STALE_S), "extrapolated": True}
+            entry = {**dr, "age_s": round(age, 1), "position_age_s": round(age, 1),
+                     "stale": bool(flying and age > STALE_S), "extrapolated": True}
             cur = best.get(icao)
             slack = 0.5 if (cur is not None and cur.get("source") != "onboard") else 0.0
             if cur is None or age <= cur["age_s"] + slack:
                 best[icao] = entry
         for icao, v in self._inject.items():
             dr = dead_reckon(v["start"], max(0.0, now - v["t0"]))
-            entry = {**dr, "age_s": 0.0, "stale": False, "extrapolated": True}
+            entry = {**dr, "age_s": 0.0, "position_age_s": 0.0, "stale": False, "extrapolated": True}
             best[icao] = entry
             non_onboard[icao] = entry
         return list(best.values()), non_onboard, seen_onboard
@@ -539,26 +773,64 @@ class TrafficService:
         with self._lock:
             now = self.clock() if now is None else now
             acs, _, _ = self._merged_tracks(now, drones)
-            return [{k: v for k, v in a.items() if k != "extrapolated"} for a in acs]
+            return [{k: v for k, v in a.items() if k not in ("extrapolated", "via")} for a in acs]
 
     # -- per tick ------------------------------------------------------------------
-    def tick(self, now=None):
-        """Poll if due, compute every drone's conflicts, publish traffic_feed, raise alerts."""
+    def tick(self, now=None, poll=True):
+        """Poll if due (unless poll=False), compute every drone's conflicts, publish typed /<drone>/traffic/feed,
+        raise alerts."""
         with self._tick_lock:
             now = self.clock() if now is None else now
             drones = self.drones_fn() or {}
-            self.poll(drones, now)
+            if poll:
+                self.poll(drones, now)
+            bvlos_on = bool(self.bvlos_fn()) if callable(self.bvlos_fn) else False
             with self._lock:
                 acs_raw, non_onboard, seen_onboard = self._merged_tracks(now, drones)
                 by_icao = {a["icao"]: a for a in acs_raw}
+                by_icao_int = {_icao_int(a["icao"]): a for a in acs_raw if _icao_int(a["icao"]) is not None}
                 conflicts = {}
                 pending_publishes = []
                 pending_alerts = []
                 f_ok = self._feed_ok_locked(now, drones)
+                feed_age = round(max(0.0, now - self.last_ok), 2) if self.last_ok is not None else None
                 src_name = self._source()
                 for name, d in drones.items():
-                    rows = [geometry(d, a, d.get("limits")) for a in acs_raw]
-                    rows = [r for r in rows if r["tier"] != "none"]
+                    st = self.status_for(name, now)
+                    d_eval = dict(d)
+                    if st and st.get("fresh") and st.get("own_pressure_valid"):
+                        d_eval["own_pressure_valid"] = True
+                        d_eval["own_alt_pressure_m"] = st["own_alt_pressure_m"]
+                    local_rows = [geometry(d_eval, a, d_eval.get("limits")) for a in acs_raw]
+                    local_rows = [r for r in local_rows if r is not None and r["tier"] != "none"]
+                    if st and st.get("fresh"):
+                        # Authoritative warning tier comes from the drone's onboard TrafficStatus;
+                        # local daa_geometry provides advisory/caution display for merged tracks.
+                        onboard_warns = {}
+                        for oc in st.get("conflicts") or []:
+                            if oc.get("tier") != "warning":
+                                continue
+                            o_int = _icao_int(oc.get("icao"))
+                            matched_ac = by_icao.get(oc.get("icao")) or (by_icao_int.get(o_int) if o_int is not None else None)
+                            canon_icao = matched_ac["icao"] if matched_ac is not None else oc["icao"]
+                            row = dict(oc)
+                            row["icao"] = canon_icao
+                            if not row.get("callsign") and matched_ac is not None:
+                                row["callsign"] = matched_ac.get("callsign")
+                            if matched_ac is not None:
+                                row["stale"] = bool(matched_ac.get("stale", False))
+                            onboard_warns[canon_icao] = row
+                        rows = list(onboard_warns.values())
+                        for lr in local_rows:
+                            if lr["icao"] in onboard_warns:
+                                continue
+                            if lr["tier"] == "warning":
+                                rows.append({**lr, "tier": "caution"})
+                            else:
+                                rows.append(lr)
+                    else:
+                        rows = local_rows
+
                     rows.sort(key=lambda r: (-TIERS.index(r["tier"]), r["range_m"]))
                     conflicts[name] = rows
                     tiers = {r["icao"]: r["tier"] for r in rows}
@@ -572,22 +844,37 @@ class TrafficService:
                         self._tiers[(name, i)] = t
                     if self.publish_fn:
                         own_onb = seen_onboard.get(name, ())
-                        feed_acs = []
-                        for r in rows:
-                            icao = r["icao"]
+                        feed_reports = []
+                        # Publish all non-own-onboard tracks within RADIUS_NM so onboard traffic_bridge evaluates everything.
+                        for a in acs_raw:
+                            icao = a["icao"]
                             if icao in own_onb:
                                 continue
                             base_ac = non_onboard.get(icao) or by_icao[icao]
                             if base_ac.get("source") == "onboard" and base_ac.get("via") == name:
                                 continue
-                            feed_acs.append({
-                                **{k: v for k, v in base_ac.items() if k != "via"},
-                                "tier": r["tier"],
-                                "px4_acts": r["px4_acts"],
-                            })
-                        msg = {"t": round(now, 2), "source": src_name, "feed_ok": f_ok, "aircraft": feed_acs}
+                            dn, de = _ne(d_eval["lat"], d_eval["lon"], base_ac["lat"], base_ac["lon"])
+                            if math.hypot(dn, de) > RADIUS_NM * NM:
+                                continue
+                            feed_reports.append(_aircraft_to_ros_report(base_ac, now))
+                        has_injected = any(r.get("source") == SOURCE_INJECTED for r in feed_reports)
+                        eff_source = "inject" if (src_name == "inject" or (not f_ok and has_injected)) else src_name
+                        eff_ok = bool(f_ok or (eff_source == "inject" and (has_injected or not bvlos_on)))
+                        eff_age = 0.0 if (eff_source == "inject" and has_injected and feed_age is None) else feed_age
+                        age_s, age_valid = _value_and_flag(eff_age)
+                        msg = {
+                            "header": _ros_header(now),
+                            "source": eff_source,
+                            "feed_ok": eff_ok,
+                            "px4_feed_ok": False,
+                            "feed_age_s": age_s,
+                            "feed_age_valid": age_valid,
+                            "bvlos_mode": bvlos_on,
+                            "aircraft": feed_reports,
+                        }
                         pending_publishes.append((name, msg))
-                for key in [k for k in self._tiers if k[1] not in by_icao]:
+                active_icaos = set(by_icao) | {r["icao"] for rs in conflicts.values() for r in rs}
+                for key in [k for k in self._tiers if k[1] not in active_icaos]:
                     del self._tiers[key]
                 self._conflicts = conflicts
             if self.publish_fn:
@@ -595,7 +882,7 @@ class TrafficService:
                     try:
                         self.publish_fn(name, msg)
                     except Exception:
-                        log.exception("traffic_feed publish failed for %s", name)
+                        log.exception("traffic/feed publish failed for %s", name)
             if self.alert_fn:
                 for name, r in pending_alerts:
                     try:
@@ -615,23 +902,96 @@ class TrafficService:
             now = self.clock() if now is None else now
             conflicts = {k: list(v) for k, v in self._conflicts.items()}
             acs, _, _ = self._merged_tracks(now, drones)
-            aircraft = [{k: v for k, v in a.items() if k != "extrapolated"} for a in acs]
+            aircraft = [{k: v for k, v in a.items() if k not in ("extrapolated", "via")} for a in acs]
             ok = self._feed_ok_locked(now, drones)
             age_s = round(now - self.last_ok, 1) if self.last_ok is not None else None
             polls = self.polls
             error = self.last_error
             backoff_s = round(max(0.0, self.backoff_until - now), 1)
-        return {"feed": {"source": self._source(), "enabled": self.enabled, "ok": ok,
-                         "age_s": age_s,
-                         "polling": bool(drones) and self.enabled,
-                         "polls": polls, "error": error,
-                         "backoff_s": backoff_s},
-                "aircraft": aircraft, "conflicts": conflicts}
+            onboard_status = {
+                n: {k: v for k, v in self.status_for(n, now).items() if k != "conflicts"}
+                for n in self._status
+                if self.status_for(n, now) is not None
+            }
+        return {
+            "feed": {
+                "source": self._source(),
+                "enabled": self.enabled,
+                "ok": ok,
+                "age_s": age_s,
+                "polling": bool(drones) and self.enabled,
+                "polls": polls,
+                "error": error,
+                "backoff_s": backoff_s,
+            },
+            "aircraft": aircraft,
+            "conflicts": conflicts,
+            "onboard_status": onboard_status,
+        }
+
+    def poll_in_background(self, now=None):
+        """Start a due ADS-B poll on its own thread; False when none is due or one is already running (the
+        pre-flight check's ensure_fresh holds the same lock)."""
+        drones = self.drones_fn() or {}
+        now = self.clock() if now is None else now
+        if not drones or not self._poll_lock.acquire(blocking=False):
+            return False
+        try:
+            with self._lock:
+                due = self.should_poll(drones, now)
+        except BaseException:
+            self._poll_lock.release()
+            raise
+        if not due:
+            self._poll_lock.release()
+            return False
+
+        def work():
+            try:
+                self._poll_locked(drones, now)
+            except Exception:
+                log.exception("ADS-B poll failed")
+            finally:
+                self._poll_lock.release()
+
+        threading.Thread(target=work, name="adsb-poll", daemon=True).start()
+        return True
+
+    def run_once(self):
+        """One cycle of the 1 Hz loop. The HTTP fetch never runs on this thread: a slow or failing ADS-B source must
+        not hold up /<drone>/traffic/feed, which traffic_bridge counts as lost after 5 s without a message
+        (surveillance lost)."""
+        self.poll_in_background()
+        self.tick(poll=False)
+
+    def next_poll_in(self, now=None):
+        """Seconds until the next periodic poll is due (POLL_S after the last one started), or None if none is."""
+        drones = self.drones_fn() or {}
+        with self._lock:
+            now = self.clock() if now is None else now
+            every = POLL_S if self._flying(drones) else IDLE_POLL_S
+            if every is None or not self.enabled or not drones:
+                return None
+            due = max(self.backoff_until, (self.last_poll + every) if self.last_poll is not None else now)
+            return max(0.0, due - now)
+
+    def poll_loop(self, idle_check=1.0):
+        """Polls exactly when due, not at the next 1 Hz tick: a tick-late start would push the retry after one
+        failed fetch past STALE_S."""
+        while not self._stop.is_set():
+            try:
+                self.poll_in_background()
+                wait = self.next_poll_in()
+            except Exception:
+                log.exception("ADS-B poll scheduling failed")
+                wait = None
+            self._stop.wait(idle_check if wait is None else min(idle_check, max(0.02, wait)))
 
     def run(self, every=1.0):
+        threading.Thread(target=self.poll_loop, name="adsb-poller", daemon=True).start()
         while not self._stop.wait(every):
             try:
-                self.tick()
+                self.tick(poll=False)
             except Exception:
                 log.exception("traffic tick failed")
 

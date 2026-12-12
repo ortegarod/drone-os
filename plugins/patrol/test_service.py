@@ -155,3 +155,75 @@ def test_patrol_and_ui_use_flight_area_ceiling_when_present(tmp_path):
     r_ceil = c.post("/jobs", json={"job": job, "args": {"route": route, "altitude": 40}}, headers=FLEET)
     assert r_ceil.status_code == 422 and "37" in r_ceil.json()["detail"]
     assert "f.flight_area" in c.get("/ui/job.js").text
+
+
+def test_start_refused_without_home(tmp_path):
+    fc, ff, app, c = make(tmp_path)
+    ff.states["drone2"]["home_valid"] = False
+    job = {"id": "jh", "drone": "drone2", "operator": "alice"}
+    r = c.post("/jobs", json={"job": job, "args": {"route": [[10, 0], [10, 10]]}}, headers=FLEET)
+    assert r.status_code == 422 and "PX4 Home is not known" in r.json()["detail"]
+    assert not [x for x in fc.calls if x[1].endswith("/patrol")]
+
+
+def test_api_snapshot_passes_the_api_home_not_a_height():
+    class C:
+        def request(self, method, path, body=None, raw=False, timeout=30):
+            return {"online": True, "raw": {"local_z": -5.0}, "home": {"lat": None, "lon": None, "valid": False}}
+    raw, online, home = service.ApiFleet(C()).snapshot("drone2")
+    assert online and home == {"lat": None, "lon": None, "valid": False}
+
+
+def test_report_positions_are_from_px4_home(tmp_path):
+    fc, ff, app, c = make(tmp_path)
+    # PX4 Home 20 m north, 5 m west and 1.2 m below the EKF origin
+    ff.states["drone2"].update(home_x=20.0, home_y=-5.0, home_z=-1.2, local_x=30.0, local_y=-5.0, local_z=-16.2)
+    job = {"id": "jp", "drone": "drone2", "operator": "alice"}
+    c.post("/jobs", json={"job": job, "args": {"route": [[10, 0], [10, 10]]}}, headers=FLEET)
+    rec = app.state.recorder
+    ff.status = {"mission_valid": True, "current_item": 1}
+    rec.tick()
+    rid = rec.list(limit=1)[0]["id"]
+    pt = rec.get(rid)["points"][0]
+    assert (pt["north"], pt["east"], pt["altitude"]) == (10.0, 0.0, 15.0) and pt["status"] == "reached"
+    ff.states["drone2"]["home_valid"] = False
+    ff.states["drone2"].update(arming_state="DISARMED", local_z=0.0)
+    rec.tick()
+    rep = rec.get(rid)
+    assert rep["landed"]["north"] is None and rep["landed"]["altitude"] is None
+    assert "position from Home unknown" in rep["summary"]
+
+
+def test_event_stream_sends_the_token_in_a_header_not_the_url(tmp_path, monkeypatch):
+    """A ?token= query string ends up in the fleet API's access log."""
+    import websockets
+
+    fc, _, app, _ = make(tmp_path)
+    fc.api, fc._token = "http://127.0.0.1:8090", "s3cret-plugin-token"
+    seen = []
+
+    class WS:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+    class Conn:
+        async def __aenter__(self):
+            app.state.stop.set()
+            return WS()
+
+        async def __aexit__(self, *a):
+            return False
+
+    def connect(url, **kw):
+        seen.append((url, kw))
+        return Conn()
+
+    monkeypatch.setattr(websockets, "connect", connect)
+    app.state.listen()
+    url, kw = seen[0]
+    assert url == "ws://127.0.0.1:8090/api/v1/events" and "s3cret" not in url
+    headers = kw.get("additional_headers") or kw.get("extra_headers")
+    assert headers == {"Authorization": "Bearer s3cret-plugin-token"}

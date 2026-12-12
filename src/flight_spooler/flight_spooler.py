@@ -6,8 +6,8 @@ data is lost when the cloud rosbridge/WAN link drops mid-flight through landing.
 
 Interfaces:
   Sub : /<drone>/drone_state          (drone_interfaces/msg/DroneState, BEST_EFFORT)
-  Sub : /<drone>/traffic_conflict     (std_msgs/msg/String JSON from traffic_bridge, RELIABLE)
-  Sub : /<drone>/traffic_avoidance    (std_msgs/msg/String JSON from drone_core, RELIABLE)
+  Sub : /<drone>/traffic/status       (drone_interfaces/msg/TrafficStatus from traffic_bridge, RELIABLE)
+  Sub : /<drone>/traffic/avoidance    (drone_interfaces/msg/TrafficAvoidance from drone_core, RELIABLE)
   Sub : /<drone>/mode_completed       (drone_interfaces/msg/ModeCompleted, RELIABLE)
         -> kept as "events" in the flight's .meta.json (fleet API command-log shape), so a flight
            flown without the ground link still reports its DAA and mode events after backfill.
@@ -55,11 +55,41 @@ MAX_CHUNK_LIMIT = 500
 DEFAULT_MAX_ULOG_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap for local .ulg hashing
 INDEX_REPUBLISH_PERIOD_S = 5.0
 MAX_ONBOARD_EVENTS = 500        # per flight; a DAA episode is a handful of events
+HOME_SETTLE_S = 10.0            # PX4 sets Home itself right after arming and at takeoff detection
 EVENT_AFTER_DISARM_S = 5.0      # PX4 reports AUTO_LAND complete around touchdown, sometimes after disarm
 RESUME_MAX_GAP_S = 120.0        # max wall-clock gap to resume an incomplete flight on restart
 MAVLINK_ULOG_PRE_ARM_S = 5.0    # earliest acceptable LOG_ENTRY mtime relative to arm_wall_t
 MAVLINK_ULOG_POST_DISARM_S = 120.0  # latest acceptable LOG_ENTRY mtime relative to disarm_wall_t
+MAVLINK_HEARTBEAT_WAIT_S = 5.0  # wait for PX4 HEARTBEAT before first send so udpin registers peer (mavutil.py:1094)
+GAP_REREQUEST_COOLDOWN_S = 1.0  # one LOG_REQUEST_DATA per missing offset until gap fills or cooldown elapses
+DEFAULT_ULOG_STALL_S = 10.0     # abort as pending when no new LOG_DATA bytes arrive for this long
+DEFAULT_ULOG_MIN_RATE_BPS = 20000.0  # floor payload rate (B/s) for progress-based download ceiling
+DEFAULT_ULOG_MAX_S = 1800.0     # upper bound (s) on a single ULog download attempt
+DEFAULT_ULOG_MAX_BYTES = 256 * 1024 * 1024  # largest .ulg downloaded over MAVLink; a 25 min X500 flight at the default
+#   SDLOG_PROFILE is ~75 MiB (~50 KiB/s). SITL logs ~200 KiB/s armed (EKF topics at full rate, compiled into SITL
+#   builds whatever the profile), so the sim raises it (config/sim/scripts/run.sh).
+DISARMED_ULOG_RETRY_PERIOD_S = 30.0  # retry pending ULog downloads while disarmed after a stall
 ERROR_LOG_THROTTLE_S = 5.0      # monotonic throttle interval for callback/disk error logs
+
+
+class UlogStallError(TimeoutError):
+    """Temporary link/transfer stall during MAVLink ULog resolution; flight stays 'pending' for retry."""
+
+    def __init__(self, message, bytes_downloaded=0, log_id=None, time_utc=None):
+        super().__init__(message)
+        self.bytes_downloaded = int(bytes_downloaded or 0)
+        self.log_id = log_id
+        self.time_utc = time_utc
+
+
+class UlogAbortedError(RuntimeError):
+    """MAVLink ULog download interrupted (e.g. vehicle re-armed or spooler closing); flight stays 'pending'."""
+
+    def __init__(self, message, bytes_downloaded=0, log_id=None, time_utc=None):
+        super().__init__(message)
+        self.bytes_downloaded = int(bytes_downloaded or 0)
+        self.log_id = log_id
+        self.time_utc = time_utc
 
 _PY_LOG = logging.getLogger("flight_spooler")
 _SAFE_FLIGHT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -176,6 +206,8 @@ def resolve_sitl_ulog(
     pre_arm_snapshot,
     arm_wall_t,
     disarm_wall_t,
+    min_mtime_utc=None,
+    max_mtime_utc=None,
     postflight_wait_s=1.4,
     settle_poll_s=0.35,
     max_wait_s=5.0,
@@ -219,6 +251,10 @@ def resolve_sitl_ulog(
             except OSError:
                 continue
             if st.st_size < 16:
+                continue
+            if min_mtime_utc is not None and st.st_mtime < float(min_mtime_utc):
+                continue
+            if max_mtime_utc is not None and st.st_mtime > float(max_mtime_utc):
                 continue
             prev = pre.get(rp)
             if prev is None:
@@ -298,30 +334,91 @@ def resolve_sitl_ulog(
     return rel_name, digest, size
 
 
+def _is_target_px4_heartbeat(msg, sysid):
+    if msg is None:
+        return False
+    if hasattr(msg, "get_srcSystem") and msg.get_srcSystem() != sysid:
+        return False
+    if hasattr(msg, "get_srcComponent") and msg.get_srcComponent() != 1:
+        return False
+    # MAV_AUTOPILOT_INVALID == 8 (GCS / non-autopilot components)
+    if getattr(msg, "autopilot", 12) == 8:
+        return False
+    return True
+
+
+def matching_log_entries(entries, min_mtime, max_mtime, exclude_ids=None, exclude_mtimes=None):
+    """LOG_ENTRY (id, time_utc, size) tuples that can be this flight's log: mtime in [min_mtime, max_mtime], not
+    empty, and not a log another flight already claimed. Claims are matched by mtime: PX4 v1.15 numbers its logs in
+    directory-scan order on every LOG_REQUEST_LIST (MavlinkLogHandler::_init_list_helper), so a new log can take an
+    id a past flight's log had, and excluding by id dropped the new flight's own log ("not_found")."""
+    ids, mtimes = set(exclude_ids or ()), {int(t) for t in (exclude_mtimes or ())}
+    return [
+        e for e in entries
+        if e[0] not in ids and int(e[1]) not in mtimes and e[2] >= 16 and e[1] > 86400 and min_mtime <= e[1] <= max_mtime
+    ]
+
+
 def resolve_mavlink_ulog(
     mavlink_url,
     sysid=1,
     arm_wall_t=0.0,
     disarm_wall_t=0.0,
+    min_mtime_utc=None,
+    max_mtime_utc=None,
+    exclude_log_ids=None,
+    exclude_log_mtimes=None,
     postflight_wait_s=1.4,
-    timeout_s=45.0,
-    max_bytes=256 * 1024 * 1024,
+    timeout_s=None,
+    stall_s=DEFAULT_ULOG_STALL_S,
+    min_rate_bps=DEFAULT_ULOG_MIN_RATE_BPS,
+    max_s=DEFAULT_ULOG_MAX_S,
+    heartbeat_wait_s=MAVLINK_HEARTBEAT_WAIT_S,
+    max_bytes=DEFAULT_ULOG_MAX_BYTES,
+    abort_event=None,
+    progress_cb=None,
     conn_factory=None,
+    clock=None,
+    sleep=None,
     logger=None,
     status_out=None,
 ):
     """Fetch and stream-hash this flight's PX4 .ulg over MAVLink LOG_REQUEST_LIST / LOG_REQUEST_DATA.
 
-    Fails closed: selects a LOG_ENTRY only when its mtime (LOG_ENTRY.time_utc) falls within
-    [arm_wall_t - 5 s, disarm_wall_t + 120 s]. Never invents a file name (returns None for file path
-    and records px4_log_id and px4_log_mtime_utc in status_out).
+    Fails closed: waits for a PX4 HEARTBEAT from sysid/compid 1 before sending (pymavlink udpin drops
+    outbound packets until the peer address is learned from an inbound packet), selects a LOG_ENTRY only
+    when its mtime (LOG_ENTRY.time_utc) falls within [arm_wall_t - 5 s, disarm_wall_t + 120 s], uses a
+    progress-based ceiling max(60 s, size / min_rate_bps + 30 s) capped at max_s with stall_s no-progress
+    detection, and sends at most one LOG_REQUEST_DATA per gap until the gap fills or 1 s passes. Never
+    invents a file name (returns None for file path and records px4_log_id and px4_log_mtime_utc).
     """
+    _clock = clock or time.monotonic
+    _sleep = sleep or time.sleep
+
+    def _check_abort(cur_bytes=0, cur_id=None, cur_mtime=None):
+        if abort_event is not None and abort_event.is_set():
+            if isinstance(status_out, dict):
+                status_out["px4_ulog_bytes"] = int(cur_bytes)
+            raise UlogAbortedError(
+                "MAVLink ULog download aborted",
+                bytes_downloaded=cur_bytes,
+                log_id=cur_id,
+                time_utc=cur_mtime,
+            )
+
     if not mavlink_url:
         if isinstance(status_out, dict):
             status_out["px4_ulog_status"] = "not_found"
         return None, None, None
+
     if postflight_wait_s > 0:
-        time.sleep(postflight_wait_s)
+        wait_rem = float(postflight_wait_s)
+        while wait_rem > 0:
+            _check_abort()
+            step = min(0.1, wait_rem) if abort_event is not None else wait_rem
+            _sleep(step)
+            wait_rem -= step
+    _check_abort()
 
     if conn_factory is None:
         from pymavlink import mavutil
@@ -330,22 +427,50 @@ def resolve_mavlink_ulog(
     else:
         conn = conn_factory(mavlink_url)
 
-    deadline = time.monotonic() + max(2.0, float(timeout_s))
+    explicit_deadline = (_clock() + max(2.0, float(timeout_s))) if timeout_s is not None else None
+    sent_request = False
     try:
+        hb_wait = max(0.05, float(heartbeat_wait_s))
+        hb_deadline = _clock() + hb_wait
+        if explicit_deadline is not None:
+            hb_deadline = min(explicit_deadline, hb_deadline)
+        got_hb = False
+        while _clock() < hb_deadline:
+            _check_abort()
+            t_before = _clock()
+            rem_hb = max(0.05, min(0.5, hb_deadline - t_before))
+            hb = conn.recv_match(type=["HEARTBEAT"], blocking=True, timeout=rem_hb)
+            if _is_target_px4_heartbeat(hb, sysid):
+                got_hb = True
+                break
+            if hb is None and (_clock() - t_before) < 1e-3 and _clock() < hb_deadline:
+                _sleep(min(0.05, max(0.001, hb_deadline - _clock())))
+        if not got_hb:
+            raise UlogStallError(f"Timed out waiting {hb_wait:.1f}s for PX4 HEARTBEAT from sysid={sysid} compid=1")
+
         # start=0 forces PX4 MavlinkLogHandler::_log_request_list to rescan kLogRoot (mavlink_log_handler.cpp:143-159).
+        sent_request = True
         conn.mav.log_request_list_send(sysid, 1, 0, 0xFFFF)
         entries = {}
         expected_last = None
-        list_deadline = min(deadline, time.monotonic() + 6.0)
-        while time.monotonic() < list_deadline:
+        list_deadline = _clock() + 6.0
+        if explicit_deadline is not None:
+            list_deadline = min(explicit_deadline, list_deadline)
+        while _clock() < list_deadline:
+            _check_abort()
+            t_before = _clock()
             msg = conn.recv_match(
                 type=["LOG_ENTRY"],
                 blocking=True,
-                timeout=max(0.05, min(1.0, list_deadline - time.monotonic())),
+                timeout=max(0.05, min(0.5, list_deadline - t_before)),
             )
             if msg is None:
                 if expected_last is not None and len(entries) >= expected_last + 1:
                     break
+                if (_clock() - t_before) < 1e-3 and _clock() < list_deadline:
+                    _sleep(min(0.2, max(0.001, list_deadline - _clock())))
+                    if _clock() >= list_deadline:
+                        break
                 missing_start = (
                     next((i for i in range(expected_last + 1) if i not in entries), 0)
                     if expected_last is not None and entries
@@ -383,18 +508,22 @@ def resolve_mavlink_ulog(
             return None, None, None
 
         min_mtime = arm_wall_t - MAVLINK_ULOG_PRE_ARM_S
+        if min_mtime_utc is not None:
+            min_mtime = max(min_mtime, float(min_mtime_utc))
         max_mtime = disarm_wall_t + MAVLINK_ULOG_POST_DISARM_S
-        matching_entries = [
-            e for e in entries.values()
-            if e[2] >= 16 and e[1] > 86400 and min_mtime <= e[1] <= max_mtime
-        ]
+        if max_mtime_utc is not None:
+            max_mtime = min(max_mtime, float(max_mtime_utc))
+        matching_entries = matching_log_entries(entries.values(), min_mtime, max_mtime, exclude_log_ids, exclude_log_mtimes)
         if not matching_entries:
+            unknown_clock = any(e[2] >= 16 and e[1] <= 86400 for e in entries.values())
             if isinstance(status_out, dict):
                 status_out["px4_ulog_status"] = "not_found"
+                if unknown_clock:
+                    status_out["px4_ulog_error"] = "PX4 log time unknown"
             _warn_log(
                 logger,
                 f"no MAVLink LOG_ENTRY mtime within [{min_mtime:.1f}, {max_mtime:.1f}] "
-                f"(saw {len(entries)} log(s)); refusing fallback",
+                f"(saw {len(entries)} log(s){', PX4 log time unknown' if unknown_clock else ''}); refusing fallback",
             )
             return None, None, None
 
@@ -409,6 +538,7 @@ def resolve_mavlink_ulog(
         )
         ambiguous = len(matching_entries) > 1
         log_id, time_utc, total_size = matching_entries[0]
+        mtime_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time_utc))
         if ambiguous:
             _warn_log(
                 logger,
@@ -419,27 +549,70 @@ def resolve_mavlink_ulog(
         if max_bytes and total_size > max_bytes:
             raise ValueError(f"MAVLink log {log_id} size {total_size} exceeds cap {max_bytes}")
 
+        if isinstance(status_out, dict):
+            status_out["px4_log_id"] = int(log_id)
+            status_out["px4_log_mtime_utc"] = mtime_iso
+            status_out["px4_ulog_bytes"] = 0
+        if progress_cb is not None:
+            progress_cb(0, int(total_size), int(log_id), mtime_iso)
+
+        dl_start = _clock()
+        if explicit_deadline is not None:
+            deadline = explicit_deadline
+            budget_s = max(0.1, deadline - dl_start)
+        else:
+            eff_min_rate = max(1.0, float(min_rate_bps))
+            eff_max_s = max(5.0, float(max_s))
+            budget_s = min(eff_max_s, max(60.0, float(total_size) / eff_min_rate + 30.0))
+            deadline = dl_start + budget_s
+
+        eff_stall_s = max(0.2, float(stall_s))
+        if timeout_s is not None:
+            eff_stall_s = min(eff_stall_s, max(0.2, float(timeout_s)))
+
         hasher = hashlib.sha256()
         offset = 0
         header_buf = bytearray()
         window = 64 * 1024
+        last_progress_mono = dl_start
+        last_cb_mono = dl_start
+        last_cb_ofs = 0
 
-        while offset < total_size and time.monotonic() < deadline:
+        while offset < total_size and _clock() < deadline:
+            _check_abort(offset, int(log_id), mtime_iso)
             req_cnt = min(window, total_size - offset)
             conn.mav.log_request_data_send(sysid, 1, log_id, offset, req_cnt)
             win_end = offset + req_cnt
-            stall_retries = 0
-            while offset < win_end and time.monotonic() < deadline:
+            gap_req_offset = None
+            gap_req_mono = None
+            while offset < win_end and _clock() < deadline:
+                _check_abort(offset, int(log_id), mtime_iso)
+                t_before = _clock()
+                stall_deadline = last_progress_mono + eff_stall_s
+                wait_t = max(0.05, min(0.5, deadline - t_before, stall_deadline - t_before))
                 pkt = conn.recv_match(
                     type=["LOG_DATA"],
                     blocking=True,
-                    timeout=max(0.05, min(1.0, deadline - time.monotonic())),
+                    timeout=wait_t,
                 )
                 if pkt is None:
-                    stall_retries += 1
-                    if stall_retries > 4:
-                        raise TimeoutError(f"Timeout receiving LOG_DATA for id={log_id} at ofs={offset}")
-                    conn.mav.log_request_data_send(sysid, 1, log_id, offset, win_end - offset)
+                    if (_clock() - t_before) < 1e-3 and _clock() < min(deadline, stall_deadline):
+                        _sleep(min(0.2, max(0.001, min(deadline, stall_deadline) - _clock())))
+                    now_m = _clock()
+                    _check_abort(offset, int(log_id), mtime_iso)
+                    if (now_m - last_progress_mono) >= eff_stall_s:
+                        if isinstance(status_out, dict):
+                            status_out["px4_ulog_bytes"] = int(offset)
+                        raise UlogStallError(
+                            f"MAVLink LOG_DATA stalled for {now_m - last_progress_mono:.1f}s at {offset}/{total_size} B (id={log_id})",
+                            bytes_downloaded=offset,
+                            log_id=int(log_id),
+                            time_utc=mtime_iso,
+                        )
+                    if now_m < deadline:
+                        conn.mav.log_request_data_send(sysid, 1, log_id, offset, win_end - offset)
+                        gap_req_offset = offset
+                        gap_req_mono = now_m
                     continue
                 if hasattr(pkt, "get_srcSystem") and pkt.get_srcSystem() != sysid:
                     continue
@@ -458,46 +631,109 @@ def resolve_mavlink_ulog(
                             raise ValueError(f"Invalid ULog v1 magic in MAVLink log id={log_id}")
                     hasher.update(raw)
                     offset += pkt_cnt
-                    stall_retries = 0
+                    now_p = _clock()
+                    last_progress_mono = now_p
+                    if gap_req_offset is not None and offset > gap_req_offset:
+                        gap_req_offset = None
+                        gap_req_mono = None
+                    if progress_cb is not None and (
+                        offset == total_size or (now_p - last_cb_mono) >= 1.0 or (offset - last_cb_ofs) >= window
+                    ):
+                        last_cb_mono = now_p
+                        last_cb_ofs = offset
+                        progress_cb(int(offset), int(total_size), int(log_id), mtime_iso)
                 elif pkt_ofs > offset:
-                    # Dropped frame: re-request from exact missing offset.
-                    conn.mav.log_request_data_send(sysid, 1, log_id, offset, win_end - offset)
+                    # Dropped frame: re-request once per gap and ignore further out-of-order packets
+                    # until the gap fills or GAP_REREQUEST_COOLDOWN_S passes.
+                    now_m = _clock()
+                    if (now_m - last_progress_mono) >= eff_stall_s:
+                        if isinstance(status_out, dict):
+                            status_out["px4_ulog_bytes"] = int(offset)
+                        raise UlogStallError(
+                            f"MAVLink LOG_DATA stalled for {now_m - last_progress_mono:.1f}s at {offset}/{total_size} B (id={log_id})",
+                            bytes_downloaded=offset,
+                            log_id=int(log_id),
+                            time_utc=mtime_iso,
+                        )
+                    if gap_req_offset != offset or gap_req_mono is None or (now_m - gap_req_mono) >= GAP_REREQUEST_COOLDOWN_S:
+                        conn.mav.log_request_data_send(sysid, 1, log_id, offset, win_end - offset)
+                        gap_req_offset = offset
+                        gap_req_mono = now_m
 
+        _check_abort(offset, int(log_id), mtime_iso)
         if offset != total_size:
-            raise TimeoutError(f"Incomplete MAVLink log {log_id}: got {offset}/{total_size} B")
+            if isinstance(status_out, dict):
+                status_out["px4_ulog_bytes"] = int(offset)
+            now_end = _clock()
+            if (now_end - last_progress_mono) >= eff_stall_s:
+                raise UlogStallError(
+                    f"MAVLink LOG_DATA stalled for {now_end - last_progress_mono:.1f}s at {offset}/{total_size} B (id={log_id})",
+                    bytes_downloaded=offset,
+                    log_id=int(log_id),
+                    time_utc=mtime_iso,
+                )
+            raise TimeoutError(
+                f"Incomplete MAVLink log {log_id}: got {offset}/{total_size} B before {budget_s:.1f}s ceiling"
+            )
 
-        mtime_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time_utc))
+        dl_elapsed = max(0.0, _clock() - dl_start)
+        dl_s = round(dl_elapsed, 2)
+        rate_bps = round(float(total_size) / max(1e-3, dl_elapsed), 1)
         if isinstance(status_out, dict):
             status_out["px4_log_id"] = int(log_id)
             status_out["px4_log_mtime_utc"] = mtime_iso
             status_out["px4_ulog_ambiguous"] = bool(ambiguous)
             status_out["px4_ulog_status"] = "ambiguous" if ambiguous else "ok"
+            status_out["px4_ulog_bytes"] = int(total_size)
+            status_out["px4_ulog_download_s"] = dl_s
+            status_out["px4_ulog_rate_Bps"] = rate_bps
         return None, hasher.hexdigest(), total_size
     finally:
-        try:
-            conn.mav.log_request_end_send(sysid, 1)
-        except Exception:
-            pass
+        if sent_request:
+            try:
+                conn.mav.log_request_end_send(sysid, 1)
+            except Exception:
+                pass
         try:
             conn.close()
         except Exception:
             pass
 
 
-def drone_state_to_sample(msg, home_z=0.0, fallback_now=None):
-    """Convert a drone_interfaces/msg/DroneState ROS message (or dict) into a JSON-safe sample dict."""
+def _state_field(msg, key, default=None):
+    return msg.get(key, default) if isinstance(msg, dict) else getattr(msg, key, default)
+
+
+def home_of_state(msg):
+    """drone_core's PX4 Home from a DroneState message (or dict) as recorded in flight metadata, or None while
+    drone_core reports it invalid."""
+    if not bool(_state_field(msg, "home_valid", False)):
+        return None
+    out = {k: _clean_float(_state_field(msg, f"home_{k}")) for k in ("lat", "lon", "alt_amsl", "x", "y", "z")}
+    try:
+        out["update_count"] = int(_state_field(msg, "home_update_count", 0) or 0)
+    except (TypeError, ValueError):
+        out["update_count"] = 0
+    return out
+
+
+def drone_state_to_sample(msg, fallback_now=None):
+    """Convert a drone_interfaces/msg/DroneState ROS message (or dict) into a JSON-safe sample dict.
+
+    height_above_home is drone_core's height above PX4 Home (null while unknown). Samples recorded before it
+    existed carry "agl" instead (height above the local z last seen disarmed)."""
+    hah = _clean_float(_state_field(msg, "height_above_home"), ndigits=2)
     if isinstance(msg, dict):
         hdr = msg.get("header") or {}
         st = hdr.get("stamp") or {}
         sec = int(st.get("sec") or 0)
         nsec = int(st.get("nanosec") or 0)
         stamp_t = (sec + nsec * 1e-9) if sec > 0 else float(msg.get("t") or fallback_now or time.time())
-        raw_lz = _clean_float(msg.get("local_z"))
         hdg_valid = msg.get("compass_heading_valid") is not False
         hdg = _clean_float(msg.get("compass_heading")) if hdg_valid else None
         out = dict(msg)
         out["t"] = round(float(stamp_t), 3)
-        out["agl"] = None if (home_z is None or raw_lz is None) else round(float(home_z - raw_lz), 2)
+        out["height_above_home"] = hah
         out["compass_heading_valid"] = bool(hdg_valid and hdg is not None)
         if not hdg_valid:
             out["compass_heading"] = None
@@ -519,7 +755,7 @@ def drone_state_to_sample(msg, home_z=0.0, fallback_now=None):
 
     return {
         "t": round(float(stamp_t), 3),
-        "agl": None if (home_z is None or raw_local_z is None) else round(float(home_z - raw_local_z), 2),
+        "height_above_home": hah,
         "header": {
             "stamp": {"sec": sec, "nanosec": nsec},
             "frame_id": str(msg.header.frame_id),
@@ -581,6 +817,7 @@ def drone_state_to_sample(msg, home_z=0.0, fallback_now=None):
         "nav_state_user_intention": str(msg.nav_state_user_intention),
         "battery_low_remaining_time": bool(msg.battery_low_remaining_time),
         "home_position_valid": bool(msg.home_position_valid),
+        "home_valid": bool(getattr(msg, "home_valid", False)),
         "target_valid": bool(msg.target_valid),
         "target_lat": _clean_float(msg.target_lat, 0.0),
         "target_lon": _clean_float(msg.target_lon, 0.0),
@@ -594,6 +831,10 @@ def drone_state_to_sample(msg, home_z=0.0, fallback_now=None):
         "pitch_deg": _clean_float(msg.pitch_deg),
         "position_trusted": bool(msg.position_trusted),
         "estimator_warnings": [str(x) for x in msg.estimator_warnings],
+        # PX4 disarmed while airborne (latched by drone_core until the next arm) and why: the flight report
+        # headlines it and stops reading the fall as flight data.
+        "disarmed_in_air": bool(getattr(msg, "disarmed_in_air", False)),
+        "last_disarm_reason": str(getattr(msg, "last_disarm_reason", "") or "") or None,
     }
 
 
@@ -607,9 +848,13 @@ class FlightSpoolerEngine:
         rate_hz=DEFAULT_RATE_HZ,
         max_flights=DEFAULT_MAX_FLIGHTS,
         max_disk_bytes=DEFAULT_MAX_DISK_BYTES,
-        ulog_dir=None,
+        ulog_crosscheck_dir=None,
         mavlink_url=None,
         sysid=1,
+        ulog_stall_s=DEFAULT_ULOG_STALL_S,
+        ulog_min_rate_bps=DEFAULT_ULOG_MIN_RATE_BPS,
+        ulog_max_s=DEFAULT_ULOG_MAX_S,
+        ulog_max_bytes=DEFAULT_ULOG_MAX_BYTES,
         ulog_resolver=None,
         on_index_changed=None,
         logger=None,
@@ -623,23 +868,40 @@ class FlightSpoolerEngine:
         self.sample_period_s = 1.0 / self.rate_hz
         self.max_flights = max(1, int(max_flights))
         self.max_disk_bytes = max(1024 * 1024, int(max_disk_bytes)) if max_disk_bytes else 0
-        self.ulog_dir = Path(ulog_dir).expanduser() if ulog_dir else None
+        self.ulog_crosscheck_dir = Path(ulog_crosscheck_dir).expanduser() if ulog_crosscheck_dir else None
         self.mavlink_url = mavlink_url or None
         self.sysid = int(sysid)
+        self.ulog_stall_s = max(0.2, float(ulog_stall_s))
+        self.ulog_min_rate_bps = max(1.0, float(ulog_min_rate_bps))
+        self.ulog_max_s = max(5.0, float(ulog_max_s))
+        self.ulog_max_bytes = max(1024 * 1024, int(ulog_max_bytes))
         self._ulog_resolver = ulog_resolver
         self._on_index_changed = on_index_changed
         self._log = logger
 
         self._lock = threading.Lock()
-        self._disarmed_z = None
         self._startup_pending = True
         self._active = None  # dict while ARMED
+        self._active_warnings = set()  # active warning ICAOs in the current flight
         self._flights = {}   # flight_id -> metadata dict (for self.drone only)
+        self._pre_ulog_snaps = {}  # flight_id -> pre-arm snapshot dict
         self._ulog_threads = []
+        self._ulog_worker_thread = None
+        self._ulog_abort = threading.Event()
+        self._ulog_wake = threading.Event()
+        self._ulog_closed = False
+        self._last_ulog_pass_mono = None
         self._err_throttle = {}
 
         self._load_existing()
         self._prune_locked()
+        with self._lock:
+            if (
+                self._has_ulog_source()
+                and not any(not m.get("complete") for m in self._flights.values())
+                and self._retryable_flight_ids_locked()
+            ):
+                self._ensure_ulog_worker_locked()
 
     def _info(self, text):
         if self._log is not None:
@@ -745,6 +1007,7 @@ class FlightSpoolerEngine:
                 last_disarmed = False
                 inferred_home_z = None
                 inferred_home_unknown = None
+                any_height_above_home = None   # None: no row carries height_above_home (older format)
 
                 try:
                     with jp.open("rb") as fp:
@@ -764,7 +1027,12 @@ class FlightSpoolerEngine:
                                 start_t = t
                             if t is not None:
                                 end_t = t
-                            if inferred_home_unknown is None:
+                            if "height_above_home" in row:
+                                if _clean_float(row.get("height_above_home")) is not None:
+                                    any_height_above_home = True
+                                elif any_height_above_home is None:
+                                    any_height_above_home = False
+                            elif inferred_home_unknown is None:
                                 row_agl = _clean_float(row.get("agl"))
                                 row_lz = _clean_float(row.get("local_z"))
                                 if row.get("agl") is None and "agl" in row:
@@ -788,18 +1056,22 @@ class FlightSpoolerEngine:
                 if start_t is None:
                     start_t = self._fallback_start_time(fid, prev_meta, jp)
 
-                if "home_z" in prev_meta or "home_unknown" in prev_meta:
+                if "home" in prev_meta:
+                    home_fields = self._home_fields(prev_meta)
+                elif "home_z" in prev_meta or "home_unknown" in prev_meta:
                     home_unknown = bool(prev_meta.get("home_unknown")) or prev_meta.get("home_z") is None
-                    home_z = None if home_unknown else _clean_float(prev_meta.get("home_z"), 0.0)
+                    home_fields = {
+                        "home_z": None if home_unknown else _clean_float(prev_meta.get("home_z"), 0.0),
+                        "home_unknown": home_unknown,
+                    }
+                elif any_height_above_home is not None:
+                    home_fields = {"home": None, "home_unknown": not any_height_above_home}
                 elif inferred_home_unknown is True:
-                    home_unknown = True
-                    home_z = None
+                    home_fields = {"home_z": None, "home_unknown": True}
                 elif inferred_home_z is not None:
-                    home_unknown = False
-                    home_z = inferred_home_z
+                    home_fields = {"home_z": inferred_home_z, "home_unknown": False}
                 else:
-                    home_unknown = True
-                    home_z = None
+                    home_fields = {"home": None, "home_unknown": True}
 
                 complete = bool(count > 0 and (last_disarmed or prev_meta.get("complete")))
                 interrupted = bool(not complete or truncated_lines > 0 or prev_meta.get("interrupted"))
@@ -810,8 +1082,7 @@ class FlightSpoolerEngine:
                     "drone": prev_meta.get("drone") or self.drone,
                     "start_time": start_t,
                     "end_time": end_t,
-                    "home_z": home_z,
-                    "home_unknown": home_unknown,
+                    **home_fields,
                     "samples_count": count,
                     "samples_missing": False,
                     "complete": complete,
@@ -853,16 +1124,21 @@ class FlightSpoolerEngine:
             end_t = _clean_float(src.get("end_time"))
             if end_t is None or end_t < start_t:
                 end_t = start_t
-            home_unknown = True if src.get("home_z") is None else bool(src.get("home_unknown"))
-            home_z = None if home_unknown else _clean_float(src.get("home_z"), 0.0)
+            if "home" in src:
+                home_fields = self._home_fields(src)
+            else:
+                home_unknown = True if src.get("home_z") is None else bool(src.get("home_unknown"))
+                home_fields = {
+                    "home_z": None if home_unknown else _clean_float(src.get("home_z"), 0.0),
+                    "home_unknown": home_unknown,
+                }
             orphan_meta = dict(src)
             orphan_meta.update({
                 "id": mfid,
                 "drone": src.get("drone") or self.drone,
                 "start_time": start_t,
                 "end_time": end_t,
-                "home_z": home_z,
-                "home_unknown": home_unknown,
+                **home_fields,
                 "samples_count": 0,
                 "samples_missing": True,
                 "complete": True,
@@ -880,6 +1156,12 @@ class FlightSpoolerEngine:
                 except OSError:
                     pass
             self._warn(f"{self.drone}: preserved orphan metadata file {mp.name} (samples_missing=True)")
+
+    @staticmethod
+    def _home_fields(meta):
+        """Home metadata as recorded by this version: home = PX4 Home (None if never valid in the flight)."""
+        home = meta.get("home")
+        return {"home": home if isinstance(home, dict) else None, "home_unknown": bool(meta.get("home_unknown"))}
 
     def _allocate_flight_id(self, start_t):
         ts_str = time.strftime("%Y%m%d-%H%M%S", time.gmtime(start_t))
@@ -954,6 +1236,7 @@ class FlightSpoolerEngine:
                     "id": m["id"],
                     "start_time": m.get("start_time"),
                     "end_time": m.get("end_time"),
+                    "home": m.get("home"),
                     "home_z": m.get("home_z"),
                     "home_unknown": bool(m.get("home_unknown")),
                     "samples_count": int(m.get("samples_count") or 0),
@@ -966,7 +1249,12 @@ class FlightSpoolerEngine:
                     "px4_ulog_file": m.get("px4_ulog_file"),
                     "px4_ulog_sha256": m.get("px4_ulog_sha256"),
                     "px4_ulog_size": m.get("px4_ulog_size"),
+                    "px4_ulog_bytes": m.get("px4_ulog_bytes"),
                     "px4_ulog_status": m.get("px4_ulog_status"),
+                    "px4_ulog_download_s": m.get("px4_ulog_download_s"),
+                    "px4_ulog_rate_Bps": m.get("px4_ulog_rate_Bps"),
+                    "px4_ulog_crosscheck": m.get("px4_ulog_crosscheck"),
+                    "px4_ulog_error": m.get("px4_ulog_error"),
                     "px4_log_id": m.get("px4_log_id"),
                     "px4_log_mtime_utc": m.get("px4_log_mtime_utc"),
                     "px4_ulog_ambiguous": bool(m.get("px4_ulog_ambiguous")),
@@ -1013,35 +1301,39 @@ class FlightSpoolerEngine:
 
         raw_arm = msg.get("arming_state") if isinstance(msg, dict) else msg.arming_state
         arming_state = str(raw_arm) if raw_arm is not None else ""
-        raw_z = _clean_float(msg.get("local_z") if isinstance(msg, dict) else msg.local_z)
         is_armed = arming_state == "ARMED"
         is_disarmed = arming_state == "DISARMED"
 
         notify = False
-        finalize_args = None
         deferred_err = None
 
         with self._lock:
             if self._active is None:
                 if is_disarmed:
                     self._startup_pending = False
-                    if raw_z is not None:
-                        self._disarmed_z = raw_z
+                    if (
+                        self._has_ulog_source()
+                        and self._retryable_flight_ids_locked()
+                        and (
+                            self._last_ulog_pass_mono is None
+                            or (mono - self._last_ulog_pass_mono) >= DISARMED_ULOG_RETRY_PERIOD_S
+                        )
+                    ):
+                        self._ensure_ulog_worker_locked()
                     return False
                 if not is_armed:
-                    # UNKNOWN / empty / unexpected arming_state carries no information:
-                    # never open a flight and never overwrite _disarmed_z.
+                    # UNKNOWN / empty / unexpected arming_state carries no information: never open a flight.
                     return False
 
+                # Vehicle armed: abort any in-progress MAVLink ULog download (sends LOG_REQUEST_END, resumes after disarm).
+                self._ulog_abort.set()
                 was_startup = self._startup_pending
                 self._startup_pending = False
                 resumed_meta, gap_s = self._find_resumable_flight_locked(wall) if was_startup else (None, None)
 
                 if resumed_meta is not None:
                     fid = resumed_meta["id"]
-                    home_unknown = bool(resumed_meta.get("home_unknown")) or resumed_meta.get("home_z") is None
-                    home_z = None if home_unknown else float(resumed_meta["home_z"])
-                    sample = drone_state_to_sample(msg, home_z=home_z, fallback_now=wall)
+                    sample = drone_state_to_sample(msg, fallback_now=wall)
                     prev_last_t = _clean_float(resumed_meta.get("end_time"), sample["t"])
                     if sample["t"] < prev_last_t:
                         sample["t"] = prev_last_t
@@ -1056,10 +1348,9 @@ class FlightSpoolerEngine:
                         raise
 
                     meta = dict(resumed_meta)
+                    meta.setdefault("home", None)
                     meta.update({
                         "end_time": None,
-                        "home_z": round(float(home_z), 4) if home_z is not None else None,
-                        "home_unknown": home_unknown,
                         "samples_count": int(resumed_meta.get("samples_count") or 0) + 1,
                         "complete": False,
                         "resumed_after_gap": gap_s,
@@ -1068,7 +1359,7 @@ class FlightSpoolerEngine:
                         "id": fid,
                         "fp": fp,
                         "meta": meta,
-                        "home_z": home_z,
+                        "home_count": meta["home"].get("update_count") if isinstance(meta["home"], dict) else None,
                         "arm_wall_t": float(meta.get("start_time") or wall),
                         "pre_ulog_snap": {},
                         "next_mono": mono + self.sample_period_s,
@@ -1078,20 +1369,16 @@ class FlightSpoolerEngine:
                         "last_fs_reasons": tuple(sample.get("failsafe_reasons") or ()),
                     }
                     self._flights[fid] = meta
-                    self._write_meta_atomic(fid, meta)
+                    if not self._note_home_locked(msg, wall):
+                        self._write_meta_atomic(fid, meta)
                     self._info(f"{self.drone}: resumed onboard flight {fid} after {gap_s:.2f}s gap")
                     notify = True
                 else:
-                    if self._disarmed_z is not None:
-                        home_z = float(self._disarmed_z)
-                        home_unknown = False
-                    else:
-                        home_z = None
-                        home_unknown = True
-                    sample = drone_state_to_sample(msg, home_z=home_z, fallback_now=wall)
+                    home = home_of_state(msg)
+                    sample = drone_state_to_sample(msg, fallback_now=wall)
                     start_t = sample["t"]
                     fid = self._allocate_flight_id(start_t)
-                    pre_snap = snapshot_ulog_dir(self.ulog_dir) if self.ulog_dir else {}
+                    pre_snap = snapshot_ulog_dir(self.ulog_crosscheck_dir) if self.ulog_crosscheck_dir else {}
                     jp = self._jsonl_path(fid)
                     fp = jp.open("a", encoding="utf-8", buffering=1)
                     try:
@@ -1106,8 +1393,8 @@ class FlightSpoolerEngine:
                         "drone": self.drone,
                         "start_time": start_t,
                         "end_time": None,
-                        "home_z": round(float(home_z), 4) if home_z is not None else None,
-                        "home_unknown": home_unknown,
+                        "home": home,
+                        "home_unknown": home is None,
                         "samples_count": 1,
                         "complete": False,
                         "interrupted": False,
@@ -1120,11 +1407,12 @@ class FlightSpoolerEngine:
                         "px4_log_id": None,
                         "px4_log_mtime_utc": None,
                     }
+                    self._active_warnings.clear()
                     self._active = {
                         "id": fid,
                         "fp": fp,
                         "meta": meta,
-                        "home_z": home_z,
+                        "home_count": home["update_count"] if home is not None else None,
                         "arm_wall_t": wall,
                         "pre_ulog_snap": pre_snap,
                         "next_mono": mono + self.sample_period_s,
@@ -1136,12 +1424,15 @@ class FlightSpoolerEngine:
                     self._flights[fid] = meta
                     self._write_meta_atomic(fid, meta)
                     self._prune_locked()
-                    hz_str = f"{home_z:.3f}" if home_z is not None else "unknown"
-                    self._info(f"{self.drone}: started onboard flight {fid} (home_z={hz_str})")
+                    home_str = (f"{home['lat']}, {home['lon']}, {home['alt_amsl']} m AMSL" if home is not None
+                                else "unknown")
+                    self._info(f"{self.drone}: started onboard flight {fid} (PX4 Home {home_str})")
                     notify = True
 
             elif is_armed:
                 act = self._active
+                if self._note_home_locked(msg, wall):
+                    notify = True
                 nav = msg.get("nav_state") if isinstance(msg, dict) else str(msg.nav_state)
                 fs = bool(msg.get("failsafe") if isinstance(msg, dict) else msg.failsafe)
                 fs_reasons = tuple(
@@ -1156,7 +1447,7 @@ class FlightSpoolerEngine:
                 if not state_changed and not due:
                     return False
 
-                sample = drone_state_to_sample(msg, home_z=act["home_z"], fallback_now=wall)
+                sample = drone_state_to_sample(msg, fallback_now=wall)
                 if sample["t"] < act["last_t"]:
                     sample["t"] = act["last_t"]
                 act["fp"].write(json.dumps(sample, separators=(",", ":"), allow_nan=False) + "\n")
@@ -1174,9 +1465,8 @@ class FlightSpoolerEngine:
             elif is_disarmed:
                 act = self._active
                 self._active = None
-                if raw_z is not None:
-                    self._disarmed_z = raw_z
-                sample = drone_state_to_sample(msg, home_z=act["home_z"], fallback_now=wall)
+                self._active_warnings.clear()
+                sample = drone_state_to_sample(msg, fallback_now=wall)
                 if sample["t"] < act["last_t"]:
                     sample["t"] = act["last_t"]
                 wrote_final = False
@@ -1198,8 +1488,14 @@ class FlightSpoolerEngine:
                 if wrote_final:
                     meta["samples_count"] += 1
                 meta["end_time"] = sample["t"]
+                meta["arm_wall_t"] = round(act["arm_wall_t"], 3)
+                meta["disarm_wall_t"] = round(wall, 3)
                 meta["complete"] = True
                 fid = act["id"]
+                self._pre_ulog_snaps[fid] = act["pre_ulog_snap"]
+                if self._has_ulog_source():
+                    meta["px4_ulog_status"] = "pending"
+                    meta["px4_ulog_bytes"] = 0
                 self._flights[fid] = meta
                 try:
                     self._write_meta_atomic(fid, meta)
@@ -1207,16 +1503,20 @@ class FlightSpoolerEngine:
                     if deferred_err is None:
                         deferred_err = exc
                 self._prune_locked()
+                for k in list(self._pre_ulog_snaps.keys()):
+                    if k not in self._flights:
+                        self._pre_ulog_snaps.pop(k, None)
                 self._info(
                     f"{self.drone}: completed onboard flight {fid} "
                     f"({meta['samples_count']} samples, {meta['end_time'] - meta['start_time']:.2f}s)"
                 )
                 notify = True
-                finalize_args = (fid, act["pre_ulog_snap"], act["arm_wall_t"], wall)
+                if self._has_ulog_source():
+                    self._ensure_ulog_worker_locked(force_wake=True)
 
             else:
                 # Active flight received UNKNOWN / empty / unexpected arming_state:
-                # keep the flight open, leave home_z untouched, and count the sample.
+                # keep the flight open and count the sample.
                 act = self._active
                 cnt = int(act["meta"].get("unknown_arming_samples") or 0) + 1
                 act["meta"]["unknown_arming_samples"] = cnt
@@ -1229,25 +1529,53 @@ class FlightSpoolerEngine:
         if notify:
             self._notify_index_changed()
 
-        if finalize_args is not None:
-            th = threading.Thread(target=self._finalize_ulog_worker, args=finalize_args, daemon=True)
-            with self._lock:
-                self._ulog_threads = [t for t in self._ulog_threads if t.is_alive()]
-                self._ulog_threads.append(th)
-            th.start()
-
         if deferred_err is not None:
             raise deferred_err
 
         return is_armed or is_disarmed
 
-    def process_event(self, command, args=None, message="", ok=True, now_wall=None):
-        """Keep one onboard safety/mode event with the flight it happened in (fleet API command-log shape).
+    def _note_home_locked(self, msg, wall):
+        """Track PX4 Home in the active flight: fill meta.home the first time Home is valid, and record every
+        later home_update_count change (PX4 moved or re-set Home) as a flight event. True if meta changed."""
+        home = home_of_state(msg)
+        if home is None:
+            return False
+        act = self._active
+        meta = act["meta"]
+        if act.get("air_wall") is None and _state_field(msg, "landing_state") == "AIRBORNE":
+            act["air_wall"] = wall
+        prev_count, prev_home = act.get("home_count"), act.get("home_last") or meta.get("home")
+        act["home_count"], act["home_last"] = home["update_count"], home
+        if not isinstance(meta.get("home"), dict):
+            meta["home"] = home
+            meta["home_unknown"] = False
+            self._info(f"{self.drone}: PX4 Home became valid during onboard flight {act['id']}")
+        elif prev_count is None or home["update_count"] == prev_count:
+            return False
+        else:
+            moved = None
+            if all(isinstance(prev_home, dict) and _clean_float(d.get(k)) is not None
+                   for d in (home, prev_home) for k in ("x", "y", "z")):
+                moved = round(math.dist(*[(d["x"], d["y"], d["z"]) for d in (home, prev_home)]), 2)
+            # PX4 sets Home again at arming and at takeoff detection: say so rather than "changed in flight"
+            at = ("arming" if wall - act["arm_wall_t"] < HOME_SETTLE_S
+                  else "takeoff" if act.get("air_wall") is not None and wall - act["air_wall"] < HOME_SETTLE_S
+                  else "flight")
+            detail = f"update {prev_count} -> {home['update_count']}" + (f", moved {moved:.1f} m" if moved is not None else "")
+            text = (f"PX4 set Home at {at} ({detail})" if at != "flight" else
+                    f"PX4 Home changed in flight ({detail}); heights are now relative to the new Home")
+            args = dict(home, prev_update_count=prev_count, moved_m=moved, at=at)
+            ev = self._event("home_changed", args, text, True, wall)
+            if not self._append_event_locked(act["id"], meta, ev):
+                return False
+        try:
+            self._write_meta_atomic(act["id"], meta)
+        except OSError as exc:
+            self._error_throttled("home_meta", f"{self.drone}: failed writing Home to {act['id']}: {exc}")
+        return True
 
-        Returns True if stored. Events outside a flight (beyond EVENT_AFTER_DISARM_S after disarm) are dropped.
-        """
-        wall = float(now_wall if now_wall is not None else time.time())
-        ev = {
+    def _event(self, command, args, message, ok, wall):
+        return {
             "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wall)),
             "t": round(wall, 3),
             "operator": "onboard",
@@ -1258,6 +1586,23 @@ class FlightSpoolerEngine:
             "message": str(message or ""),
             "source": "onboard",
         }
+
+    def _append_event_locked(self, fid, meta, ev):
+        evs = list(meta.get("events") or [])
+        if len(evs) >= MAX_ONBOARD_EVENTS:
+            return False
+        evs.append(ev)
+        meta["events"] = evs
+        self._flights[fid]["events"] = list(evs)
+        return True
+
+    def process_event(self, command, args=None, message="", ok=True, now_wall=None):
+        """Keep one onboard safety/mode event with the flight it happened in (fleet API command-log shape).
+
+        Returns True if stored. Events outside a flight (beyond EVENT_AFTER_DISARM_S after disarm) are dropped.
+        """
+        wall = float(now_wall if now_wall is not None else time.time())
+        ev = self._event(command, args, message, ok, wall)
         with self._lock:
             if self._active is not None:
                 fid, meta = self._active["id"], self._active["meta"]
@@ -1267,12 +1612,8 @@ class FlightSpoolerEngine:
                 if last is None or not (0.0 <= wall - float(last["end_time"]) <= EVENT_AFTER_DISARM_S):
                     return False
                 fid, meta = last["id"], last
-            evs = list(meta.get("events") or [])
-            if len(evs) >= MAX_ONBOARD_EVENTS:
+            if not self._append_event_locked(fid, meta, ev):
                 return False
-            evs.append(ev)
-            meta["events"] = evs
-            self._flights[fid]["events"] = list(evs)
             try:
                 self._write_meta_atomic(fid, meta)
             except OSError as exc:
@@ -1280,42 +1621,187 @@ class FlightSpoolerEngine:
         self._notify_index_changed()
         return True
 
-    def process_traffic_conflict(self, data, now_wall=None):
-        """traffic_bridge /traffic_conflict JSON -> the fleet API's warning-tier traffic_alert event."""
-        a = {k: data.get(k) for k in ("icao", "callsign", "range_m", "rel_alt_m", "ttc_s")}
-        a["tier"] = "warning"
-        who = a.get("callsign") or a.get("icao")
-        rng = _clean_float(a.get("range_m"))
-        return self.process_event("traffic_alert", a, ok=False, now_wall=now_wall,
-                                  message=f"warning (onboard): aircraft {who}" + (f" {rng:.0f} m away" if rng is not None else ""))
+    _DATUM_NAMES = {0: "unknown", 1: "pressure", 2: "hae"}
+    _AVOID_PHASES = {0: "START", 1: "ESCALATED", 2: "CLEARED", 3: "ALERT_ONLY"}
+    _AVOID_ACTIONS = {0: "NONE", 1: "HOLD", 2: "DESCEND_HOLD", 3: "LAND", 4: "RTL"}
+    _AVOID_RESULTS = {0: "accepted", 1: "rejected", 2: "no_ack", 3: "not_sent"}
 
-    def process_traffic_avoidance(self, data, now_wall=None):
-        """drone_core /traffic_avoidance JSON -> traffic_avoidance_triggered event."""
-        res = str(data.get("result") or "").strip().lower()
-        act = str(data.get("action") or "").strip()
-        failed = res == "failed" or (bool(res) and res != "accepted") or act.upper() == "NONE"
-        reason = str(data.get("reason") or "").strip()
-        a = {k: data.get(k) for k in ("icao", "callsign", "range_m", "rel_alt_m", "prev_mode", "action")}
-        if data.get("result") is not None:
-            a["result"] = data.get("result")
+    @staticmethod
+    def _field(obj, key, default=None):
+        return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+    @staticmethod
+    def _format_icao(addr, fallback=None):
+        if isinstance(addr, int) and not isinstance(addr, bool):
+            val = addr & 0xFFFFFF
+            if val != 0:
+                return f"{val:06x}"
+        if fallback:
+            s = str(fallback).strip().lower()
+            if s:
+                return s
+        return None
+
+    @classmethod
+    def _norm_enum(cls, raw, table, default):
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return table.get(raw, default)
+        if isinstance(raw, str) and raw.strip():
+            s = raw.strip()
+            for v in table.values():
+                if v.lower() == s.lower():
+                    return v
+            if s.lower() == "failed":
+                return "rejected"
+            return s
+        return default
+
+    def process_traffic_status(self, msg, now_wall=None):
+        """Record warning start and end transitions from typed /<drone>/traffic/status (4 Hz)."""
+        g = self._field
+        raw_conflicts = g(msg, "conflicts", None) or ()
+        cur_warnings = {}
+        for c in raw_conflicts:
+            tier_raw = g(c, "tier", 0)
+            is_warn = (tier_raw == 3) or (isinstance(tier_raw, str) and tier_raw.strip().lower() == "warning")
+            if not is_warn:
+                continue
+            icao = self._format_icao(g(c, "icao_address", None), g(c, "icao", None))
+            if not icao:
+                continue
+            datum = self._norm_enum(g(c, "alt_datum", 0), self._DATUM_NAMES, "unknown").lower()
+            rel_alt = _clean_float(g(c, "rel_alt_m", None)) if datum != "unknown" else None
+            t_lowc = _clean_float(g(c, "time_to_loss_of_wc_s", None))
+            if t_lowc is None:
+                t_lowc = _clean_float(g(c, "ttc_s", None))
+            cur_warnings[icao] = {
+                "icao": icao,
+                "callsign": (str(g(c, "callsign", "") or "").strip() or None),
+                "tier": "warning",
+                "alt_datum": datum,
+                "range_m": _clean_float(g(c, "range_m", None)),
+                "rel_alt_m": rel_alt,
+                "time_to_loss_of_wc_s": t_lowc,
+                "ttc_s": t_lowc,
+                "t_cpa_s": _clean_float(g(c, "t_cpa_s", None)),
+                "hmd_m": _clean_float(g(c, "hmd_m", None)),
+                "kinematics_assumed": bool(g(c, "kinematics_assumed", False)),
+            }
+
+        with self._lock:
+            has_flight = self._active is not None
+            if not has_flight:
+                self._active_warnings.clear()
+            prev_warnings = set(self._active_warnings)
+
+        wrote = False
+        for icao, a in cur_warnings.items():
+            if icao in prev_warnings:
+                continue
+            who = a.get("callsign") or icao
+            rng = a.get("range_m")
+            msg_txt = f"warning (onboard): aircraft {who}" + (f" {rng:.0f} m away" if rng is not None else "")
+            if self.process_event("traffic_alert", a, ok=False, now_wall=now_wall, message=msg_txt):
+                wrote = True
+                with self._lock:
+                    if self._active is not None:
+                        self._active_warnings.add(icao)
+
+        for icao in sorted(prev_warnings - set(cur_warnings)):
+            if self.process_event(
+                "traffic_warning_cleared",
+                {"icao": icao},
+                ok=True,
+                now_wall=now_wall,
+                message=f"traffic warning cleared: aircraft {icao}",
+            ):
+                wrote = True
+            with self._lock:
+                self._active_warnings.discard(icao)
+        return wrote
+
+    def process_traffic_avoidance(self, msg, now_wall=None):
+        """Record typed /<drone>/traffic/avoidance events from drone_core."""
+        g = self._field
+        icao = self._format_icao(g(msg, "icao_address", None), g(msg, "icao", None))
+        callsign = str(g(msg, "callsign", "") or "").strip() or None
+        phase = self._norm_enum(g(msg, "phase", 0), self._AVOID_PHASES, "START").upper()
+        act = self._norm_enum(g(msg, "action", 0), self._AVOID_ACTIONS, "NONE").upper()
+        res = self._norm_enum(g(msg, "result", 0), self._AVOID_RESULTS, "accepted").lower()
+        datum = self._norm_enum(g(msg, "alt_datum", 0), self._DATUM_NAMES, "unknown").lower()
+        prev_mode = str(g(msg, "prev_nav_state", None) or g(msg, "prev_mode", None) or "").strip() or None
+        reason = str(g(msg, "reason", "") or "").strip()
+        range_m = _clean_float(g(msg, "range_m", None))
+        rel_alt = _clean_float(g(msg, "rel_alt_m", None)) if datum != "unknown" else None
+        target_alt = _clean_float(g(msg, "target_alt_amsl_m", None))
+        who = callsign or icao or "surveillance"
+
+        a = {
+            "icao": icao,
+            "callsign": callsign,
+            "phase": phase,
+            "action": act,
+            "result": res,
+            "alt_datum": datum,
+            "prev_mode": prev_mode,
+            "range_m": range_m,
+            "rel_alt_m": rel_alt,
+            "target_alt_amsl_m": target_alt,
+            "by": "drone_core",
+        }
         if reason:
             a["reason"] = reason
-        who = a.get("callsign") or a.get("icao")
-        if failed:
-            detail = f": {reason}" if reason else ""
+
+        if phase == "CLEARED":
+            ok = res == "accepted"
+            detail = f" ({reason})" if reason else ""
+            return self.process_event(
+                "traffic_avoidance_cleared",
+                a,
+                ok=ok,
+                now_wall=now_wall,
+                message=f"traffic clear: recovery {act} ({res}){detail}",
+            )
+
+        if phase == "ALERT_ONLY":
+            is_surv_loss = icao is None or any(w in reason.lower() for w in ("stale", "old", "missing", "unavailable", "feed"))
+            return self.process_event(
+                "traffic_avoidance_alert",
+                a,
+                ok=not is_surv_loss,
+                now_wall=now_wall,
+                message=f"traffic alert only ({reason or 'no manoeuvre commanded'})"
+                + (f": aircraft {who}" if icao or callsign else ""),
+            )
+
+        if res == "accepted" and act != "NONE":
+            floor_txt = f" to {target_alt:.1f} m AMSL" if act == "DESCEND_HOLD" and target_alt is not None else ""
+            subject = f"aircraft {who}" if (icao or callsign) else (reason or "surveillance lost")
             return self.process_event(
                 "traffic_avoidance_triggered",
                 a,
+                ok=True,
+                now_wall=now_wall,
+                message=f"drone left {prev_mode or 'its mode'} for {act}{floor_txt}: {subject}",
+            )
+
+        if act in ("DESCEND_HOLD", "HOLD") and res in ("rejected", "no_ack"):
+            detail = f" ({reason})" if reason else ""
+            return self.process_event(
+                "traffic_avoidance_escalating",
+                a,
                 ok=False,
                 now_wall=now_wall,
-                message=f"traffic avoidance failed from {a.get('prev_mode') or 'its mode'} for aircraft {who}{detail}",
+                message=f"onboard traffic avoidance {act} {res} from {prev_mode or 'its mode'}{detail}; escalating",
             )
+
+        detail = f": {reason}" if reason else ""
         return self.process_event(
             "traffic_avoidance_triggered",
             a,
-            ok=True,
+            ok=False,
             now_wall=now_wall,
-            message=f"drone left {a.get('prev_mode') or 'its mode'} for {act or 'RTL'}: aircraft {who}",
+            message=f"traffic avoidance failed from {prev_mode or 'its mode'} for aircraft {who}{detail}",
         )
 
     def process_mode_completed(self, mode, result, now_wall=None):
@@ -1323,9 +1809,127 @@ class FlightSpoolerEngine:
         return self.process_event("mode_completed", {"mode": mode}, ok=ok, now_wall=now_wall,
                                   message=f"PX4: {mode} " + ("finished" if ok else f"failed ({result})"))
 
-    def _finalize_ulog_worker(self, flight_id, pre_ulog_snap, arm_wall_t, disarm_wall_t):
-        has_source = bool(self._ulog_resolver is not None or self.ulog_dir is not None or self.mavlink_url)
-        if not has_source:
+    def _has_ulog_source(self):
+        return bool(self._ulog_resolver is not None or self.mavlink_url)
+
+    @staticmethod
+    def _is_flight_ulog_retryable(m):
+        if not isinstance(m, dict) or not m.get("complete") or m.get("px4_ulog_sha256"):
+            return False
+        st = m.get("px4_ulog_status")
+        if st == "pending":
+            return True
+        if st == "error" and (
+            bool(m.get("px4_ulog_retryable")) or "stall" in str(m.get("px4_ulog_error") or "").lower()
+        ):
+            return True
+        return False
+
+    def _retryable_flight_ids_locked(self):
+        cands = [m for m in self._flights.values() if self._is_flight_ulog_retryable(m)]
+        cands.sort(key=lambda m: (float(m.get("start_time") or 0.0), m.get("id") or ""))
+        return [m["id"] for m in cands]
+
+    def _mtime_bounds_for_flight_locked(self, flight_id, arm_wall_t, disarm_wall_t):
+        earlier_disarms = []
+        later_disarms = []
+        claimed_mtimes = set()
+        for m in self._flights.values():
+            if m.get("id") == flight_id:
+                continue
+            if m.get("px4_ulog_status") == "ok" and m.get("px4_log_mtime_utc"):
+                try:
+                    claimed_mtimes.add(calendar.timegm(time.strptime(m["px4_log_mtime_utc"], "%Y-%m-%dT%H:%M:%SZ")))
+                except (TypeError, ValueError):
+                    pass
+            o_arm = _clean_float(m.get("arm_wall_t"), _clean_float(m.get("start_time")))
+            o_disarm = _clean_float(m.get("disarm_wall_t"), _clean_float(m.get("end_time")))
+            if o_disarm is not None and o_disarm <= arm_wall_t + 0.5:
+                earlier_disarms.append(o_disarm)
+            if o_arm is not None and o_disarm is not None and o_arm >= disarm_wall_t - 0.5 and o_disarm > disarm_wall_t + 2.5:
+                later_disarms.append(o_disarm)
+        min_mt = min(disarm_wall_t - 0.5, max(arm_wall_t, max(earlier_disarms) + 2.0)) if earlier_disarms else None
+        max_mt = (min(later_disarms) - 1.0) if later_disarms else None
+        return min_mt, max_mt, claimed_mtimes
+
+    def _ensure_ulog_worker_locked(self, force_wake=False):
+        if not self._has_ulog_source() or self._active is not None or self._ulog_closed:
+            return
+        self._ulog_abort.clear()
+        if self._ulog_worker_thread is not None and self._ulog_worker_thread.is_alive():
+            if force_wake:
+                self._ulog_wake.set()
+            return
+        self._ulog_wake.clear()
+        th = threading.Thread(target=self._ulog_worker_loop, name=f"ulog_worker_{self.drone}", daemon=True)
+        self._ulog_worker_thread = th
+        self._ulog_threads = [t for t in self._ulog_threads if t.is_alive()]
+        self._ulog_threads.append(th)
+        th.start()
+
+    def _ulog_worker_loop(self):
+        attempted = set()
+        while True:
+            with self._lock:
+                self._last_ulog_pass_mono = time.monotonic()
+                if self._ulog_closed or self._active is not None or self._ulog_abort.is_set():
+                    return
+                if self._ulog_wake.is_set():
+                    self._ulog_wake.clear()
+                    attempted.clear()
+                next_fid = next((fid for fid in self._retryable_flight_ids_locked() if fid not in attempted), None)
+                if next_fid is None:
+                    if self._ulog_wake.is_set():
+                        continue
+                    return
+                meta = self._flights.get(next_fid) or {}
+                arm_t = _clean_float(meta.get("arm_wall_t"), _clean_float(meta.get("start_time"), 0.0)) or 0.0
+                disarm_t = _clean_float(meta.get("disarm_wall_t"), _clean_float(meta.get("end_time"), 0.0)) or 0.0
+                min_mtime_utc, max_mtime_utc, claimed_mtimes = self._mtime_bounds_for_flight_locked(
+                    next_fid, arm_t, disarm_t
+                )
+                pre_snap = self._pre_ulog_snaps.get(next_fid) or {}
+            attempted.add(next_fid)
+            self._finalize_ulog_worker(
+                next_fid,
+                pre_snap,
+                arm_t,
+                disarm_t,
+                min_mtime_utc=min_mtime_utc,
+                max_mtime_utc=max_mtime_utc,
+                exclude_log_mtimes=claimed_mtimes,
+            )
+
+    def _update_ulog_progress(self, flight_id, bytes_dl, total_size, log_id, mtime_iso):
+        changed = False
+        with self._lock:
+            meta = self._flights.get(flight_id)
+            if meta is not None and not meta.get("px4_ulog_sha256"):
+                meta["px4_ulog_status"] = "pending"
+                meta["px4_ulog_bytes"] = int(bytes_dl)
+                if log_id is not None:
+                    meta["px4_log_id"] = int(log_id)
+                if mtime_iso:
+                    meta["px4_log_mtime_utc"] = mtime_iso
+                try:
+                    self._write_meta_atomic(flight_id, meta)
+                    changed = True
+                except OSError as exc:
+                    self._error_throttled("ulog_meta", f"{self.drone}: failed writing progress for {flight_id}: {exc}")
+        if changed:
+            self._notify_index_changed()
+
+    def _finalize_ulog_worker(
+        self,
+        flight_id,
+        pre_ulog_snap,
+        arm_wall_t,
+        disarm_wall_t,
+        min_mtime_utc=None,
+        max_mtime_utc=None,
+        exclude_log_mtimes=None,
+    ):
+        if not self._has_ulog_source():
             return
 
         ulog_file, ulog_sha, ulog_size = None, None, None
@@ -1335,34 +1939,91 @@ class FlightSpoolerEngine:
                 ulog_file, ulog_sha, ulog_size = self._ulog_resolver(
                     flight_id, pre_ulog_snap, arm_wall_t, disarm_wall_t
                 )
-            elif self.ulog_dir is not None:
-                ulog_file, ulog_sha, ulog_size = resolve_sitl_ulog(
-                    self.ulog_dir,
-                    pre_ulog_snap,
-                    arm_wall_t,
-                    disarm_wall_t,
-                    logger=self._log,
-                    status_out=status_out,
-                )
             elif self.mavlink_url:
                 ulog_file, ulog_sha, ulog_size = resolve_mavlink_ulog(
                     self.mavlink_url,
                     sysid=self.sysid,
                     arm_wall_t=arm_wall_t,
                     disarm_wall_t=disarm_wall_t,
+                    min_mtime_utc=min_mtime_utc,
+                    max_mtime_utc=max_mtime_utc,
+                    exclude_log_mtimes=exclude_log_mtimes,
+                    stall_s=self.ulog_stall_s,
+                    min_rate_bps=self.ulog_min_rate_bps,
+                    max_s=self.ulog_max_s,
+                    max_bytes=self.ulog_max_bytes,
+                    abort_event=self._ulog_abort,
+                    progress_cb=lambda b, sz, lid, mt: self._update_ulog_progress(flight_id, b, sz, lid, mt),
                     logger=self._log,
                     status_out=status_out,
                 )
+                if (
+                    self.ulog_crosscheck_dir is not None
+                    and ulog_sha
+                    and status_out.get("px4_ulog_status") == "ok"
+                ):
+                    cc_status = {}
+                    cc_max_mtime = (
+                        disarm_wall_t + MAVLINK_ULOG_POST_DISARM_S
+                        if disarm_wall_t and disarm_wall_t > 0
+                        else None
+                    )
+                    if max_mtime_utc is not None:
+                        cc_max_mtime = float(max_mtime_utc) if cc_max_mtime is None else min(cc_max_mtime, float(max_mtime_utc))
+                    try:
+                        cc_file, cc_sha, _cc_sz = resolve_sitl_ulog(
+                            self.ulog_crosscheck_dir,
+                            pre_ulog_snap,
+                            arm_wall_t,
+                            disarm_wall_t,
+                            min_mtime_utc=min_mtime_utc,
+                            max_mtime_utc=cc_max_mtime,
+                            postflight_wait_s=0.0,
+                            logger=self._log,
+                            status_out=cc_status,
+                        )
+                    except Exception as cc_exc:
+                        self._warn(f"{self.drone}: ULog crosscheck failed for {flight_id}: {cc_exc}")
+                        cc_file, cc_sha = None, None
+                        cc_status["px4_ulog_status"] = "not_found"
+                    cc_st = cc_status.get("px4_ulog_status")
+                    if cc_st == "ok" and cc_sha == ulog_sha:
+                        status_out["px4_ulog_crosscheck"] = "match"
+                    elif cc_st == "ok" and cc_sha != ulog_sha:
+                        status_out["px4_ulog_crosscheck"] = "mismatch"
+                        status_out["px4_ulog_status"] = "error"
+                        status_out["px4_ulog_retryable"] = False
+                        status_out["px4_ulog_error"] = (
+                            f"crosscheck SHA-256 mismatch ({cc_file}: disk {cc_sha} != mavlink {ulog_sha})"
+                        )
+                        ulog_sha = None
+                        ulog_size = None
+                        self._warn(f"{self.drone}: ULog crosscheck mismatch for {flight_id}: {status_out['px4_ulog_error']}")
+                    elif cc_st == "not_stable":
+                        status_out["px4_ulog_crosscheck"] = "not_stable"
+                    else:
+                        status_out["px4_ulog_crosscheck"] = "not_found"
+        except (UlogStallError, UlogAbortedError) as exc:
+            self._warn(f"{self.drone}: ULog download deferred (pending) for {flight_id}: {exc}")
+            status_out["px4_ulog_status"] = "pending"
+            status_out["px4_ulog_retryable"] = True
+            status_out["px4_ulog_bytes"] = int(getattr(exc, "bytes_downloaded", status_out.get("px4_ulog_bytes") or 0))
+            if getattr(exc, "log_id", None) is not None:
+                status_out["px4_log_id"] = int(exc.log_id)
+            if getattr(exc, "time_utc", None):
+                status_out["px4_log_mtime_utc"] = exc.time_utc
+            status_out["px4_ulog_error"] = str(exc)
         except Exception as exc:
             self._warn(f"{self.drone}: ULog SHA-256 resolution failed for {flight_id}: {exc}")
             status_out["px4_ulog_status"] = status_out.get("px4_ulog_status") or "error"
+            status_out["px4_ulog_retryable"] = False
             status_out["px4_ulog_error"] = str(exc)
 
         ulog_status = status_out.get("px4_ulog_status")
         if not ulog_status:
             ulog_status = "ok" if ulog_sha else "not_found"
 
-        if not ulog_sha:
+        if not ulog_sha and ulog_status != "pending":
             self._warn(f"{self.drone}: no PX4 .ulg hashed for {flight_id} (status={ulog_status})")
 
         updated = False
@@ -1373,12 +2034,30 @@ class FlightSpoolerEngine:
                 meta["px4_ulog_sha256"] = ulog_sha
                 meta["px4_ulog_size"] = ulog_size if ulog_sha else None
                 meta["px4_ulog_status"] = ulog_status
-                meta["px4_log_id"] = status_out.get("px4_log_id")
-                meta["px4_log_mtime_utc"] = status_out.get("px4_log_mtime_utc")
+                if "px4_ulog_bytes" in status_out:
+                    meta["px4_ulog_bytes"] = status_out["px4_ulog_bytes"]
+                elif ulog_sha and ulog_size is not None:
+                    meta["px4_ulog_bytes"] = int(ulog_size)
+                if "px4_ulog_download_s" in status_out:
+                    meta["px4_ulog_download_s"] = status_out["px4_ulog_download_s"]
+                if "px4_ulog_rate_Bps" in status_out:
+                    meta["px4_ulog_rate_Bps"] = status_out["px4_ulog_rate_Bps"]
+                if "px4_ulog_crosscheck" in status_out:
+                    meta["px4_ulog_crosscheck"] = status_out["px4_ulog_crosscheck"]
+                if status_out.get("px4_log_id") is not None or ulog_status != "pending":
+                    meta["px4_log_id"] = status_out.get("px4_log_id")
+                if status_out.get("px4_log_mtime_utc") or ulog_status != "pending":
+                    meta["px4_log_mtime_utc"] = status_out.get("px4_log_mtime_utc")
                 if "px4_ulog_ambiguous" in status_out:
                     meta["px4_ulog_ambiguous"] = bool(status_out["px4_ulog_ambiguous"])
                 if "px4_ulog_error" in status_out:
                     meta["px4_ulog_error"] = status_out["px4_ulog_error"]
+                elif ulog_sha:
+                    meta.pop("px4_ulog_error", None)
+                if "px4_ulog_retryable" in status_out:
+                    meta["px4_ulog_retryable"] = bool(status_out["px4_ulog_retryable"])
+                elif ulog_sha:
+                    meta.pop("px4_ulog_retryable", None)
                 try:
                     self._write_meta_atomic(flight_id, meta)
                 except OSError as exc:
@@ -1452,9 +2131,12 @@ class FlightSpoolerEngine:
 
     def close(self):
         with self._lock:
+            self._ulog_closed = True
+            self._ulog_abort.set()
             if self._active is not None:
                 act = self._active
                 self._active = None
+                self._active_warnings.clear()
                 try:
                     act["fp"].flush()
                     os.fsync(act["fp"].fileno())
@@ -1473,7 +2155,7 @@ def run_ros_node(args):
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
     from std_msgs.msg import String
-    from drone_interfaces.msg import DroneState, ModeCompleted
+    from drone_interfaces.msg import DroneState, ModeCompleted, TrafficAvoidance, TrafficStatus
     from drone_interfaces.srv import GetOnboardFlight
 
     class FlightSpoolerNode(Node):
@@ -1517,9 +2199,13 @@ def run_ros_node(args):
                 directory=cli_args.dir,
                 rate_hz=cli_args.rate,
                 max_flights=cli_args.max_flights,
-                ulog_dir=cli_args.ulog_dir,
+                ulog_crosscheck_dir=cli_args.ulog_crosscheck_dir,
                 mavlink_url=cli_args.mavlink,
                 sysid=cli_args.sysid,
+                ulog_stall_s=cli_args.ulog_stall_s,
+                ulog_min_rate_bps=cli_args.ulog_min_rate_Bps,
+                ulog_max_s=cli_args.ulog_max_s,
+                ulog_max_bytes=cli_args.ulog_max_bytes,
                 on_index_changed=self._dirty.set,
                 logger=self.get_logger(),
             )
@@ -1530,16 +2216,30 @@ def run_ros_node(args):
                 self._on_drone_state,
                 state_qos,
             )
+            status_qos = QoSProfile(
+                depth=1,
+                history=HistoryPolicy.KEEP_LAST,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.VOLATILE,
+            )
             event_qos = QoSProfile(
                 depth=10,
                 history=HistoryPolicy.KEEP_LAST,
                 reliability=ReliabilityPolicy.RELIABLE,
                 durability=DurabilityPolicy.VOLATILE,
             )
-            self.create_subscription(String, f"/{self.drone}/traffic_conflict",
-                                     lambda m: self._on_json_event(m, self.engine.process_traffic_conflict), event_qos)
-            self.create_subscription(String, f"/{self.drone}/traffic_avoidance",
-                                     lambda m: self._on_json_event(m, self.engine.process_traffic_avoidance), event_qos)
+            self.create_subscription(
+                TrafficStatus,
+                f"/{self.drone}/traffic/status",
+                self._on_traffic_status,
+                status_qos,
+            )
+            self.create_subscription(
+                TrafficAvoidance,
+                f"/{self.drone}/traffic/avoidance",
+                self._on_traffic_avoidance,
+                event_qos,
+            )
             self._last_completed = (None, 0.0)
             self.create_subscription(ModeCompleted, f"/{self.drone}/mode_completed", self._on_mode_completed, event_qos)
             self.fetch_srv = self.create_service(
@@ -1554,12 +2254,13 @@ def run_ros_node(args):
                 self.companion_probe.start()
             self.get_logger().info(
                 f"{self.drone}: spooling /{self.drone}/drone_state at {cli_args.rate:.1f} Hz -> {self.engine.dir} "
-                f"(ulog_dir={cli_args.ulog_dir or '-'}, mavlink={cli_args.mavlink or '-'})"
+                f"(mavlink={cli_args.mavlink or '-'}, crosscheck_dir={cli_args.ulog_crosscheck_dir or '-'})"
             )
 
         def _on_companion_payload(self, payload):
             data = json.dumps(payload, separators=(",", ":"), allow_nan=False)
-            self.companion_pub.publish(String(data=data))
+            if rclpy.ok():  # probe thread: SIGTERM/SIGINT shuts the context down before main() stops the probe
+                self.companion_pub.publish(String(data=data))
             if self.companion_file:
                 from px4_companion_probe import write_json_atomic
 
@@ -1585,17 +2286,17 @@ def run_ros_node(args):
             except Exception as exc:
                 self._log_callback_error("drone_state callback", exc)
 
-        def _on_json_event(self, msg, fn):
+        def _on_traffic_status(self, msg):
             try:
-                raw = getattr(msg, "data", "")
-                try:
-                    data = json.loads(raw)
-                except ValueError:
-                    return
-                if isinstance(data, dict):
-                    fn(data)
+                self.engine.process_traffic_status(msg)
             except Exception as exc:
-                self._log_callback_error("event callback", exc)
+                self._log_callback_error("traffic/status callback", exc)
+
+        def _on_traffic_avoidance(self, msg):
+            try:
+                self.engine.process_traffic_avoidance(msg)
+            except Exception as exc:
+                self._log_callback_error("traffic/avoidance callback", exc)
 
         def _on_mode_completed(self, msg):
             try:
@@ -1633,14 +2334,18 @@ def run_ros_node(args):
         rclpy.spin(node)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
+    except Exception:
+        # rclpy's SIGINT/SIGTERM handler shuts the context down from its own thread, so spin or a callback can hit
+        # the invalid context ("context is not valid") instead of raising ExternalShutdownException: a clean stop
+        if rclpy.ok():
+            raise
     finally:
         if node.companion_probe is not None:
             node.companion_probe.stop()
         node.engine.close()
         node.engine.wait_pending_ulog(timeout=3.0)
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()  # no-op if the signal handler already shut the context down
 
 
 def parse_args(argv=None):
@@ -1653,8 +2358,36 @@ def parse_args(argv=None):
     )
     p.add_argument("--rate", type=float, default=DEFAULT_RATE_HZ, help="Target spool rate in Hz while armed (default 4.0)")
     p.add_argument("--max-flights", type=int, default=DEFAULT_MAX_FLIGHTS, help="Ring-buffer flight count cap (default 50)")
-    p.add_argument("--ulog-dir", default=os.environ.get("DRONEOS_ULOG_DIR", ""), help="Local PX4 log root (SITL rootfs/<i>/log)")
+    p.add_argument(
+        "--ulog-crosscheck-dir",
+        default=os.environ.get("DRONEOS_ULOG_CROSSCHECK_DIR", ""),
+        help="Simulation-only local PX4 log root used purely to cross-check the MAVLink .ulg SHA-256",
+    )
     p.add_argument("--mavlink", default=os.environ.get("SPOOLER_MAVLINK_URL", ""), help="MAVLink endpoint for companion .ulg hash")
+    p.add_argument(
+        "--ulog-stall-s",
+        type=float,
+        default=float(os.environ.get("DRONEOS_ULOG_STALL_S", str(DEFAULT_ULOG_STALL_S))),
+        help="No-progress stall timeout in seconds before marking a MAVLink ULog download pending (default 10)",
+    )
+    p.add_argument(
+        "--ulog-min-rate-Bps",
+        type=float,
+        default=float(os.environ.get("DRONEOS_ULOG_MIN_RATE_BPS", str(DEFAULT_ULOG_MIN_RATE_BPS))),
+        help="Minimum expected MAVLink ULog payload rate in B/s for progress-based deadline (default 20000)",
+    )
+    p.add_argument(
+        "--ulog-max-s",
+        type=float,
+        default=float(os.environ.get("DRONEOS_ULOG_MAX_S", str(DEFAULT_ULOG_MAX_S))),
+        help="Maximum total seconds allowed for a single MAVLink ULog download attempt (default 1800)",
+    )
+    p.add_argument(
+        "--ulog-max-bytes",
+        type=int,
+        default=int(os.environ.get("DRONEOS_ULOG_MAX_BYTES", str(DEFAULT_ULOG_MAX_BYTES))),
+        help="Largest PX4 .ulg downloaded over MAVLink, bytes (default 256 MiB); a larger one fails closed",
+    )
     p.add_argument("--sysid", type=int, default=int(os.environ.get("MAV_SYS_ID", "1")), help="PX4 MAV_SYS_ID (default 1)")
     p.add_argument(
         "--companion-mavlink",

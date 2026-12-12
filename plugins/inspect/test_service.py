@@ -164,7 +164,7 @@ def test_survey_polygon_outline_and_validation(tmp_path):
     # Bad outlines refused with 422
     for bad, why in [
         ({"outline": [[0, 0], [10, 0]]}, "3-50 corner points"),
-        ({"outline": [[0, 0], [500, 0], [500, 20]]}, "within 290 m"),
+        ({"outline": [[0, 0], [500, 0], [500, 20]]}, "within 290 m of PX4 Home"),
         ({"outline": [[0, 0], [40, 40], [40, 0], [0, 40]]}, "must not cross"),
         ({"outline": [[0, 0], [30, 0], [30, 30]], "size": 40}, "not both"),
         ({"mode": "survey", "north": 20, "east": 10}, "outline or size"),
@@ -187,14 +187,14 @@ def test_survey_polygon_outline_and_validation(tmp_path):
 
 
 def test_camera_standoff_clamped_inside_geofence():
-    # Area right near the 290 m limit: drone stations must stay <= 290 m from home
+    # Area right near the 290 m limit: drone stations must stay <= 290 m from PX4 Home
     poly = [[240, -15], [280, -15], [280, 15], [240, 15]]
-    lanes = service.plan_survey(poly, altitude=50.0, step_m=20.0)
+    lanes = service.plan_survey(poly, altitude=50.0, step_m=20.0, fence={"radius": 300.0})   # GF_MAX_HOR_DIST pin
     assert lanes
     for ln in lanes:
         for st in ln["stations"]:
             dn, de = st["drone"]
-            assert math.hypot(dn, de) <= service.GEOFENCE_M + 1e-6
+            assert math.hypot(dn, de) <= 300.0 - service.RADIUS_MARGIN_M + 1e-6
 
 
 @pytest.mark.parametrize("spec,expected", [
@@ -322,7 +322,7 @@ def test_survey_respects_fence_inclusion_exclusions_and_disallowed_stations(tmp_
     assert service.plan_survey(
         [[6, -15], [34, -15], [34, 15], [6, 15]],
         altitude=45.0, step_m=15.0, lane_spacing=30.0,
-        fence={"inclusion": tight_inc, "exclusions": [inner_exc]},
+        fence={"inclusion": tight_inc, "exclusions": [inner_exc], "radius": 300.0},
     ) == []
     _, c_none = setup(tmp_path / "none", fence=_fence_resp(tight_inc, exc_ne=[inner_exc], floor_m=25.0, ceil_m=60.0))
     r_none = c_none.post("/jobs", json={
@@ -362,3 +362,47 @@ def test_inspect_and_ui_use_flight_area_ceiling_when_present(tmp_path):
     assert r_high.status_code == 422 and "37" in r_high.json()["detail"]
     assert service.altitude_band(resp["fence"]) == (25.0, 37.0, 37.0)
     assert "f.flight_area" in c.get("/ui/job.js").text
+
+
+def _with_radius(fc, radius_m):
+    fc.request_orig = fc.request
+
+    def req(method, path, body=None, timeout=30, raw=False):
+        if method == "GET" and path == "/api/v1/config":
+            return {"geofence": {"radius_m": radius_m, "max_altitude_m": 120.0}}
+        return fc.request_orig(method, path, body, timeout, raw)
+    fc.request = req
+
+
+@pytest.mark.parametrize("radius_m", [None, 0.0])
+def test_no_distance_limit_when_the_release_pins_none(tmp_path, radius_m):
+    # PX4's GF_MAX_HOR_DIST default 0 = no cylinder around Home: jobs plan without a distance limit.
+    assert service.max_from_home({"radius": radius_m}) == math.inf
+    far = [[400, -15], [440, -15], [440, 15], [400, 15]]
+    lanes = service.plan_survey(far, altitude=30.0, step_m=20.0, fence={"radius": radius_m})
+    assert lanes and max(math.hypot(*st["drone"]) for ln in lanes for st in ln["stations"]) > 300.0
+    fc, c = setup(tmp_path)
+    _with_radius(fc, radius_m)
+    jobs = ({"north": 350, "east": 5, "minutes": 0.2}, {"outline": far, "altitude": 30})
+    for i, args in enumerate(jobs):
+        jid = f"nr{i}"
+        r = c.post("/jobs", json={"job": {"id": jid, "drone": "drone1", "operator": "alice"}, "args": args},
+                   headers=FLEET)
+        assert r.status_code == 200, r.text
+        wait(jid)
+        assert c.get(f"/reports/{jid}").json()["status"] == "completed"
+
+
+def test_distance_limit_applied_when_the_release_pins_one(tmp_path):
+    assert service.max_from_home({"radius": 300.0}) == 300.0 - service.RADIUS_MARGIN_M
+    with pytest.raises(ValueError, match="GF_MAX_HOR_DIST"):
+        service.max_from_home({"radius": 5.0})
+    fc, c = setup(tmp_path)
+    _with_radius(fc, 300.0)
+    for i, (args, msg) in enumerate((
+        ({"north": 280, "east": 5}, "within 290 m of PX4 Home"),
+        ({"outline": [[400, -15], [440, -15], [440, 15], [400, 15]]}, "within 290 m of PX4 Home"),
+    )):
+        r = c.post("/jobs", json={"job": {"id": f"lim{i}", "drone": "drone1", "operator": "alice"}, "args": args},
+                   headers=FLEET)
+        assert r.status_code == 422 and msg in r.json()["detail"], r.text

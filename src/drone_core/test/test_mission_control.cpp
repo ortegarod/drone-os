@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "drone_core/drone_controller.hpp"
+#include <px4_msgs/msg/estimator_status_flags.hpp>
 #include <drone_interfaces/msg/patrol_plan.hpp>
 #include <drone_interfaces/msg/patrol_status.hpp>
 #include <drone_interfaces/msg/waypoint.hpp>
@@ -28,6 +29,7 @@
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 #include <px4_msgs/srv/vehicle_command.hpp>
+#include <std_msgs/msg/string.hpp>
 
 using namespace std::chrono_literals;
 
@@ -365,6 +367,23 @@ TEST(MissionControlTest, FleetApiPatrolItemListIsAccepted) {
     EXPECT_EQ(st->current_item, 0u);
 }
 
+// A cruise speed outside DroneOS's patrol speed range is refused, not clamped; the stored mission is kept.
+TEST(MissionControlTest, CruiseSpeedOutOfRangeIsRefused) {
+    UploadHarness h;
+    ASSERT_TRUE(h.wait_ready());
+    const auto ok = h.upload(make_fleet_api_patrol_items(), 6.0f);
+    ASSERT_NE(ok, nullptr);
+    ASSERT_TRUE(ok->success);
+    for (float speed : {12.0f, 0.5f}) {
+        const auto res = h.upload(make_fleet_api_patrol_items(), speed);
+        ASSERT_NE(res, nullptr);
+        EXPECT_FALSE(res->success);
+        EXPECT_NE(res->message.find("outside DroneOS's 1-10 m/s patrol speed range"), std::string::npos) << res->message;
+        EXPECT_EQ(res->mission_id, 1u);
+        EXPECT_FLOAT_EQ(res->cruise_speed_used, 6.0f);
+    }
+}
+
 TEST_P(MissionUploadRefusalTest, RefusesInvalidItemAndPreservesPriorMission) {
     const RefusalCase& tc = GetParam();
     UploadHarness h;
@@ -443,11 +462,15 @@ struct AirbornePatrolHarness {
     std::atomic<int> offboard_mode_msgs{0};
     std::atomic<uint8_t> sim_nav_state{px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER};
     std::atomic<bool> publish_patrol_hb{false};
+    std::atomic<bool> sim_in_air{true};          // estimator_status_flags.cs_in_air
+    std::atomic<bool> sim_flags{true};           // false: stop publishing estimator_status_flags
+    std::atomic<uint64_t> sim_takeoff_time{1000};
     uint8_t patrol_nav_state{23};
 
     rclcpp::Service<px4_msgs::srv::VehicleCommand>::SharedPtr cmd_srv;
     rclcpp::Publisher<px4_msgs::msg::VehicleStatus>::SharedPtr status_pub;
     rclcpp::Publisher<px4_msgs::msg::VehicleLocalPosition>::SharedPtr lpos_pub;
+    rclcpp::Publisher<px4_msgs::msg::EstimatorStatusFlags>::SharedPtr flags_pub;
     rclcpp::Subscription<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_sub;
     rclcpp::Publisher<drone_interfaces::msg::PatrolStatus>::SharedPtr patrol_status_pub;
     rclcpp::Subscription<drone_interfaces::msg::PatrolPlan>::SharedPtr patrol_plan_sub;
@@ -492,6 +515,8 @@ struct AirbornePatrolHarness {
             px4_ns + "out/vehicle_status", rclcpp::QoS(1).best_effort());
         lpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
             px4_ns + "out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+        flags_pub = px4_node->create_publisher<px4_msgs::msg::EstimatorStatusFlags>(
+            px4_ns + "out/estimator_status_flags", rclcpp::QoS(1).best_effort());
         offboard_sub = px4_node->create_subscription<px4_msgs::msg::OffboardControlMode>(
             px4_ns + "in/offboard_control_mode",
             rclcpp::QoS(rclcpp::QoSInitialization(RMW_QOS_POLICY_HISTORY_KEEP_LAST, 5)).best_effort(),
@@ -543,9 +568,15 @@ struct AirbornePatrolHarness {
         const uint8_t nav = sim_nav_state.load();
         vs.nav_state = nav;
         vs.nav_state_user_intention = nav;
-        vs.takeoff_time = 1000;  // non-zero while armed -> LandingState::AIRBORNE
+        vs.takeoff_time = sim_takeoff_time.load();
         vs.pre_flight_checks_pass = true;
         status_pub->publish(vs);
+
+        if (sim_flags.load()) {
+            px4_msgs::msg::EstimatorStatusFlags f{};
+            f.cs_in_air = sim_in_air.load();   // PX4's land detector (EKF2 copies !landed into cs_in_air)
+            flags_pub->publish(f);
+        }
 
         px4_msgs::msg::VehicleLocalPosition lpos{};
         lpos.xy_valid = true;
@@ -730,6 +761,15 @@ TEST(MissionControlTest, StartWithPatrolPublishesPlanThenSetNavState) {
     }));
     h.clear_commands();
 
+    // PX4's live MPC_XY_CRUISE (companion probe): PX4 flies Goto legs at min(requested, MPC_XY_CRUISE).
+    auto companion = h.px4_node->create_publisher<std_msgs::msg::String>(
+        "/" + h.drone_name + "/px4_companion_status", rclcpp::QoS(1).reliable().transient_local());
+    std_msgs::msg::String cs;
+    cs.data = R"({"px4_link_ok":true,"px4_params":{"MPC_XY_CRUISE":5}})";
+    companion->publish(cs);
+    double mpc = 0.0;
+    ASSERT_TRUE(spin_nodes_until(h.nodes, [&]() { return h.ctrl->px4_param("MPC_XY_CRUISE", mpc); }));
+
     const auto uploaded = make_fleet_api_patrol_items();
     const auto up = h.upload(uploaded, 6.0f);
     ASSERT_NE(up, nullptr);
@@ -759,6 +799,7 @@ TEST(MissionControlTest, StartWithPatrolPublishesPlanThenSetNavState) {
     EXPECT_EQ(plan.mission_id, 1u);
     EXPECT_EQ(plan.start_item, 0u);
     EXPECT_FLOAT_EQ(plan.cruise_speed, 6.0f);
+    EXPECT_FLOAT_EQ(plan.effective_cruise_speed, 5.0f);
     ASSERT_EQ(plan.points.size(), uploaded.size());
     EXPECT_FLOAT_EQ(plan.points[0].x, 20.0f);
     EXPECT_FLOAT_EQ(plan.points[0].y, 0.0f);
@@ -773,6 +814,46 @@ TEST(MissionControlTest, StartWithPatrolPublishesPlanThenSetNavState) {
     EXPECT_EQ(nav_cmd.cmd.command, px4_msgs::msg::VehicleCommand::VEHICLE_CMD_SET_NAV_STATE);
     EXPECT_FLOAT_EQ(nav_cmd.cmd.param1, 23.0f);
     EXPECT_LE(plan_time, nav_cmd.rx_time);
+}
+
+// START is refused, with nothing sent to PX4, right after touchdown (armed, land detector: landed) and while the
+// landed state is unknown (no estimator_status_flags): "not airborne" would otherwise mean "take off first".
+TEST(MissionControlTest, StartRefusedAfterTouchdownAndWhenLandedStateUnknown) {
+    AirbornePatrolHarness h(/*with_patrol=*/true);
+    ASSERT_TRUE(h.wait_ready());
+    h.sim_nav_state.store(23);
+    ASSERT_TRUE(h.wait_drone_state([](const drone_interfaces::srv::GetState::Response& st) {
+        return st.nav_state == "PATROL";
+    }));
+    h.sim_nav_state.store(px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER);
+    const auto up = h.upload(make_fleet_api_patrol_items(), 6.0f);
+    ASSERT_NE(up, nullptr);
+    ASSERT_TRUE(up->success);
+
+    h.sim_in_air.store(false);
+    ASSERT_TRUE(h.wait_drone_state([](const drone_interfaces::srv::GetState::Response& st) {
+        return st.arming_state == "ARMED" && st.landing_state == "LANDED";
+    }));
+    h.clear_commands();
+    auto res = h.control("START");
+    ASSERT_NE(res, nullptr);
+    EXPECT_FALSE(res->success);
+    EXPECT_NE(res->message.find("vehicle has landed"), std::string::npos) << res->message;
+
+    h.sim_in_air.store(true);
+    h.sim_flags.store(false);
+    ASSERT_TRUE(h.wait_drone_state([](const drone_interfaces::srv::GetState::Response& st) {
+        return st.landing_state == "UNKNOWN" && !st.landed_state_valid;
+    }, 4500ms));
+    res = h.control("START");
+    ASSERT_NE(res, nullptr);
+    EXPECT_FALSE(res->success);
+    EXPECT_NE(res->message.find("PX4 landed state unknown"), std::string::npos) << res->message;
+
+    spin_nodes_until(h.nodes, []() { return false; }, 500ms);
+    EXPECT_TRUE(h.snapshot_commands().empty());
+    std::lock_guard<std::mutex> lock(h.mu);
+    EXPECT_TRUE(h.received_plans.empty());
 }
 
 TEST(MissionControlTest, PauseRunningPatrolMissionSendsHoldAndMarksPaused) {

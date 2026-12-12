@@ -34,6 +34,7 @@ export default defineConfig({
     command: `npx vite --host 127.0.0.1 --port ${PORT} --strictPort`,
     url: BASE_URL,
     reuseExistingServer: !process.env.CI,
+    env: { DRONEOS_WEB_ORIGINS: BASE_URL },
     timeout: 30_000,
   },
 });

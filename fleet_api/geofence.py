@@ -279,6 +279,32 @@ def _default_manifest():
     return preflightmod._load_manifest_file(preflightmod.BUNDLED, "config/bvlos_release.json")
 
 
+def px4_block(manifest):
+    """The optional "px4" block of /<drone>/geofence: the PX4 params the drone's fence loader sets, taken from the
+    active release manifest. GF_ACTION and RTL_TYPE come from exact integer pins; GF_MAX_VER_DIST_cleared (the
+    ceiling written when the fence is cleared) from the GF_MAX_VER_DIST pin, its value or the max of {min, max}.
+    A param without such a pin is left out, and the loader leaves it as PX4 has it."""
+    if not isinstance(manifest, dict) or manifest.get("_error"):
+        return {}
+    pins = manifest.get("px4_params")
+    if not isinstance(pins, dict):
+        return {}
+
+    def num(v):
+        return None if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) else v
+
+    out = {}
+    for name in ("GF_ACTION", "RTL_TYPE"):
+        v = num(pins.get(name))
+        if v is not None and v == int(v):
+            out[name] = int(v)
+    ver = pins.get("GF_MAX_VER_DIST")
+    ver = num(ver.get("max")) if isinstance(ver, dict) else num(ver)
+    if ver is not None and ver > 0:
+        out["GF_MAX_VER_DIST_cleared"] = float(ver)
+    return out
+
+
 def _margins_from_manifest(manifest):
     m = _default_manifest() if manifest is None else manifest
     if not isinstance(m, dict) or not m:
@@ -864,16 +890,15 @@ class Geofence:
                     )
 
 
-def home_of(state, home_z=None):
-    """A drone's home (lat, lon) from its GPS position minus its local offset; None if unknown."""
-    try:
-        lat, lon = float(state["latitude"]), float(state["longitude"])
-        n, e = float(state["local_x"]), float(state["local_y"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    if lat != lat or lon != lon or (lat == 0 and lon == 0):
-        return None
-    return (lat - n / M_PER_DEG, lon - e / (M_PER_DEG * math.cos(math.radians(lat))))
+def home_of(state):
+    """A drone's PX4 Home (lat, lon) from its drone_core state; None while Home is unknown.
+
+    Fence, flight-area and rally points are compared in N/E metres from this point (to_ne(home, ...)), the
+    same frame as command arguments and the API's position north/east; the fleet commands add PX4's local
+    Home offset only when they hand a point to drone_core."""
+    from fleet import home_of_state   # here, not at import: fleet imports flights, which imports this module
+    h = home_of_state(state)
+    return (h["lat"], h["lon"]) if h and h["lat"] is not None else None
 
 
 def command_shape(command, args, here):

@@ -68,6 +68,7 @@ def _make_site_app(tmp_path, *, drone_names=("drone1", "drone2"), live_params=No
             gps_satellites_used=12,
             gps_hdop=0.7,
             battery_remaining=0.9,
+            battery_time_remaining=1080.0,
             can_arm=True,
         )
     f.caps = {}
@@ -84,8 +85,11 @@ def _make_site_app(tmp_path, *, drone_names=("drone1", "drone2"), live_params=No
             "px4_params": p,
             "onboard_logger_ok": True,
             "remote_id": {"status_ok": True, "error": "", "com_arm_odid": 2},
+            "modes": [{"name": "PATROL", "nav_state": 23, "registered": True, "heartbeat_fresh": True,
+                       "version": None, "daa_check_registered": True, "problem": ""}],
         }
     f.capabilities = lambda n: f.caps.get(n)
+    f.lz_status = lambda n: {"registered": True, "registration_problem": "", "pads_valid": True, "detector_ok": True}
     pushed = {}
     f.pushed_history = []
 
@@ -423,6 +427,51 @@ def test_fence_message_carries_flight_area_and_recomputes_when_manifest_basis_ch
     pf_bad = c.get("/api/v1/drones/drone1/preflight", headers=PILOT).json()
     gf_chk = next(x for x in pf_bad["checks"] if x["id"] == "geofence")
     assert gf_chk["ok"] is False and "MPC_ACC_HOR" in gf_chk["detail"]
+
+
+def test_px4_block_from_release_manifest_pins():
+    bundled = preflightmod._load_manifest_file(preflightmod.BUNDLED, "config/bvlos_release.json")
+    assert geomod.px4_block(bundled) == {"GF_ACTION": 3, "RTL_TYPE": 0, "GF_MAX_VER_DIST_cleared": 50.0}
+    # Exact ceiling pin, ranges for GF_ACTION / RTL_TYPE (not exact: left out), missing pins left out
+    m = {"px4_params": {"GF_MAX_VER_DIST": 60, "GF_ACTION": {"min": 2, "max": 3}}}
+    assert geomod.px4_block(m) == {"GF_MAX_VER_DIST_cleared": 60.0}
+    assert geomod.px4_block({"px4_params": {"GF_ACTION": 2.5, "RTL_TYPE": True}}) == {}
+    # Unreadable manifest: no block, the loader leaves PX4's values alone
+    assert geomod.px4_block({"_error": "release manifest missing/unreadable"}) == {}
+    assert geomod.px4_block(None) == {}
+
+
+def test_fence_message_px4_block_follows_manifest_and_changes_hash(tmp_path, monkeypatch):
+    monkeypatch.setenv("DRONEOS_GIT_SHA", "abc1234def56")
+    f, c, a = _make_site_app(tmp_path)
+    # No fence: the null message still carries the manifest's px4 block (cleared ceiling for the loader)
+    a.state.push_fences(force=True)
+    wire0 = f.pushed["drone1"]
+    assert wire0["fence"] is None
+    assert wire0["px4"] == {"GF_ACTION": 3, "RTL_TYPE": 0, "GF_MAX_VER_DIST_cleared": 50.0}
+    r = c.put("/api/v1/geofence", json={"inclusion": _square(90), "max_altitude_m": 50, "rtl_return_alt_m": 30},
+              headers=ADMIN)
+    assert r.status_code == 200, r.text
+    wire1 = f.pushed["drone1"]
+    assert wire1["px4"] == {"GF_ACTION": 3, "RTL_TYPE": 0, "GF_MAX_VER_DIST_cleared": 50.0}
+    h1 = wire1["hash"]
+    n_pushed = len(f.pushed_history)
+
+    # Only the GF_ACTION pin changes: new hash, re-sent without a forced push, and the loader re-applies it
+    assert c.post("/api/v1/bvlos/freeze", headers=ADMIN).status_code == 200
+    frozen = json.loads(a.state.gate.frozen_path.read_text(encoding="utf-8"))
+    frozen["px4_params"]["GF_ACTION"] = 5
+    del frozen["px4_params"]["RTL_TYPE"]
+    a.state.gate.frozen_path.write_text(json.dumps(frozen), encoding="utf-8")
+    a.state.push_fences()
+    wire2 = f.pushed["drone1"]
+    assert len(f.pushed_history) > n_pushed
+    assert wire2["hash"] != h1
+    assert wire2["fence"] == wire1["fence"]
+    assert wire2["px4"] == {"GF_ACTION": 5, "GF_MAX_VER_DIST_cleared": 50.0}
+    gf = c.get("/api/v1/geofence", headers=PILOT).json()
+    assert gf["drones"]["drone1"]["configured_hash"] == wire2["hash"]
+    assert gf["drones"]["drone1"]["onboard"] is True
 
 
 def test_flight_area_and_hash_deterministic_across_0_1_and_3_online_drones(tmp_path):

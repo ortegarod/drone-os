@@ -31,6 +31,27 @@ def _now_iso(t):
     return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _num(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def _home_ne(state):
+    """(north, east) m from PX4 Home from drone_core's DroneState, or None while Home is unknown."""
+    if state.get("home_valid") is not True:
+        return None
+    vals = [_num(state.get(k)) for k in ("local_x", "local_y", "home_x", "home_y")]
+    if None in vals:
+        return None
+    return vals[0] - vals[2], vals[1] - vals[3]
+
+
+def _dist(a, b):
+    """Horizontal distance between two {"north", "east"} points, None if either is unknown."""
+    if a.get("north") is None or a.get("east") is None:
+        return None
+    return math.dist((a["north"], a["east"]), (b["north"], b["east"]))
+
+
 def http_snapshot(base_url):
     """Return fetch(drone) -> JPEG bytes from web_video_server's /snapshot (via the camera proxy)."""
     def fetch(drone):
@@ -46,7 +67,8 @@ def http_snapshot(base_url):
 
 class PatrolRecorder:
     def __init__(self, fleet, root, fetch_photo, clock=time.time, on_finish=None):
-        """fleet: anything with snapshot(drone) -> (raw_state, online, home_z) | None and mission_status(drone).
+        """fleet: anything with snapshot(drone) -> (raw_state, online, _) | None and mission_status(drone).
+        raw_state is drone_core's DroneState: positions are taken from its PX4 Home fields.
         on_finish(report): called (outside the lock, from tick) when a report ends."""
         self.fleet, self.root, self.fetch_photo, self.clock = fleet, os.path.expanduser(root), fetch_photo, clock
         self.on_finish = on_finish
@@ -121,7 +143,7 @@ class PatrolRecorder:
             reps = [r for r in self._active.values() if r["drone"] == drone]
         snap = self.fleet.snapshot(drone)
         for rep in reps:
-            rep["events"].append(self._event(what, snap[0], snap[2]) if snap else self._event(what))
+            rep["events"].append(self._event(what, snap[0]) if snap else self._event(what))
             self._save(rep)
 
     # -- watching ----------------------------------------------------------
@@ -153,7 +175,7 @@ class PatrolRecorder:
         snap = self.fleet.snapshot(drone)
         if snap is None or not snap[1]:
             return
-        state, _, home_z = snap
+        state = snap[0]
         t = self.clock()
         age = t - rep.get("_t0", t)
         if age > STALE_AFTER_S:
@@ -167,13 +189,13 @@ class PatrolRecorder:
             # On disarm PX4 restores the last user-chosen mode (PATROL after a patrol), which isn't
             # a flight event [commander/UserModeIntention.cpp:88-91 on v1.15.4].
             if rep["_mode"] is not None and armed:
-                rep["events"].append(self._event(f"mode {rep['_mode']} -> {mode}", state, home_z))
+                rep["events"].append(self._event(f"mode {rep['_mode']} -> {mode}", state))
             rep["_mode"] = mode
         fs = bool(state.get("failsafe"))
         if fs and not rep["_failsafe"]:
             all_reasons = list(state.get("failsafe_reasons") or [])
             reasons = [r for r in all_reasons if r != "gcs_connection_lost"] or all_reasons
-            rep["events"].append(self._event("PX4 failsafe: " + (", ".join(reasons) or "active"), state, home_z))
+            rep["events"].append(self._event("PX4 failsafe: " + (", ".join(reasons) or "active"), state))
         rep["_failsafe"] = fs
 
         try:
@@ -186,21 +208,21 @@ class PatrolRecorder:
             cur = rep["_item"]
             if cur < len(rep["points"]):
                 tgt = rep["points"][cur]["target"]
-                here = self._where(state, home_z)
-                dist = math.dist((here["north"], here["east"]), (tgt["north"], tgt["east"]))
+                here = self._where(state)
+                dist = _dist(here, tgt)
                 best = rep.setdefault("_closest", {}).get(str(cur))
-                if best is None or dist < best["d"]:
+                if dist is not None and (best is None or dist < best["d"]):
                     rep["_closest"][str(cur)] = {"d": dist, "where": here, "time": _now_iso(self.clock())}
             item = int(ms.get("current_item", 0))
             # Items 0..N-1 are the patrol points; reaching point i moves current_item to i+1.
             for i in range(rep["_item"], min(item, len(rep["points"]))):
-                self._reached(rep, i, state, home_z)
+                self._reached(rep, i, state)
             rep["_item"] = max(rep["_item"], item)
         # a PATROL leg timeout, lost heartbeat, or leaving PATROL fails the mission instead of
         # advancing. Older drone_core doesn't send these fields.
         if ms and ms.get("mission_failed") and not rep.get("_mission_failed"):
             rep["_mission_failed"] = ms.get("failure_reason") or "mission failed"
-            rep["events"].append(self._event("mission failed: " + rep["_mission_failed"], state, home_z))
+            rep["events"].append(self._event("mission failed: " + rep["_mission_failed"], state))
 
         has_fs = any(e["what"].startswith("PX4 failsafe") for e in rep["events"])
         if not armed and (rep["_item"] > 0 or age > 15 or rep.get("_mission_failed") or has_fs):
@@ -209,22 +231,26 @@ class PatrolRecorder:
         else:
             self._save(rep)
 
-    def _reached(self, rep, i, state, home_z):
+    def _reached(self, rep, i, state):
         pt = rep["points"][i]
-        pt.update(time=_now_iso(self.clock()), **self._where(state, home_z))
-        pt["off_target_m"] = round(math.dist((pt["north"], pt["east"]),
-                                             (pt["target"]["north"], pt["target"]["east"])), 1)
+        pt.update(time=_now_iso(self.clock()), **self._where(state))
+        d = _dist(pt, pt["target"])
+        pt["off_target_m"] = round(d, 1) if d is not None else None   # None: PX4 Home unknown just then
         best = rep.get("_closest", {}).get(str(i))
-        if best and best["d"] < pt["off_target_m"]:
+        if best and (pt["off_target_m"] is None or best["d"] < pt["off_target_m"]):
             # Report where and when the drone was closest; the photo is still from the moment we heard.
             late = pt["off_target_m"]
             pt.update(time=best["time"], **best["where"])
             pt["off_target_m"] = round(best["d"], 1)
-            if late - best["d"] > REACHED_WITHIN_M:
+            if late is not None and late - best["d"] > REACHED_WITHIN_M:
                 pt["photo_note"] = f"photo taken late, {late:.0f} m past the point"
-        pt["status"] = "reached" if pt["off_target_m"] <= REACHED_WITHIN_M else "off_target"
-        if pt["status"] == "off_target":
-            rep["events"].append(self._event(f"point {pt['n']} skipped: drone was {pt['off_target_m']} m away", state, home_z))
+        if pt["off_target_m"] is None:
+            pt["status"] = "off_target"
+            rep["events"].append(self._event(f"point {pt['n']}: position unknown (PX4 Home not known)", state))
+        else:
+            pt["status"] = "reached" if pt["off_target_m"] <= REACHED_WITHIN_M else "off_target"
+        if pt["status"] == "off_target" and pt["off_target_m"] is not None:
+            rep["events"].append(self._event(f"point {pt['n']} skipped: drone was {pt['off_target_m']} m away", state))
         try:
             data = self.fetch_photo(rep["drone"])
             with open(os.path.join(self.root, rep["id"], f"{pt['n']}.jpg"), "wb") as f:
@@ -236,10 +262,9 @@ class PatrolRecorder:
         self._save(rep)
 
     def _landed(self, rep, state):
-        snap = self.fleet.snapshot(rep["drone"])
-        home_z = snap[2] if snap else 0.0
-        rep["landed"] = self._where(state, home_z)
-        rep["landed"]["from_home_m"] = round(math.hypot(rep["landed"]["north"], rep["landed"]["east"]), 1)
+        rep["landed"] = self._where(state)
+        ln = rep["landed"]
+        ln["from_home_m"] = round(math.hypot(ln["north"], ln["east"]), 1) if ln["north"] is not None else None
         reached = sum(p["status"] == "reached" for p in rep["points"])
         total = len(rep["points"])
         for p in rep["points"]:
@@ -259,7 +284,9 @@ class PatrolRecorder:
             status, why = "failed", f"{off} points were never actually reached"
         else:
             status, why = "aborted", "stopped before the last point (hold, land or return home)"
-        summary = f"{reached}/{total} points, {photos} photos, landed {rep['landed']['from_home_m']} m from home"
+        summary = f"{reached}/{total} points, {photos} photos, landed " + (
+            f"{rep['landed']['from_home_m']} m from Home" if rep["landed"]["from_home_m"] is not None
+            else "(position from Home unknown)")
         self._finish(rep, status, (why + ". " if why else "") + summary)
 
     def _finish(self, rep, status, summary):
@@ -271,17 +298,18 @@ class PatrolRecorder:
     # -- helpers -----------------------------------------------------------
 
     @staticmethod
-    def _where(state, home_z):
-        z = state.get("local_z")
-        return {"north": round(state.get("local_x") or 0.0, 1), "east": round(state.get("local_y") or 0.0, 1),
-                "altitude": round(home_z - z, 1) if isinstance(z, (int, float)) else None,
+    def _where(state):
+        """Where the drone is: north/east m from PX4 Home and altitude m above it (None while Home is unknown)."""
+        ne, h = _home_ne(state), _num(state.get("height_above_home")) if state.get("home_valid") is True else None
+        return {"north": round(ne[0], 1) if ne else None, "east": round(ne[1], 1) if ne else None,
+                "altitude": round(h, 1) if h is not None else None,
                 "lat": state.get("latitude"), "lon": state.get("longitude"),
                 "battery": round(100 * state["battery_remaining"]) if isinstance(state.get("battery_remaining"), (int, float)) else None}
 
-    def _event(self, what, state=None, home_z=0.0):
+    def _event(self, what, state=None):
         e = {"time": _now_iso(self.clock()), "what": what}
         if state:
-            e.update(self._where(state, home_z))
+            e.update(self._where(state))
         return e
 
     def _save(self, rep):

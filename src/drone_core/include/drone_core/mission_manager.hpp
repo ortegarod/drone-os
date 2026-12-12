@@ -68,8 +68,10 @@ public:
 
     // --- mission flown by the PX4 external mode PATROL (drone_patrol) ---
     // Marks the mission running/delegated and fills the plan to publish. resume=true continues from current_item.
-    // home_alt_amsl: NaN when airborne (no takeoff); else takeoff altitude = home_alt_amsl - z of the first item.
-    bool start_delegated(bool resume, float home_alt_amsl, drone_interfaces::msg::PatrolPlan& plan, std::string& why);
+    // origin_alt_amsl (EKF local origin, m AMSL): NaN when airborne (no takeoff); else takeoff altitude =
+    // origin_alt_amsl - z of the first item. mpc_xy_cruise: PX4's live MPC_XY_CRUISE (m/s), NaN when not reported.
+    bool start_delegated(bool resume, float origin_alt_amsl, float mpc_xy_cruise, drone_interfaces::msg::PatrolPlan& plan,
+                         std::string& why);
     // Mirror drone_patrol's progress into mission_status_ (only for the plan we sent).
     void apply_patrol_status(const drone_interfaces::msg::PatrolStatus& s);
     // 1 Hz: fail if PX4 never handed the mission to PATROL within 5 s, or if PATROL's heartbeat is lost.
@@ -100,7 +102,9 @@ private:
     // Legs are flown with PX4 GotoSetpoint (PX4 does the jerk-limited smoothing).
     static constexpr float DEFAULT_CRUISE_SPEED = 5.0f;
     static constexpr float MIN_CRUISE_SPEED = 1.0f;
-    static constexpr float MAX_CRUISE_SPEED = 10.0f;  // = MPC_XY_CRUISE on the sim drones; PX4 clamps Goto speed to it
+    // DroneOS's own cap on a requested patrol speed (a request above it is refused). PX4 further limits the Goto
+    // speed to its live MPC_XY_CRUISE (GotoControl.cpp:166-172): see PatrolPlan.effective_cruise_speed.
+    static constexpr float MAX_CRUISE_SPEED = 10.0f;
     static constexpr float MAX_VERTICAL_SPEED = 2.0f; // m/s, Goto max_vertical_speed (PX4 clamps to MPC_Z_V_AUTO_UP/DN)
     float cruise_speed_{DEFAULT_CRUISE_SPEED};
     static constexpr float WAYPOINT_TIMEOUT_MULTIPLIER = 2.0f; // Timeout = 2x expected time

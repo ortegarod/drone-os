@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <drone_interfaces/msg/traffic_avoidance.hpp>
+#include <drone_interfaces/msg/traffic_conflict.hpp>
 #include <px4_msgs/msg/vehicle_command_ack.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 #include <yaml-cpp/yaml.h>
@@ -18,7 +20,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <string>
+#include <vector>
 
 namespace drone_core {
 namespace safety {
@@ -256,6 +260,28 @@ inline bool parse_params_json(const std::string& raw_in, std::string& out_json, 
         return false;
     }
     out_json = serialize_params_map(doc, out_com_arm_odid);
+    return true;
+}
+
+// Numeric entries of a flat px4_params JSON object ({"NAME": number, ...}); other entries are skipped.
+inline bool parse_params_map(const std::string& raw_in, std::map<std::string, double>& out,
+                             std::string* out_err = nullptr) {
+    out.clear();
+    std::string json;
+    if (!parse_params_json(raw_in, json, nullptr, out_err)) {
+        return false;
+    }
+    const YAML::Node doc = YAML::Load(raw_in);
+    for (auto it = doc.begin(); it != doc.end(); ++it) {
+        if (!it->first.IsScalar() || !it->second.IsScalar() || is_yaml_null(it->second) || it->second.Tag() == "!") {
+            continue;
+        }
+        const std::string val = trim_ws(it->second.Scalar());
+        double dv = 0.0;
+        if (is_json_number(val) && parse_finite_double_str(val, dv)) {
+            out[it->first.Scalar()] = dv;
+        }
+    }
     return true;
 }
 
@@ -572,10 +598,7 @@ struct CompanionVerdict {
 
 inline CompanionVerdict evaluate_companion(
     const CompanionData& cs,
-    std::chrono::steady_clock::time_point now_steady,
-    const std::string& fallback_params_json = "",
-    bool fallback_params_fresh = false,
-    int fallback_com_arm_odid = 0) {
+    std::chrono::steady_clock::time_point now_steady) {
     CompanionVerdict v;
     v.has_companion_data = cs.has_data;
     if (cs.has_data && cs.rx_steady != std::chrono::steady_clock::time_point{}) {
@@ -647,10 +670,6 @@ inline CompanionVerdict evaluate_companion(
         v.px4_params_json.clear();
         v.px4_params_reason = "px4_params stale (" + std::to_string(p_age) + " s)";
         v.com_arm_odid = 0;
-    } else if (!cs.has_data && fallback_params_fresh && !fallback_params_json.empty()) {
-        v.px4_params_json = fallback_params_json;
-        v.px4_params_reason.clear();
-        v.com_arm_odid = fallback_com_arm_odid;
     } else {
         v.px4_params_json.clear();
         v.px4_params_reason = "no px4_params received";
@@ -720,110 +739,369 @@ inline RemoteIdVerdict evaluate_remote_id(
     return r;
 }
 
-// --- Traffic avoidance pure helpers ---
+// --- Traffic avoidance pure decision and escalation helpers ---
 
-inline bool is_traffic_abort_mode(uint8_t raw_nav) {
+constexpr float kFloorDescentHysteresisM = 2.0f;
+constexpr float kDatumMarginPressureM = 15.0f;
+constexpr float kDatumMarginHaeM = 30.0f;
+
+inline float datum_vertical_margin_m(uint8_t alt_datum) {
+    using TC = drone_interfaces::msg::TrafficConflict;
+    switch (alt_datum) {
+        case TC::DATUM_PRESSURE:
+            return kDatumMarginPressureM;
+        case TC::DATUM_HAE:
+            return kDatumMarginHaeM;
+        default:
+            return 0.0f;
+    }
+}
+
+inline bool is_manual_pilot_mode(uint8_t raw_nav) {
     using VS = px4_msgs::msg::VehicleStatus;
     switch (raw_nav) {
-        case VS::NAVIGATION_STATE_AUTO_RTL:
-        case VS::NAVIGATION_STATE_AUTO_LAND:
-        case VS::NAVIGATION_STATE_AUTO_PRECLAND:
-        case VS::NAVIGATION_STATE_DESCEND:
-        case VS::NAVIGATION_STATE_TERMINATION:
         case VS::NAVIGATION_STATE_MANUAL:
         case VS::NAVIGATION_STATE_ALTCTL:
         case VS::NAVIGATION_STATE_POSCTL:
         case VS::NAVIGATION_STATE_POSITION_SLOW:
         case VS::NAVIGATION_STATE_ACRO:
         case VS::NAVIGATION_STATE_STAB:
-            return false;
-        default:
             return true;
+        default:
+            return false;
     }
 }
 
-inline bool traffic_ack_accepted(bool replied, uint8_t result) {
-    using AckMsg = px4_msgs::msg::VehicleCommandAck;
-    return replied && (result == AckMsg::VEHICLE_CMD_RESULT_ACCEPTED ||
-                       result == AckMsg::VEHICLE_CMD_RESULT_IN_PROGRESS);
+inline bool is_landing_or_terminal_mode(uint8_t raw_nav) {
+    using VS = px4_msgs::msg::VehicleStatus;
+    switch (raw_nav) {
+        case VS::NAVIGATION_STATE_AUTO_LAND:
+        case VS::NAVIGATION_STATE_AUTO_PRECLAND:
+        case VS::NAVIGATION_STATE_DESCEND:
+        case VS::NAVIGATION_STATE_TERMINATION:
+            return true;
+        default:
+            return false;
+    }
 }
 
-struct TrafficAvoidanceOutcome {
-    bool try_land = false;
-    bool latch = false;
-    std::string action;
-    std::string result;
-    std::string reason;
+inline bool is_takeoff_mode(uint8_t raw_nav) {
+    using VS = px4_msgs::msg::VehicleStatus;
+    return raw_nav == VS::NAVIGATION_STATE_AUTO_TAKEOFF ||
+           raw_nav == VS::NAVIGATION_STATE_AUTO_VTOL_TAKEOFF;
+}
+
+inline const char* traffic_action_name(uint8_t action) {
+    using TA = drone_interfaces::msg::TrafficAvoidance;
+    switch (action) {
+        case TA::ACTION_HOLD:
+            return "HOLD";
+        case TA::ACTION_DESCEND_HOLD:
+            return "DESCEND_HOLD";
+        case TA::ACTION_LAND:
+            return "LAND";
+        case TA::ACTION_RTL:
+            return "RTL";
+        default:
+            return "NONE";
+    }
+}
+
+inline std::string format_icao_hex(uint32_t icao_address) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%06x", static_cast<unsigned int>(icao_address & 0xFFFFFFu));
+    return buf;
+}
+
+inline uint8_t next_traffic_escalation_action(uint8_t failed_action) {
+    using TA = drone_interfaces::msg::TrafficAvoidance;
+    switch (failed_action) {
+        case TA::ACTION_DESCEND_HOLD:
+            return TA::ACTION_HOLD;
+        case TA::ACTION_HOLD:
+        case TA::ACTION_RTL:
+            return TA::ACTION_LAND;
+        default:
+            return TA::ACTION_NONE;
+    }
+}
+
+inline bool parse_geofence_floor_json(const std::string& raw_in, bool& floor_known, float& floor_m,
+                                      std::string* out_err = nullptr) {
+    floor_known = false;
+    floor_m = NAN;
+    const std::string raw = trim_ws(raw_in);
+    if (raw.size() < 2 || raw.front() != '{' || raw.back() != '}') {
+        if (out_err) *out_err = "geofence_status payload is not a JSON object";
+        return false;
+    }
+    YAML::Node doc;
+    try {
+        doc = YAML::Load(raw);
+    } catch (const std::exception& e) {
+        if (out_err) *out_err = std::string("geofence_status parse error: ") + e.what();
+        return false;
+    }
+    if (!doc || !doc.IsMap()) {
+        if (out_err) *out_err = "geofence_status root is not a map";
+        return false;
+    }
+    const YAML::Node node = doc["min_cruise_altitude_m"];
+    if (!node || is_yaml_null(node)) {
+        return true;
+    }
+    double dv = 0.0;
+    if (!parse_finite_double_node(node, dv) || dv < 0.0 || dv > 10000.0) {
+        if (out_err) *out_err = "invalid min_cruise_altitude_m in geofence_status";
+        return false;
+    }
+    if (dv > 0.0) {
+        floor_known = true;
+        floor_m = static_cast<float>(dv);
+    }
+    return true;
+}
+
+struct TrafficDecisionInput {
+    bool armed = false;
+    bool airborne = false;                  // landing_state == LandingState::AIRBORNE
+    uint8_t raw_nav_state = 255;
+    bool px4_failsafe = false;
+    std::vector<std::string> failsafe_reasons;
+
+    // Active warning conflict (has_warning == true)
+    bool has_warning = false;
+    uint8_t alt_datum = drone_interfaces::msg::TrafficConflict::DATUM_UNKNOWN;
+    float rel_alt_m = NAN;                  // aircraft minus drone in alt_datum; NaN if DATUM_UNKNOWN
+    float vertical_rate_mps = 0.0f;         // relative vertical rate (aircraft minus drone, up positive)
+    float time_to_loss_of_wc_s = 0.0f;      // predicted entry into well clear (0 if already inside)
+
+    // Ownship Home and site cruise floor
+    bool home_valid = false;
+    float home_alt_amsl = NAN;
+    float height_above_home = NAN;
+    bool floor_known = false;               // min_cruise_altitude_m > 0
+    float floor_m = NAN;
+
+    // Surveillance loss (evaluated when !has_warning)
+    bool surveillance_lost = false;
+    std::string surveillance_problem;
+    double surveillance_lost_s = 0.0;
+    double lost_grace_s = 10.0;
+    bool bvlos_mode = false;
 };
 
-inline TrafficAvoidanceOutcome decide_traffic_after_rtl(
-    bool agent_ready,
-    bool replied,
-    uint8_t ack_result,
-    const std::string& ack_desc) {
-    TrafficAvoidanceOutcome out;
-    if (!agent_ready) {
-        out.try_land = true;
-        out.reason = "PX4 command service not ready";
+struct TrafficDecision {
+    uint8_t action = drone_interfaces::msg::TrafficAvoidance::ACTION_NONE;
+    uint8_t phase = drone_interfaces::msg::TrafficAvoidance::PHASE_ALERT_ONLY;
+    float target_alt_amsl_m = NAN;
+    std::string reason;
+    bool valid = false;
+};
+
+// An onboard node (drone_patrol 5 Hz, drone_landing 2 Hz) silent for longer than this has died or hung, and its PX4
+// registrations went with it: PX4 drops a plain check or flags a mode unresponsive after 3 missed 300 ms requests.
+constexpr double ONBOARD_NODE_STALE_S = 2.0;
+
+// "" while the node reports, else what the pilot lost. age_s: since its last status (since drone_core started when
+// it never reported).
+inline std::string onboard_node_problem(const std::string& node, const std::string& lost, double age_s) {
+    if (!(age_s > ONBOARD_NODE_STALE_S)) {
+        return "";
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), " not reporting for %.1f s: ", age_s);
+    return node + buf + lost;
+}
+
+// The onboard nodes that died in flight, as {node, problem}. Only while armed: on the ground the pre-flight check
+// reports them, and nothing is lost that a flight depends on yet.
+inline std::vector<std::pair<std::string, std::string>> onboard_nodes_lost(bool armed, double patrol_age_s,
+                                                                           double landing_age_s) {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (!armed) {
         return out;
     }
-    if (traffic_ack_accepted(replied, ack_result)) {
-        out.try_land = false;
-        out.latch = true;
-        out.action = "AUTO_RTL";
-        out.result = "accepted";
-        return out;
+    std::string p = onboard_node_problem("drone_patrol", "onboard DAA arming check and PATROL gone", patrol_age_s);
+    if (!p.empty()) {
+        out.emplace_back("drone_patrol", p);
     }
-    out.try_land = true;
-    out.reason = ack_desc;
+    p = onboard_node_problem("drone_landing", "landing-spot check (LZ_CHECK) gone, RTL lands unchecked",
+                             landing_age_s);
+    if (!p.empty()) {
+        out.emplace_back("drone_landing", p);
+    }
     return out;
 }
 
-inline TrafficAvoidanceOutcome decide_traffic_after_land(
-    const std::string& rtl_reason,
-    bool agent_ready,
-    bool replied,
-    uint8_t ack_result,
-    const std::string& ack_desc) {
-    TrafficAvoidanceOutcome out;
-    out.try_land = false;
-    if (agent_ready && traffic_ack_accepted(replied, ack_result)) {
-        out.latch = true;
-        out.action = "LAND";
-        out.result = "accepted";
+// The onboard DAA arming check (drone_patrol) as a surveillance problem: "" while it is in force. PX4 v1.15.4 drops
+// it silently when drone_patrol stops answering (drone_patrol/registration_watch.hpp): either drone_patrol's fresh
+// heartbeat says so, or drone_patrol itself has gone quiet (patrol_age_s > ONBOARD_NODE_STALE_S), which takes the
+// check with it.
+inline std::string daa_gate_problem(bool patrol_fresh, bool daa_check_registered, const std::string& problem,
+                                    double patrol_age_s = 0.0) {
+    const std::string gone = onboard_node_problem("drone_patrol", "onboard DAA arming check gone", patrol_age_s);
+    if (!gone.empty()) {
+        return gone;
+    }
+    if (!patrol_fresh || daa_check_registered) {
+        return "";
+    }
+    return problem.empty() ? std::string("onboard DAA arming check not in force") : problem;
+}
+
+inline TrafficDecision choose_traffic_action(const TrafficDecisionInput& in) {
+    using TA = drone_interfaces::msg::TrafficAvoidance;
+    using TC = drone_interfaces::msg::TrafficConflict;
+    using VS = px4_msgs::msg::VehicleStatus;
+
+    TrafficDecision out;
+    if (!in.has_warning && !in.surveillance_lost) {
         return out;
     }
-    const std::string land_reason = agent_ready ? ack_desc : "PX4 command service not ready";
-    out.latch = false;
-    out.action = "NONE";
-    out.result = "failed";
-    out.reason = (rtl_reason == land_reason) ? rtl_reason : ("RTL: " + rtl_reason + "; LAND: " + land_reason);
+
+    // 1. Disarmed or not airborne -> never command on the ground.
+    if (!in.armed || !in.airborne) {
+        if (in.has_warning) {
+            out.valid = true;
+            out.action = TA::ACTION_NONE;
+            out.phase = TA::PHASE_ALERT_ONLY;
+            out.reason = "on the ground";
+        }
+        return out;
+    }
+
+    // 2. Manual pilot mode -> pilot has authority.
+    if (is_manual_pilot_mode(in.raw_nav_state)) {
+        if (in.has_warning) {
+            out.valid = true;
+            out.action = TA::ACTION_NONE;
+            out.phase = TA::PHASE_ALERT_ONLY;
+            out.reason = "pilot flying";
+        }
+        return out;
+    }
+
+    // 3. Active PX4 failsafe -> PX4 failsafe has authority.
+    if (in.px4_failsafe) {
+        std::string joined;
+        for (size_t i = 0; i < in.failsafe_reasons.size(); ++i) {
+            if (i > 0) joined += ", ";
+            joined += in.failsafe_reasons[i];
+        }
+        if (joined.empty()) joined = "active";
+        out.valid = true;
+        out.action = TA::ACTION_NONE;
+        out.phase = TA::PHASE_ALERT_ONLY;
+        out.reason = "PX4 failsafe " + joined + " has authority";
+        return out;
+    }
+
+    // 4. Already landing or terminated -> alert only.
+    if (is_landing_or_terminal_mode(in.raw_nav_state)) {
+        if (in.has_warning) {
+            out.valid = true;
+            out.action = TA::ACTION_NONE;
+            out.phase = TA::PHASE_ALERT_ONLY;
+            out.reason = "already landing";
+        }
+        return out;
+    }
+
+    // 9. Surveillance lost while airborne in a job/auto mode (no active warning).
+    if (!in.has_warning) {
+        const std::string why = in.surveillance_problem.empty()
+            ? std::string("surveillance lost")
+            : ("surveillance lost: " + in.surveillance_problem);
+        out.valid = true;
+        if (in.bvlos_mode && in.surveillance_lost_s >= in.lost_grace_s &&
+            in.raw_nav_state != VS::NAVIGATION_STATE_AUTO_RTL) {
+            out.action = TA::ACTION_RTL;
+            out.phase = TA::PHASE_START;
+            out.reason = why;
+        } else {
+            out.action = TA::ACTION_NONE;
+            out.phase = TA::PHASE_ALERT_ONLY;
+            out.reason = why;
+        }
+        return out;
+    }
+
+    // 5. Takeoff while still below the site floor -> land back onto the pad directly below.
+    if (is_takeoff_mode(in.raw_nav_state) && in.floor_known && std::isfinite(in.floor_m) && in.floor_m > 0.0f &&
+        std::isfinite(in.height_above_home) && in.height_above_home < in.floor_m) {
+        out.valid = true;
+        out.action = TA::ACTION_LAND;
+        out.phase = TA::PHASE_START;
+        out.reason = "traffic during takeoff below site floor";
+        return out;
+    }
+
+    // 6. Aircraft below the drone by more than the datum uncertainty margin (current or at LoWC entry) -> HOLD.
+    if (in.alt_datum != TC::DATUM_UNKNOWN && std::isfinite(in.rel_alt_m)) {
+        const float margin = datum_vertical_margin_m(in.alt_datum);
+        const float t_entry = (std::isfinite(in.time_to_loss_of_wc_s) && in.time_to_loss_of_wc_s > 0.0f)
+            ? in.time_to_loss_of_wc_s
+            : 0.0f;
+        const float vr = std::isfinite(in.vertical_rate_mps) ? in.vertical_rate_mps : 0.0f;
+        const float dz_entry = in.rel_alt_m + vr * t_entry;
+        if (in.rel_alt_m < -margin || dz_entry < -margin) {
+            out.valid = true;
+            out.action = TA::ACTION_HOLD;
+            out.phase = TA::PHASE_START;
+            out.reason = "aircraft below drone";
+            return out;
+        }
+    }
+
+    // 7. Aircraft above, co-altitude/within margin, or unknown altitude, and above floor + 2 m -> DESCEND_HOLD.
+    const bool home_ok = in.home_valid && std::isfinite(in.home_alt_amsl);
+    const bool floor_ok = in.floor_known && std::isfinite(in.floor_m) && in.floor_m > 0.0f;
+    const bool height_ok = std::isfinite(in.height_above_home);
+    if (home_ok && floor_ok && height_ok && in.height_above_home > in.floor_m + kFloorDescentHysteresisM) {
+        out.valid = true;
+        out.action = TA::ACTION_DESCEND_HOLD;
+        out.phase = TA::PHASE_START;
+        out.target_alt_amsl_m = in.home_alt_amsl + in.floor_m;
+        out.reason = "descend to site floor";
+        return out;
+    }
+
+    // 8. At/below floor + 2 m, or Home/floor/height unknown -> HOLD at current altitude with explicit reason.
+    out.valid = true;
+    out.action = TA::ACTION_HOLD;
+    out.phase = TA::PHASE_START;
+    if (!home_ok) {
+        out.reason = "PX4 Home unknown";
+    } else if (!floor_ok) {
+        out.reason = "site floor unknown";
+    } else if (!height_ok) {
+        out.reason = "height above Home unknown";
+    } else {
+        out.reason = "already at or below site floor";
+    }
     return out;
 }
 
-inline std::string format_traffic_avoidance_event(
-    double stamp_s,
-    const std::string& icao,
-    const std::string& callsign,
-    const std::string& range_m_json,
-    const std::string& rel_alt_m_json,
-    const std::string& prev_mode,
-    const TrafficAvoidanceOutcome& outcome) {
-    const double safe_t = std::isfinite(stamp_s) ? stamp_s : 0.0;
-    char t_buf[48];
-    std::snprintf(t_buf, sizeof(t_buf), "%.6f", safe_t);
-    std::string j = std::string("{\"t\":") + t_buf +
-                    ",\"event\":\"traffic_avoidance_triggered\",\"icao\":\"" + json_escape(icao) + "\"" +
-                    ",\"callsign\":" + (callsign.empty() ? std::string("null") : ("\"" + json_escape(callsign) + "\"")) +
-                    ",\"range_m\":" + range_m_json + ",\"rel_alt_m\":" + rel_alt_m_json +
-                    ",\"prev_mode\":\"" + json_escape(prev_mode) + "\"" +
-                    ",\"action\":\"" + json_escape(outcome.action) + "\"" +
-                    ",\"result\":\"" + json_escape(outcome.result) + "\"";
-    if (!outcome.reason.empty()) {
-        j += ",\"reason\":\"" + json_escape(outcome.reason) + "\"";
+// The built-in modes PX4 v1.15.4 won't arm in: mode_req_prevent_arming (commander/ModeUtil/mode_requirements.cpp:
+// 114 RTL, 124 Descend, 127 Termination, 150 Land, 157 Follow, 165 Precland, 172 Orbit), failed by
+// ModeChecks::checkArmingRequirement (HealthAndArmingChecks/checks/modeCheck.cpp:178-189, "Mode not suitable for
+// arming"), so pre_flight_checks_pass = canArm(nav_state) stays false there (Commander.cpp:1834) and an arm request
+// is denied (Commander.cpp:597-604). A disarmed vehicle stays in the mode until another one is selected.
+inline bool px4_mode_prevents_arming(uint8_t nav_state) {
+    using VS = px4_msgs::msg::VehicleStatus;
+    switch (nav_state) {
+        case VS::NAVIGATION_STATE_AUTO_RTL:
+        case VS::NAVIGATION_STATE_DESCEND:
+        case VS::NAVIGATION_STATE_TERMINATION:
+        case VS::NAVIGATION_STATE_AUTO_LAND:
+        case VS::NAVIGATION_STATE_AUTO_FOLLOW_TARGET:
+        case VS::NAVIGATION_STATE_AUTO_PRECLAND:
+        case VS::NAVIGATION_STATE_ORBIT:
+            return true;
+        default:
+            return false;
     }
-    j += "}";
-    return j;
 }
 
 }  // namespace safety

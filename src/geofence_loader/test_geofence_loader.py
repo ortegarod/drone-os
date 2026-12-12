@@ -1,4 +1,5 @@
 import json
+import math
 import socket
 import sys
 import threading
@@ -31,9 +32,9 @@ class _FakePx4Link:
         self.stored = []
         self.stored_rally = []
         self.params = {
-            "GF_MAX_VER_DIST": (gl.VER_DEFAULT, False),
-            "GF_ACTION": (gl.GF_ACTION_RTL, True),
-            "RTL_TYPE": (gl.RTL_TYPE_HOME_OR_RALLY, True),
+            "GF_MAX_VER_DIST": (42.0, False),
+            "GF_ACTION": (2, True),
+            "RTL_TYPE": (1, True),
             "RTL_RETURN_ALT": (60.0, False),
         }
         self.connected = 0
@@ -150,6 +151,7 @@ def test_privacy_red_line_never_logs_fence_or_rally_coordinates(monkeypatch, tmp
         "points": 7,
         "rally_points": 2,
         "rtl_return_alt_m": 30.0,
+        "min_cruise_altitude_m": None,
         "error": None,
         "rejected_hash": None,
         "pending_hash": None,
@@ -175,14 +177,16 @@ def test_fence_and_rally_upload_reapply_empty_and_clear(monkeypatch, tmp_path):
     changes = []
     eng = gl.FenceEngine("drone1", link, on_status_changed=lambda: changes.append(1))
 
-    # 1. Upload fence + 2 rally points + rtl_return_alt_m = 30.0
-    eng.ingest_fence_json(json.dumps({"fence": _sample_fence(with_rally=True, rtl_alt=30.0), "hash": "112233445566"}))
+    # 1. Upload fence + 2 rally points + rtl_return_alt_m = 30.0, GF_ACTION / RTL_TYPE from the payload's px4 block
+    eng.ingest_fence_json(json.dumps({"fence": _sample_fence(with_rally=True, rtl_alt=30.0), "hash": "112233445566",
+                                      "px4": {"GF_ACTION": 3, "RTL_TYPE": 0}}))
     st1 = eng.sync_now()
     assert st1["verified_at"] and st1 == {
         "hash": "112233445566",
         "points": 7,
         "rally_points": 2,
         "rtl_return_alt_m": 30.0,
+        "min_cruise_altitude_m": None,
         "error": None,
         "rejected_hash": None,
         "pending_hash": None,
@@ -192,7 +196,7 @@ def test_fence_and_rally_upload_reapply_empty_and_clear(monkeypatch, tmp_path):
     assert link.params["GF_ACTION"] == (3, True)
     assert link.params["RTL_TYPE"] == (0, True)
     assert link.params["RTL_RETURN_ALT"] == (30.0, False)
-    assert json.loads(snap_file.read_text())["RTL_RETURN_ALT"] == 30.0
+    assert json.loads(snap_file.read_text())["RTL_RETURN_ALT"] == 60.0   # no local param snapshot is written
 
     # 2. Simulate PX4 reboot wiping only safe points in dataman -> verify detects rally mismatch and re-applies
     link.stored_rally = []
@@ -218,6 +222,7 @@ def test_fence_and_rally_upload_reapply_empty_and_clear(monkeypatch, tmp_path):
         "points": 0,
         "rally_points": 0,
         "rtl_return_alt_m": None,
+        "min_cruise_altitude_m": None,
         "error": None,
         "rejected_hash": None,
         "pending_hash": None,
@@ -226,6 +231,31 @@ def test_fence_and_rally_upload_reapply_empty_and_clear(monkeypatch, tmp_path):
     assert link.stored == []
     assert link.stored_rally == []
     assert len(changes) >= 4
+
+
+def test_min_cruise_altitude_echoed_in_status_and_validated(monkeypatch, tmp_path):
+    monkeypatch.setenv("DRONEOS_STATE_DIR", str(tmp_path))
+    link = _FakePx4Link()
+    eng = gl.FenceEngine("drone1", link)
+    fence = _sample_fence(with_rally=False, rtl_alt=30.0)
+    fence["min_cruise_altitude_m"] = 20.0
+    assert eng.ingest_fence_json(json.dumps({"fence": fence, "hash": "f10020000001"})) is True
+    st = eng.sync_now()
+    assert st["error"] is None
+    assert st["min_cruise_altitude_m"] == 20.0
+
+    # Preserved on periodic read-back verify and cleared when fence is cleared
+    st_v = eng._reconcile_once(eng.want, dirty=False, force_verify=True)
+    assert st_v["min_cruise_altitude_m"] == 20.0
+
+    eng.ingest_fence_json(json.dumps({"fence": None, "hash": "f10020000002"}))
+    assert eng.sync_now()["min_cruise_altitude_m"] is None
+
+    for bad_floor in (-1.0, 85.0, 90.0, True, "bad"):
+        bad = _sample_fence(with_rally=False)
+        bad["min_cruise_altitude_m"] = bad_floor
+        with pytest.raises(gl.FenceError, match="min_cruise_altitude_m"):
+            gl.parse_fence_payload(json.dumps({"fence": bad, "hash": "badfloor0001"}))
 
 
 def test_px4_link_wire_protocol_rally_and_int32_params():
@@ -539,10 +569,53 @@ def test_rejected_hash_rechecked_after_home_moves_or_px4_reboot(monkeypatch, tmp
     assert eng.get_status()["hash"] == "far000000002"                 # reboot alone triggers the re-check
 
 
-def test_clearing_the_fence_restores_the_sim_baseline_ceiling():
-    params = Path(__file__).resolve().parents[2] / "config" / "sim" / "px4_params.txt"
-    base = next(float(l.split()[1]) for l in params.read_text().splitlines() if l.startswith("GF_MAX_VER_DIST "))
-    assert gl.VER_DEFAULT == base and gl.VER_DEFAULT <= 50.0
+def test_clear_fence_does_not_write_gf_max_ver_dist_without_instruction():
+    link = _FakePx4Link()
+    flog = _FakeLog()
+    eng = gl.FenceEngine("drone1", link, logger=flog)
+    eng.ingest_fence_json(json.dumps({"fence": None, "hash": "000000000000"}))
+    assert eng.sync_now()["error"] is None
+    assert link.params["GF_MAX_VER_DIST"] == (42.0, False)
+    assert link.params["GF_ACTION"] == (2, True) and link.params["RTL_TYPE"] == (1, True)
+    assert any("GF_MAX_VER_DIST left as PX4 has it" in m for _, m in flog.lines)
+
+    eng.ingest_fence_json(json.dumps({"fence": None, "hash": "000000000001",
+                                      "px4": {"GF_MAX_VER_DIST_cleared": 50, "GF_ACTION": 3}}))
+    assert eng.sync_now()["error"] is None
+    assert link.params["GF_MAX_VER_DIST"] == (50.0, False)
+    assert link.params["GF_ACTION"] == (3, True)
+    assert link.params["RTL_TYPE"] == (1, True)
+
+
+def test_upload_writes_gf_action_only_from_payload():
+    link = _FakePx4Link()
+    eng = gl.FenceEngine("drone1", link)
+    eng.ingest_fence_json(json.dumps({"fence": _sample_fence(with_rally=True, rtl_alt=30.0), "hash": "aa0000000001"}))
+    assert eng.sync_now()["error"] is None
+    assert link.params["GF_MAX_VER_DIST"] == (85.0, False)        # the fence ceiling is part of the fence
+    assert link.params["RTL_RETURN_ALT"] == (30.0, False)
+    assert link.params["GF_ACTION"] == (2, True)                  # untouched: not in the payload
+    assert link.params["RTL_TYPE"] == (1, True)
+
+
+def test_px4_block_is_validated():
+    for bad in ({"GF_ACTION": 9}, {"GF_ACTION": 2.5}, {"RTL_TYPE": "0"}, {"NAV_DLL_ACT": 2}, [3],
+                {"GF_MAX_VER_DIST_cleared": -1}, {"GF_ACTION": True}):
+        with pytest.raises(gl.FenceError):
+            gl.parse_fence_payload(json.dumps({"fence": None, "hash": "abc", "px4": bad}))
+    assert gl.parse_fence_payload(json.dumps({"fence": None, "hash": "abc", "px4": {"RTL_TYPE": 0}}))[5] == {"RTL_TYPE": 0}
+    assert gl.parse_fence_payload(json.dumps({"fence": None, "hash": "abc"}))[5] == {}
+
+
+def test_no_local_snapshot_written(monkeypatch, tmp_path):
+    monkeypatch.setenv("DRONEOS_STATE_DIR", str(tmp_path))
+    link = _FakePx4Link()
+    eng = gl.FenceEngine("drone1", link)
+    eng.ingest_fence_json(json.dumps({"fence": _sample_fence(with_rally=True, rtl_alt=30.0), "hash": "aa0000000002",
+                                      "px4": {"GF_ACTION": 3, "RTL_TYPE": 0}}))
+    assert eng.sync_now()["error"] is None
+    assert list(tmp_path.iterdir()) == []
+    assert not hasattr(gl, "_update_local_param_snapshot")
 
 
 def test_verify_failure_marks_fence_unverified_with_verified_at_and_recovers(monkeypatch, tmp_path):
@@ -654,3 +727,172 @@ def test_is_autopilot_heartbeat_rejects_invalid_autopilot_and_accepts_px4():
     finally:
         up.close()
         sender.close()
+
+
+def test_serial_spec_rtscts_sets_hardware_flow_control(monkeypatch):
+    assert mh.parse_upstream_spec("serial:/dev/px4-mavlink:921600:rtscts") == {
+        "kind": "serial", "device": "/dev/px4-mavlink", "baud": 921600, "rtscts": True}
+    assert mh.parse_upstream_spec("serial:/dev/px4-mavlink:921600")["rtscts"] is False
+    for bad in ("serial:/dev/x:921600:xonxoff", "serial:/dev/x:921600:rtscts:extra", "tcp:1.2.3.4:5"):
+        with pytest.raises(ValueError):
+            mh.parse_upstream_spec(bad)
+
+    from pymavlink import mavutil
+
+    calls = []
+
+    class _StubConn:
+        def set_rtscts(self, enable):
+            calls.append(enable)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mavutil, "mavlink_connection", lambda dev, baud, robust_parsing: _StubConn())
+    hub = mh.MavlinkHub(upstream_spec="serial:/dev/px4-mavlink:921600:rtscts", listen_addr="127.0.0.1:0")
+    try:
+        assert (hub.upstream.device, hub.upstream.baud, hub.upstream.rtscts) == ("/dev/px4-mavlink", 921600, True)
+        assert hub.upstream._ensure_open() is True
+        assert calls == [True]
+    finally:
+        hub.stop()
+
+    calls.clear()
+    hub = mh.MavlinkHub(upstream_spec="serial:/dev/px4-mavlink:921600", listen_addr="127.0.0.1:0")
+    try:
+        assert hub.upstream._ensure_open() is True
+        assert calls == []
+    finally:
+        hub.stop()
+
+
+class _FmtLog(_FakeLog):
+    """logging.Logger-style (%-args) fake for mavlink_hub."""
+
+    def info(self, m, *a):
+        super().info(m % a)
+
+    def warning(self, m, *a):
+        super().warning(m % a)
+
+
+def test_heartbeat_age_warning_and_recovery():
+    from pymavlink.dialects.v20 import common as mav2
+
+    m = mav2.MAVLink(None, srcSystem=1, srcComponent=1)
+    px4_hb = bytes(m.heartbeat_encode(2, 12, 0, 0, 0).pack(m))
+    other = bytes(m.attitude_encode(0, 0, 0, 0, 0, 0, 0).pack(m))
+    log = _FmtLog()
+    hub = mh.MavlinkHub(upstream_spec="udp:127.0.0.1:9", listen_addr="127.0.0.1:0", upstream_bind="127.0.0.1:0",
+                        logger=log)
+    try:
+        t0 = hub._started
+        hub._note_upstream_packet(px4_hb, t0 + 0.5)
+        hub._health_tick(t0 + 2.0)
+        assert not any(lvl == "WARN" for lvl, _ in log.lines)
+        # Other traffic does not count as a heartbeat
+        hub._note_upstream_packet(other, t0 + 3.0)
+        hub._health_tick(t0 + 3.6)
+        warns = [ln for lvl, ln in log.lines if lvl == "WARN"]
+        assert len(warns) == 1 and "no PX4 HEARTBEAT" in warns[0] and "3.1 s" in warns[0]
+        hub._health_tick(t0 + 5.0)
+        assert len([1 for lvl, _ in log.lines if lvl == "WARN"]) == 1  # one warning per outage
+        hub._health_tick(t0 + mh.HEALTH_LOG_PERIOD_S + 0.1)  # periodic line repeats the outage
+        assert "PX4 link down" in log.lines[-1][1] and log.lines[-1][0] == "WARN"
+        hub._note_upstream_packet(px4_hb, t0 + 12.0)
+        assert log.lines[-1][0] == "INFO" and "back" in log.lines[-1][1]
+        hub._note_upstream_packet(px4_hb, t0 + 19.0)
+        hub._health_tick(t0 + 2 * mh.HEALTH_LOG_PERIOD_S + 0.2)
+        assert log.lines[-1] == ("INFO", "PX4 link ok: HEARTBEAT age 1.2 s")
+    finally:
+        hub.stop()
+
+
+def test_heartbeat_warning_when_none_ever_seen():
+    log = _FmtLog()
+    hub = mh.MavlinkHub(upstream_spec="udp:127.0.0.1:9", listen_addr="127.0.0.1:0", upstream_bind="127.0.0.1:0",
+                        logger=log)
+    try:
+        hub._health_tick(hub._started + 4.0)
+        assert log.lines[-1][0] == "WARN" and "none seen since start" in log.lines[-1][1]
+    finally:
+        hub.stop()
+
+
+def _pads_fence(h="pads00000001", floor=25.0):
+    f = _sample_fence()
+    f["min_cruise_altitude_m"] = floor
+    f["rally_points"] = [
+        {"name": "Spot 1", "lat": 0.0012, "lon": 0.0014, "alt_m": 0.0},
+        {"name": "Hill", "lat": 0.0016, "lon": 0.0004, "alt_m": 20.0},     # pad ground 20 m above Home ground
+        {"name": "Too close", "lat": 0.00105, "lon": 0.001, "alt_m": 0.0},  # ~5.6 m from Home: PX4 RTL ignores it
+    ]
+    return json.dumps({"fence": f, "hash": h})
+
+
+def test_landing_pads_content_home_first_rally_ground_heights_and_ne_from_home():
+    raw = _pads_fence()
+    want = gl.parse_fence_payload(raw)
+    d = gl.build_landing_pads("drone1", want[0], (0.001, 0.001), 412.5, want[1], want[2], want[3],
+                              gl.parse_site_extras(raw))
+    assert d["fence_hash"] == "pads00000001" and d["cruise_floor_m"] == 25.0 and d["home_alt_amsl"] == 412.5
+    ids = [p["id"] for p in d["pads"]]
+    assert ids == ["home", "rally-1", "rally-2"]                         # rally-3 within 10 m of Home: dropped
+    home, spot, hill = d["pads"]
+    assert home == {"id": "home", "name": "Home", "is_home": True, "lat": 0.001, "lon": 0.001,
+                    "alt_m": 0.0, "north_m": 0.0, "east_m": 0.0}
+    assert spot["name"] == "Spot 1" and spot["alt_m"] == 0.0
+    assert spot["north_m"] == pytest.approx(0.0002 * 111320.0, abs=0.01)
+    assert spot["east_m"] == pytest.approx(0.0004 * 111320.0, abs=0.05)
+    assert hill["name"] == "Hill" and hill["alt_m"] == 20.0 and hill["north_m"] > 60 and hill["east_m"] < -60
+    assert d["fence_valid"] is True and len(d["inclusion"]) == 4 and len(d["exclusions"]) == 1
+    assert len(d["exclusions"][0]) == 3 and d["max_altitude_m"] == 85.0
+
+
+def test_landing_pads_without_fence_is_home_only_and_no_flight_area():
+    raw = json.dumps({"fence": None, "hash": "none00000001"})
+    want = gl.parse_fence_payload(raw)
+    d = gl.build_landing_pads("drone1", want[0], (0.001, 0.001), None, [], want[2], want[3], gl.parse_site_extras(raw))
+    assert [p["id"] for p in d["pads"]] == ["home"] and d["fence_valid"] is False and d["max_altitude_m"] == 0.0
+    assert d["cruise_floor_m"] == 0.0 and math.isnan(d["home_alt_amsl"])
+
+
+def test_landing_pads_published_only_after_a_verified_upload_with_fresh_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("DRONEOS_STATE_DIR", str(tmp_path))
+    link = _FakePx4Link()
+    link.home_alt_amsl = 100.0
+    got = []
+    eng = gl.FenceEngine("drone1", link, logger=_FakeLog(), on_pads=got.append)
+    link.is_armed = True                                                 # deferred: PX4 keeps what it has
+    eng.ingest_fence_json(_pads_fence())
+    eng.sync_now()
+    assert got == []
+    link.is_armed = False
+    st = eng.sync_now()
+    assert st["hash"] == "pads00000001" and len(got) == 1
+    assert [p["id"] for p in got[0]["pads"]] == ["home", "rally-1", "rally-2"]
+    assert got[0]["pads"][2]["alt_m"] == 20.0 and got[0]["cruise_floor_m"] == 25.0
+    link.home = (0.0011, 0.001)                                          # landed elsewhere: Home moved ~11 m north
+    eng.sync_now()                                                       # read-back verify: re-published
+    assert len(got) == 2 and got[1]["home_lat"] == 0.0011
+    assert got[1]["pads"][1]["north_m"] == pytest.approx(got[0]["pads"][1]["north_m"] - 11.13, abs=0.05)
+    eng.ingest_fence_json(_fence_msg("bad000000009", shift=0.01))        # refused: misses Home
+    eng.sync_now()
+    assert len(got) == 2
+    link.home = None                                                     # no Home: nothing published
+    eng.ingest_fence_json(_pads_fence("pads00000002"))
+    eng.sync_now()
+    assert len(got) == 2
+
+
+def test_landing_pads_failure_never_breaks_the_fence_loop(monkeypatch, tmp_path):
+    monkeypatch.setenv("DRONEOS_STATE_DIR", str(tmp_path))
+    link = _FakePx4Link()
+
+    def boom(_d):
+        raise RuntimeError("publisher gone")
+
+    eng = gl.FenceEngine("drone1", link, logger=_FakeLog(), on_pads=boom)
+    eng.ingest_fence_json(_pads_fence())
+    st = eng.sync_now()
+    assert st["hash"] == "pads00000001" and st["error"] is None

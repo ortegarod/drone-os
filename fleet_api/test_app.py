@@ -10,6 +10,31 @@ from fastapi.testclient import TestClient
 
 import app as appmod
 import fleet as fleetmod
+import geofence as geomod
+import flights as flightsmod
+
+
+def with_home(state):
+    """A copy of a fake DroneState with drone_core's Home fields filled in.
+
+    States that set no Home get one at the EKF origin (lat/lon = GPS minus the local offset), which is what
+    these tests assumed before the fleet API took PX4's Home from drone_core. height_above_home follows
+    local_z like drone_core's (home_z - local_z)."""
+    st = dict(state)
+    if "home_valid" not in st:
+        try:
+            lat, lon = float(st["latitude"]), float(st["longitude"])
+            n, e = float(st.get("local_x") or 0.0), float(st.get("local_y") or 0.0)
+            hlat, hlon = geomod.to_latlon((lat, lon), -n, -e)
+        except (KeyError, TypeError, ValueError):
+            hlat, hlon = None, None   # no GPS in this fake: Home has no lat/lon (no fence applies)
+        st.update(home_valid=True, home_lat=hlat, home_lon=hlon, home_alt_amsl=100.0,
+                  home_x=0.0, home_y=0.0, home_z=0.0, home_update_count=1)
+    if st.get("home_valid") and "local_z" in st and st["local_z"] is not None and "height_above_home_fixed" not in st:
+        st["height_above_home"] = round(float(st["home_z"]) - float(st["local_z"]), 3)
+    elif not st.get("home_valid"):
+        st["height_above_home"] = None
+    return st
 
 
 class FakeFleet:
@@ -21,7 +46,7 @@ class FakeFleet:
             "drone1": {"arming_state": "DISARMED", "nav_state": "AUTO_LOITER", "landing_state": "LANDED",
                        "local_x": 1.0, "local_y": 2.0, "local_z": -0.1, "local_yaw": 0.5,
                        "battery_remaining": 0.9, "position_valid": True},
-            "drone2": {"arming_state": "ARMED", "nav_state": "OFFBOARD", "landing_state": "IN_AIR",
+            "drone2": {"arming_state": "ARMED", "nav_state": "OFFBOARD", "landing_state": "AIRBORNE",
                        "local_x": 0.0, "local_y": 0.0, "local_z": -20.0, "local_yaw": 0.0,
                        "battery_remaining": 0.5},
         }
@@ -37,7 +62,8 @@ class FakeFleet:
     def snapshot(self, name):
         if name not in self.states:
             return None
-        return dict(self.states[name]), self.online[name], 0.0
+        st = with_home(self.states[name])
+        return st, self.online[name], fleetmod.home_of_state(st)
 
     def trigger(self, name, service):
         if service in self.fail or service in self.fail_messages:
@@ -61,13 +87,19 @@ class FakeFleet:
             raise fleetmod.CommandError(f"{service}: rejected")
         self.calls.append((name, service, args))
         if service == "takeoff_to":  # simulate an instant takeoff
-            self.states[name].update(arming_state="ARMED", local_z=-args["altitude"])
+            home_z = with_home(self.states[name]).get("home_z") or 0.0   # PX4 takeoff: altitude above Home
+            self.states[name].update(arming_state="ARMED", local_z=home_z - args["altitude"])
         elif service == "goto_location":
             st = self.states[name]
             st["nav_state"] = "AUTO_LOITER"
-            home = geomod.home_of(st)
-            if home is not None:
-                tlat, tlon = geomod.to_latlon(home, args["north"], args["east"])
+            # drone_core's local frame: north/east are from the EKF origin (GPS minus the local offset)
+            try:
+                origin = geomod.to_latlon((float(st["latitude"]), float(st["longitude"])),
+                                          -float(st.get("local_x") or 0.0), -float(st.get("local_y") or 0.0))
+            except (KeyError, TypeError, ValueError):
+                origin = None
+            if origin is not None:
+                tlat, tlon = geomod.to_latlon(origin, args["north"], args["east"])
                 st.update(target_valid=True, target_type="LOITER", target_lat=tlat, target_lon=tlon)
         return {"success": True, "message": "ok", "distance_m": 10.0, "speed_used": 3.0}
 
@@ -203,13 +235,234 @@ def test_telemetry_ws(env):
         assert ws.receive_json()["drones"][1]["raw"]["nav_state"] == "OFFBOARD"
 
 
-def test_altitude_reference_tracks_ground_while_disarmed():
+def test_websockets_take_the_authorization_header(env):
+    from starlette.websockets import WebSocketDisconnect
+    f, c = env
+    with c.websocket_connect("/api/v1/telemetry", headers=R) as ws:
+        assert ws.receive_json()["type"] == "fleet"
+    with c.websocket_connect("/api/v1/traffic/stream", headers=R) as ws:
+        assert ws.receive_json()["type"] == "traffic"
+    with c.websocket_connect("/api/v1/events?drone=drone2", headers=R) as ws:
+        c.post("/api/v1/drones/drone2/hold", headers=R)
+        assert ws.receive_json()["command"] == "hold"
+    for path in ("/api/v1/telemetry", "/api/v1/traffic/stream", "/api/v1/events"):
+        for headers in ({"Authorization": "Bearer nope"}, {}):
+            with pytest.raises(WebSocketDisconnect) as e:
+                with c.websocket_connect(path, headers=headers) as ws:
+                    ws.receive_json()
+            assert e.value.code == 4401, (path, headers)
+        # a bad header is refused even with a good ?token=
+        with pytest.raises(WebSocketDisconnect) as e:
+            with c.websocket_connect(path + "?token=tr", headers={"Authorization": "Bearer nope"}) as ws:
+                ws.receive_json()
+        assert e.value.code == 4401
+        # the scheme is case-insensitive; another scheme (a proxy's Basic) leaves ?token= in charge
+        with c.websocket_connect(path, headers={"Authorization": "bearer tr"}):
+            pass
+        with c.websocket_connect(path + "?token=tr", headers={"Authorization": "Basic dXNlcjpwdw=="}):
+            pass
+
+
+def test_websockets_still_take_the_token_query(env):
+    f, c = env
+    with c.websocket_connect("/api/v1/telemetry?token=tr") as ws:
+        assert ws.receive_json()["type"] == "fleet"
+    with c.websocket_connect("/api/v1/traffic/stream?token=tr") as ws:
+        assert ws.receive_json()["type"] == "traffic"
+    with c.websocket_connect("/api/v1/events?token=tr&drone=drone2") as ws:
+        c.post("/api/v1/drones/drone2/hold", headers=R)
+        assert ws.receive_json()["command"] == "hold"
+
+
+def test_command_log_records_which_client_sent_it(env):
+    f, c = env
+    ui = {"X-DroneOS-Client": "command-center", "X-DroneOS-UI-Plugin": "patrol"}
+    assert c.post("/api/v1/drones/drone2/hold", headers={**R, **ui}).status_code == 200
+    assert c.get("/api/v1/log", headers=R).json()[0]["via"] == {"client": "command-center", "plugin": "patrol"}
+    assert c.post("/api/v1/drones/drone2/hold", headers={**R, "X-DroneOS-Client": "sdk"}).status_code == 200
+    assert c.get("/api/v1/log", headers=R).json()[0]["via"] == {"client": "sdk"}
+    assert c.post("/api/v1/drones/drone2/hold", headers=R).status_code == 200
+    assert "via" not in c.get("/api/v1/log", headers=R).json()[0]
+    bad = {"X-DroneOS-Client": "<script>" + "x" * 100}
+    assert c.post("/api/v1/drones/drone2/hold", headers={**R, **bad}).status_code == 200
+    via = c.get("/api/v1/log", headers=R).json()[0]["via"]["client"]
+    assert len(via) == 64 and via.startswith("_script_")
+
+
+def test_via_headers_never_grant_anything(ops):
+    f, c, _ = ops
+    v = c.post("/api/v1/operators", json={"name": "vic", "role": "viewer"}, headers=_h("tr")).json()["token"]
+    ui = {"X-DroneOS-Client": "command-center", "X-DroneOS-UI-Plugin": "patrol"}
+    assert c.post("/api/v1/drones/drone2/hold", json={}, headers={**_h(v), **ui}).status_code == 403
+    assert c.post("/api/v1/drones/drone2/job", json={"plugin": "patrol"}, headers={**_h(v), **ui}).status_code == 403
+    assert c.post("/api/v1/drones/drone2/hold", json={}, headers=ui).status_code == 401
+
+
+# PX4 Home 20 m north, 5 m west and 1.2 m below the EKF origin (the drone was carried after power-on, or
+# re-armed at a rally point): every "from home" / "above Home" value must use it, never the origin.
+ORIGIN = (47.3977, 8.5456)
+HOME_LL = geomod.to_latlon(ORIGIN, 20.0, -5.0)
+HOME = {"home_valid": True, "home_lat": HOME_LL[0], "home_lon": HOME_LL[1], "home_alt_amsl": 488.8,
+        "home_x": 20.0, "home_y": -5.0, "home_z": -1.2, "home_update_count": 4}
+NO_HOME = {**HOME, "home_valid": False, "height_above_home": None}
+
+
+def flying_at(n, e, z, home=HOME, **kw):
+    """A flying drone at local NED (n, e, z) with GPS to match the EKF origin, and the given Home."""
+    lat, lon = geomod.to_latlon(ORIGIN, n, e)
+    st = {"arming_state": "ARMED", "nav_state": "AUTO_LOITER", "landing_state": "AIRBORNE", "local_x": n,
+          "local_y": e, "local_z": z, "latitude": lat, "longitude": lon, "position_valid": True, **home, **kw}
+    if home.get("home_valid") and "height_above_home" not in kw:
+        st["height_above_home"] = round(home["home_z"] - z, 3)
+    return st
+
+
+def test_snapshot_and_summary_use_drone_core_home():
     rf = fleetmod.RosFleet("unused", 0)
-    rf._on_state("d", {"arming_state": "DISARMED", "landing_state": "UNKNOWN", "local_z": -0.9})
-    rf._on_state("d", {"arming_state": "ARMED", "landing_state": "UNKNOWN", "local_z": -15.9})
-    state, online, home_z = rf.snapshot("d")
-    assert online and home_z == -0.9
-    assert fleetmod.summarize("d", state, online, home_z)["position"]["altitude"] == 15.0
+    rf._on_state("d", {"arming_state": "DISARMED", "local_z": -0.9, **HOME})
+    rf._on_state("d", flying_at(30.0, 2.0, -16.2, height_above_home=15.0))
+    state, online, home = rf.snapshot("d")
+    assert online and home["x"] == 20.0 and home["y"] == -5.0 and home["z"] == -1.2
+    v = fleetmod.summarize("d", state, online)
+    assert v["position"]["altitude"] == 15.0          # drone_core's height_above_home, not -local_z or a disarmed z
+    assert (v["position"]["north"], v["position"]["east"]) == (10.0, 7.0)   # local - Home
+    assert v["home"] == {"lat": HOME_LL[0], "lon": HOME_LL[1], "alt_amsl": 488.8, "valid": True}
+    assert geomod.home_of(state) == HOME_LL
+
+
+def test_summary_without_home_is_null():
+    for home in (NO_HOME, {}):
+        v = fleetmod.summarize("d", flying_at(30.0, 2.0, -16.2, home=home, height_above_home=15.0), True)
+        assert v["position"]["altitude"] is None and v["position"]["north"] is None and v["position"]["east"] is None
+        assert v["home"] == {"lat": None, "lon": None, "alt_amsl": None, "valid": False}
+        assert geomod.home_of(flying_at(1, 1, -5, home=home)) is None
+    # Home valid but no local position: no N/E and no height (drone_core sends NaN -> null)
+    v = fleetmod.summarize("d", {**HOME, "local_x": None, "local_y": None, "height_above_home": None}, True)
+    assert v["position"]["north"] is None and v["position"]["altitude"] is None and v["home"]["valid"] is True
+
+
+def test_commands_convert_from_home_to_px4_local(env):
+    f, c = env
+    f.states["drone2"] = flying_at(20.0, -5.0, -16.2)
+    f.target_alt.clear()
+    assert c.post("/api/v1/drones/drone2/goto", json={"north": 10, "east": 0, "altitude": 15}, headers=R).status_code == 200
+    goto = [x for x in f.calls if x[1] == "goto_location"][-1][2]
+    assert (goto["north"], goto["east"], goto["altitude"]) == (30.0, -5.0, 15.0)  # drone_core makes altitude AMSL itself
+    assert c.post("/api/v1/drones/drone2/orbit", json={"north": -4, "east": 6, "radius": 10, "speed": 2},
+                  headers=R).status_code == 200
+    orbit = [x for x in f.calls if x[1] == "orbit"][-1][2]
+    assert (orbit["north"], orbit["east"]) == (16.0, 1.0)
+    r = c.post("/api/v1/drones/drone2/patrol", json={"route": [[10, 0], [10, 10]], "altitude": 15}, headers=R)
+    assert r.status_code == 200, r.text
+    items = [x for x in f.calls if x[1] == "upload_mission"][-1][2]
+    assert [(i["latitude"], i["longitude"], i["altitude"]) for i in items[:2]] == [(30.0, -5.0, -16.2), (30.0, 5.0, -16.2)]
+
+
+def test_patrol_from_the_ground_waits_for_height_above_home(env):
+    f, c = env
+    st = flying_at(20.0, -5.0, -1.2)
+    st.update(arming_state="DISARMED", landing_state="ON_GROUND")
+    f.states["drone1"] = st
+    r = c.post("/api/v1/drones/drone1/patrol", json={"route": [[10, 0]], "altitude": 15}, headers=R)
+    assert r.status_code == 200, r.text
+    items = [x for x in f.calls if x[1] == "upload_mission"][-1][2]
+    assert (items[0]["latitude"], items[0]["longitude"], items[0]["altitude"]) == (30.0, -5.0, -16.2)
+
+
+def test_home_relative_commands_refused_without_home(env):
+    f, c = env
+    f.states["drone2"] = flying_at(20.0, -5.0, -16.2, home=NO_HOME)
+    st = flying_at(0.0, 0.0, -0.1, home=NO_HOME)
+    st.update(arming_state="DISARMED", landing_state="ON_GROUND")
+    f.states["drone1"] = st
+    for drone, cmd, body in (("drone2", "goto", {"north": 10, "east": 0}),
+                             ("drone2", "goto", {"north": 10, "east": 0, "altitude": 15}),
+                             ("drone2", "orbit", {"north": 10, "east": 0, "radius": 10, "speed": 2}),
+                             ("drone2", "patrol", {"route": [[10, 0]], "altitude": 15}),
+                             ("drone1", "takeoff", {"altitude": 15}),
+                             ("drone1", "patrol", {"route": [[10, 0]], "altitude": 15})):
+        n = len(f.calls)
+        r = c.post(f"/api/v1/drones/{drone}/{cmd}", json=body, headers=R)
+        assert r.status_code == 422 and "PX4 Home is not known" in r.json()["detail"], (cmd, r.text)
+        assert not [x for x in f.calls[n:] if x[1] in ("goto_location", "orbit", "upload_mission", "takeoff_to")]
+    v = c.get("/api/v1/drones/drone2", headers=R).json()
+    assert v["position"]["altitude"] is None and v["position"]["north"] is None and v["home"]["valid"] is False
+    # Not home-relative: still allowed
+    assert c.post("/api/v1/drones/drone2/hold", json={}, headers=R).status_code == 200
+
+
+def test_raw_view_has_no_home_z(env):
+    f, c = env
+    v = c.get("/api/v1/drones/drone1?raw=1", headers=R).json()
+    assert "home_z" not in v and "raw" in v and v["home"]["valid"] is True
+
+
+def test_detection_ground_spots_are_from_home():
+    rf = fleetmod.RosFleet("unused", 0)
+    rf._on_state("d", flying_at(30.0, 2.0, -21.2))   # 20 m above Home, 10 m N / 7 m E of it
+    cam = {"pitch_deg": 90, "hfov_deg": 60, "width": 640, "height": 480}
+    obj = {"label": "person", "score": 0.9, "box": [0.45, 0.45, 0.55, 0.5]}
+    rf._on_detections("d", {"data": json.dumps({"objects": [obj], "camera": cam,
+                                                "pose": {"north": 30.0, "east": 2.0, "heading_deg": 0.0}})})
+    det = rf.detections("d")
+    g = det["objects"][0]["ground"]
+    assert abs(g["north"] - 10.0) < 0.5 and abs(g["east"] - 7.0) < 0.5
+    assert det["pose"]["north"] == 10.0 and det["pose"]["east"] == 7.0
+    rf._on_state("d", flying_at(30.0, 2.0, -21.2, home=NO_HOME))
+    rf._on_detections("d", {"data": json.dumps({"objects": [obj], "camera": cam,
+                                                "pose": {"north": 30.0, "east": 2.0, "heading_deg": 0.0}})})
+    assert rf.detections("d")["objects"][0]["ground"] is None
+
+
+def test_flight_log_rows_carry_height_above_home(tmp_path):
+    rf = fleetmod.RosFleet("unused", 0, flight_store=flightsmod.FlightStore(str(tmp_path)))
+    rf._record_flight_sample("d", flying_at(30.0, 2.0, -21.2))
+    rf._record_flight_sample("d", flying_at(30.0, 2.0, -21.2, home=NO_HOME))
+    rows = rf._flight_logs["d"]["rows"]
+    assert rows[0]["height_above_home"] == 20.0 and "agl" not in rows[0]
+    assert rows[1]["height_above_home"] is None
+
+
+def test_home_change_in_flight_is_logged_once(env):
+    f, c = env
+    a = c.app
+    st = flying_at(20.0, -5.0, -16.2)
+    a.state.on_state("drone2", dict(st))
+    st.update(home_update_count=5)            # PX4's own Home set at takeoff detection: not reported
+    a.state.on_state("drone2", dict(st))
+    time.sleep(0)
+    log_ = lambda: [e for e in c.get("/api/v1/log?drone=drone2", headers=R).json() if e["command"] == "home_changed"]
+    assert log_() == []
+    import app as _a
+    old = _a.HOME_SETTLE_S
+    _a.HOME_SETTLE_S = 0.0
+    try:
+        st.update(home_update_count=1)        # Home source restarted: new count, same Home -> not a change
+        a.state.on_state("drone2", dict(st))
+        assert log_() == []
+        st.update(home_update_count=6, home_lat=HOME_LL[0] + 1e-4, home_x=31.1)
+        a.state.on_state("drone2", dict(st))
+        a.state.on_state("drone2", dict(st))   # same count again: no second event
+    finally:
+        _a.HOME_SETTLE_S = old
+    ev = log_()
+    assert len(ev) == 1 and ev[0]["message"].startswith("PX4 Home changed in flight") and ev[0]["args"]["update_count"] == 6
+
+
+def test_config_geofence_limits_come_from_manifest_pins(env, tmp_path, monkeypatch):
+    import preflight as pf
+    _, c = env
+    cfg = c.get("/api/v1/config", headers=R).json()["geofence"]
+    assert cfg == {"radius_m": None, "max_altitude_m": 50.0}     # bundled: GF_MAX_VER_DIST {max: 50}, no GF_MAX_HOR_DIST
+    m = json.loads(pf.BUNDLED.read_text())
+    m["px4_params"].update(GF_MAX_HOR_DIST=300, GF_MAX_VER_DIST={"min": 20, "max": 60})
+    p = tmp_path / "m.json"
+    p.write_text(json.dumps(m))
+    monkeypatch.setattr(pf, "BUNDLED", p)
+    assert c.get("/api/v1/config", headers=R).json()["geofence"] == {"radius_m": 300.0, "max_altitude_m": 60.0}
+    del m["px4_params"]["GF_MAX_VER_DIST"]
+    p.write_text(json.dumps(m))
+    assert c.get("/api/v1/config", headers=R).json()["geofence"] == {"radius_m": 300.0, "max_altitude_m": None}
 
 
 def test_goto_holds_commanded_altitude(env):
@@ -841,7 +1094,7 @@ def test_tracker_without_ground_uses_the_image():
 def test_detections_message_is_placed_and_tracked_on_arrival():
     f = fleetmod.RosFleet("x", 1)
     f._states["drone1"] = {"local_x": 0.0, "local_y": 0.0, "local_z": -30.0, "compass_heading": 0.0}
-    f._home_z["drone1"] = 0.0
+    f._states["drone1"] = with_home(f._states["drone1"])   # PX4 Home at the EKF origin
     msg = {"data": '{"camera": {"pitch_deg": 45, "hfov_deg": 90, "width": 640, "height": 480},'
                    ' "objects": [{"label": "person", "score": 0.9, "box": [0.49, 0.4, 0.51, 0.5]}]}'}
     for _ in range(3):
@@ -896,7 +1149,7 @@ def test_detections_raise_one_sighting_event():
     f = fleetmod.RosFleet("x", 1)
     f._states["drone1"] = {"local_x": 0.0, "local_y": 0.0, "local_z": -30.0, "compass_heading": 0.0,
                            "latitude": 37.41, "longitude": -121.99}
-    f._home_z["drone1"] = 0.0
+    f._states["drone1"] = with_home(f._states["drone1"])   # PX4 Home at the EKF origin
     got = []
     f.on_sighting = lambda n, s: got.append((n, s))
     msg = {"data": '{"camera": {"pitch_deg": 45, "hfov_deg": 90, "width": 640, "height": 480},'
@@ -1019,8 +1272,9 @@ def test_geofence_validation():
 
 def test_home_of_and_command_shape():
     lat, lon = geomod.to_latlon(SITE, 10, -5)
-    h = geomod.home_of({"latitude": lat, "longitude": lon, "local_x": 10, "local_y": -5})
-    assert abs(h[0] - SITE[0]) < 1e-7 and abs(h[1] - SITE[1]) < 1e-7
+    st = {"latitude": lat, "longitude": lon, "local_x": 10, "local_y": -5}
+    assert geomod.home_of(st) is None                  # no PX4 Home from drone_core: no Home (not GPS - local)
+    assert geomod.home_of({**st, **HOME}) == HOME_LL
     assert geomod.home_of({"latitude": None}) is None
     pts, legs, alt = geomod.command_shape("orbit", {"north": 0, "east": 0, "radius": 10, "altitude": 30}, (0, 0))
     assert len(pts) == 24 and alt == 30 and all(abs(math.hypot(*q) - 10) < 1e-6 for q in pts)
@@ -1396,7 +1650,7 @@ def test_api_geofence_publishes_rally_points_enforces_cruise_floor_and_tracks_on
 
     # Vertical takeoff at Home pad below 25 m floor is allowed; horizontal goto outside pad below 25 m is refused
     assert c2.post("/api/v1/drones/drone1/takeoff", json={"altitude": 10}, headers=R).status_code == 200
-    # drone2 is hovering at 20 m AGL at Home (0, 0): short adjustment inside 10 m Home pad is allowed
+    # drone2 is hovering at 20 m above Home at Home (0, 0): short adjustment inside 10 m Home pad is allowed
     assert c2.post("/api/v1/drones/drone2/goto", json={"north": 4, "east": -3, "altitude": 18}, headers=R).status_code == 200
     # Horizontal goto outside pad at 20 m (< 25 m floor) is refused (both explicit and implicit current_alt)
     r_low = c2.post("/api/v1/drones/drone2/goto", json={"north": -20, "east": 0, "altitude": 20}, headers=R)
@@ -1556,7 +1810,7 @@ def test_invalid_stored_fence_at_startup_fails_closed(tmp_path, caplog):
 
     f = FakeFleet()
     f.plugins = FakePlugins()
-    f.states["drone3"] = {"arming_state": "ARMED", "nav_state": "AUTO_LOITER", "landing_state": "IN_AIR",
+    f.states["drone3"] = {"arming_state": "ARMED", "nav_state": "AUTO_LOITER", "landing_state": "AIRBORNE",
                           "local_x": 0.0, "local_y": 0.0, "local_z": -20.0, "battery_remaining": 0.8, "can_arm": True}
     f.online["drone3"] = True
     for n in ("drone1", "drone2"):
@@ -1678,6 +1932,10 @@ def test_on_state_failsafe_returns_under_100ms_when_plugin_stopped_hangs(tmp_pat
         hang_release.set()
 
 
+SITE_HOME = {"home_valid": True, "home_lat": SITE[0], "home_lon": SITE[1], "home_alt_amsl": 400.0,
+             "home_x": 0.0, "home_y": 0.0, "home_z": 0.0, "home_update_count": 1}
+
+
 def test_live_flight_snapshots_takeoff_manifest_and_rally_points_into_bundle(tmp_path, monkeypatch):
     import io
     import zipfile
@@ -1695,18 +1953,21 @@ def test_live_flight_snapshots_takeoff_manifest_and_rally_points_into_bundle(tmp
                 "COM_OBL_RC_ACT": 3, "COM_LOW_BAT_ACT": 3, "GF_ACTION": 3,
                 "GF_MAX_VER_DIST": 50.0, "RTL_TYPE": 0, "RTL_RETURN_ALT": 30.0,
                 "RTL_MIN_DIST": 10.0, "RTL_CONE_ANG": 45,
-                "EKF2_HGT_REF": 1, "EKF2_BARO_CTRL": 1, "EKF2_BARO_NOISE": 15.0,
+                "EKF2_HGT_REF": 1, "EKF2_BARO_CTRL": 1, "EKF2_BARO_NOISE": 3.5,
                 "EKF2_NOAID_TOUT": 5000000, "COM_ARM_WO_GPS": 0, "COM_POSCTL_NAVL": 1,
                 "COM_POS_FS_EPH": 5.0, "COM_POS_FS_DELAY": 1, "MPC_LAND_SPEED": 0.7,
                 "MPC_XY_VEL_MAX": 8.0, "MPC_ACC_HOR": 3.0, "MPC_JERK_AUTO": 4.0,
                 "MPC_Z_VEL_MAX_UP": 3.0, "MPC_ACC_DOWN_MAX": 3.0, "GF_PREDICT": 0,
-                "NAV_TRAFF_AVOID": 2,
+                "NAV_TRAFF_AVOID": 1, "NAV_TRAFF_A_HOR": 610, "NAV_TRAFF_A_VER": 76,
+                "NAV_TRAFF_COLL_T": 45, "SENS_BARO_QNH": 1013.25,
+                "UXRCE_DDS_PTCFG": 1, "CBRK_USB_CHK": 0,
+                "RTL_DESCEND_ALT": 25.0, "RTL_LAND_DELAY": 30.0,
             },
             "onboard_logger_ok": True,
             "remote_id": {"status_ok": True, "error": "", "com_arm_odid": 2},
         }
     }
-    rf._on_state("drone1", {
+    rf._on_state("drone1", {**SITE_HOME,
         "arming_state": "DISARMED", "nav_state": "AUTO_LOITER", "landing_state": "ON_GROUND",
         "local_x": 0.0, "local_y": 0.0, "local_z": 0.0,
         "latitude": SITE[0], "longitude": SITE[1], "altitude": 400.0,
@@ -1743,19 +2004,19 @@ def test_live_flight_snapshots_takeoff_manifest_and_rally_points_into_bundle(tmp
     assert c.post("/api/v1/bvlos", json={"enabled": True}, headers=R).status_code == 200
 
     # Arm -> fly -> RTL land at R1 -> disarm
-    rf._on_state("drone1", {
+    rf._on_state("drone1", {**SITE_HOME,
         "arming_state": "ARMED", "nav_state": "AUTO_TAKEOFF", "landing_state": "TAKING_OFF",
         "local_x": 0.0, "local_y": 0.0, "local_z": -1.0,
         "latitude": SITE[0], "longitude": SITE[1], "altitude": 401.0,
         "global_position_valid": True, "position_valid": True, "gps_fix_type": "3D",
     })
-    rf._on_state("drone1", {
-        "arming_state": "ARMED", "nav_state": "AUTO_RTL", "landing_state": "IN_AIR",
+    rf._on_state("drone1", {**SITE_HOME,
+        "arming_state": "ARMED", "nav_state": "AUTO_RTL", "landing_state": "AIRBORNE",
         "local_x": 30.0, "local_y": 0.0, "local_z": -30.0,
         "latitude": rp_lat, "longitude": rp_lon, "altitude": 430.0,
         "global_position_valid": True, "position_valid": True, "gps_fix_type": "3D",
     })
-    rf._on_state("drone1", {
+    rf._on_state("drone1", {**SITE_HOME,
         "arming_state": "DISARMED", "nav_state": "AUTO_RTL", "landing_state": "LANDED",
         "local_x": 30.0, "local_y": 0.0, "local_z": 0.0,
         "latitude": rp_lat, "longitude": rp_lon, "altitude": 396.0,
@@ -1780,11 +2041,11 @@ def test_live_flight_snapshots_takeoff_manifest_and_rally_points_into_bundle(tmp
 
 
 def test_summarize_heading_unavailable_when_compass_heading_invalid():
-    invalid_zero = fleetmod.summarize("drone1", {"compass_heading": 0.0, "compass_heading_valid": False}, True, 0.0)
+    invalid_zero = fleetmod.summarize("drone1", {"compass_heading": 0.0, "compass_heading_valid": False}, True)
     assert invalid_zero["position"]["heading"] is None
-    nan_hdg = fleetmod.summarize("drone1", {"compass_heading": float("nan"), "compass_heading_valid": True}, True, 0.0)
+    nan_hdg = fleetmod.summarize("drone1", {"compass_heading": float("nan"), "compass_heading_valid": True}, True)
     assert nan_hdg["position"]["heading"] is None
-    valid_north = fleetmod.summarize("drone1", {"compass_heading": 0.0, "compass_heading_valid": True}, True, 0.0)
+    valid_north = fleetmod.summarize("drone1", {"compass_heading": 0.0, "compass_heading_valid": True}, True)
     assert valid_north["position"]["heading"] == 0.0
 
 
@@ -1865,3 +2126,18 @@ def test_commands_enforce_manifest_max_speed(env):
     assert c.post("/api/v1/drones/drone2/goto", json={"north": 10, "east": 5, "speed": 8}, headers=R).status_code == 200
     assert c.post("/api/v1/drones/drone2/orbit", json={"north": 10, "east": 5, "radius": 20, "speed": 8}, headers=R).status_code == 200
     assert c.post("/api/v1/drones/drone2/patrol", json={"route": [[10, 0], [10, 10]], "altitude": 15, "speed": 8}, headers=R).status_code == 200
+
+
+def test_access_log_never_keeps_query_string_tokens(caplog):
+    """A plugin or browser that passes ?token= must not leave it in the fleet API's access log."""
+    import logging as _logging
+
+    with caplog.at_level(_logging.INFO):
+        _logging.getLogger("uvicorn.error").info('%s - "WebSocket %s" [accepted]', "127.0.0.1:1",
+                                                  "/api/v1/events?token=s3cret-plugin-token&drone=drone1")
+        _logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:1", "GET",
+                                                   "/api/v1/plugins?rotate_token=true&access_token=s3cret2", "1.1", 200)
+    text = caplog.text
+    assert "s3cret" not in text
+    assert "/api/v1/events?token=<redacted>&drone=drone1" in text
+    assert "rotate_token=true&access_token=<redacted>" in text

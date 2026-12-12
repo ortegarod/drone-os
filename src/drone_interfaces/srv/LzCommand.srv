@@ -1,0 +1,10 @@
+# Pilot overrides for the onboard landing-spot check (drone_landing, /<drone>/lz_command).
+# Accepted only while the check is running (LZ_CHECK active).
+uint8 LAND_NOW = 0                # land where the drone is now, without checking
+uint8 DIVERT_TO = 1               # fly to pad_id and check it there
+uint8 CANCEL_CHECK = 2            # stop the check and switch PX4 to Hold where the drone is
+uint8 command
+string pad_id                     # DIVERT_TO only
+---
+bool success
+string message

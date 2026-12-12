@@ -10,8 +10,10 @@
         d.goto(20, 0)
         d.land()
 
-Positions are meters north/east of home; altitude is meters above the ground the
-drone took off from.
+Positions are meters north/east of PX4 Home; altitude is meters above PX4 Home (not above
+the ground below the drone), None while Home is unknown. A drone counts as landed when it is
+disarmed (PX4 treats a disarmed vehicle as landed); state()["landed_state"] gives PX4's land
+detector while armed: ON_GROUND, AIRBORNE, LANDED (touched down, before auto-disarm) or UNKNOWN.
 """
 
 import math
@@ -144,12 +146,17 @@ class Drone:
     # -- state -------------------------------------------------------------
 
     def state(self):
-        """Operator view of the drone (position, battery, GPS, health, controller)."""
+        """Operator view of the drone (position, battery, GPS, health, controller), plus PX4's own
+        configuration from its live params: "limits" (GF_MAX_HOR_DIST, GF_MAX_VER_DIST, MPC_XY_CRUISE),
+        battery["thresholds"] (BAT_*_THR) and "px4_failsafes" (what PX4 does on link loss, RC loss, low
+        battery, a fence breach and flight time). Values are None when PX4 doesn't report them."""
         return self._c.request("GET", f"/api/v1/drones/{self.name}")
 
     @property
     def position(self):
-        """(north, east, altitude) in meters."""
+        """(north, east, altitude) in meters: north/east from PX4 Home, altitude above PX4 Home (the point
+        PX4 armed or took off at; not height above the ground below the drone). Each is None while the
+        drone has no valid Home."""
         p = self.state()["position"]
         return p["north"], p["east"], p["altitude"]
 
@@ -163,15 +170,15 @@ class Drone:
         return self._c.request("POST", f"/api/v1/drones/{self.name}/{command}", args)["message"]
 
     def takeoff(self, altitude=10.0, tolerance=1.0, timeout=60.0, wait=True):
-        """Take off in place to `altitude` meters above home (PX4 Takeoff mode)."""
+        """Take off in place to `altitude` meters above PX4 Home (PX4 Takeoff mode)."""
         self._cmd("takeoff", altitude=altitude)
         if wait:
-            self._wait(lambda s: s["armed"] and abs(s["position"]["altitude"] - altitude) <= tolerance,
-                       timeout, f"reach {altitude:g} m")
+            self._wait(lambda s: s["armed"] and _near(s["position"]["altitude"], altitude, tolerance),
+                       timeout, f"reach {altitude:g} m above Home")
 
     def goto(self, north, east, altitude=None, heading=None, tolerance=1.0, timeout=120.0, wait=True, speed=None):
-        """Fly to (north, east) and hold there (PX4 reposition). Altitude defaults to the last
-        commanded one; heading in degrees; speed in m/s (1-8, default PX4 cruise)."""
+        """Fly to (north, east) m from PX4 Home and hold there (PX4 reposition). `altitude` m above PX4
+        Home, defaults to the last commanded one; heading in degrees; speed in m/s (1-8, default PX4 cruise)."""
         args = {"north": north, "east": east}
         if speed is not None:
             args["speed"] = speed
@@ -183,8 +190,10 @@ class Drone:
         if wait:
             def arrived(s):
                 p = s["position"]
+                if p["north"] is None or p["east"] is None:
+                    return False   # PX4 Home unknown: position from Home unknown, not arrived
                 d = math.dist((p["north"], p["east"]), (north, east))
-                return d <= tolerance and (altitude is None or abs(p["altitude"] - altitude) <= tolerance)
+                return d <= tolerance and (altitude is None or _near(p["altitude"], altitude, tolerance))
             self._wait(arrived, timeout, f"reach N{north:g} E{east:g}")
 
     def hold(self):
@@ -192,7 +201,7 @@ class Drone:
         return self._cmd("hold")
 
     def orbit(self, north, east, radius=20.0, speed=3.0, altitude=None, clockwise=True, face_center=True):
-        """Circle (north, east) at `radius` m, nose to the centre (PX4 Orbit). Runs until hold(),
+        """Circle (north, east) m from PX4 Home at `radius` m, nose to the centre (PX4 Orbit). Runs until hold(),
         return_home() or land(). PX4 caps speed at sqrt(2*radius) m/s."""
         args = dict(north=north, east=east, radius=radius, speed=speed, clockwise=clockwise, face_center=face_center)
         if altitude is not None:
@@ -251,7 +260,7 @@ class Drone:
         return self._c.request("GET", f"/api/v1/plugins/patrol/drones/{self.name}/route")
 
     def set_route(self, points):
-        """Replace the shared route; points are (north, east) meters from home. [] clears it."""
+        """Replace the shared route; points are (north, east) meters from PX4 Home. [] clears it."""
         return self._c.request("PUT", f"/api/v1/plugins/patrol/drones/{self.name}/route",
                                {"points": [[float(n), float(e)] for n, e in points]})
 
@@ -289,8 +298,16 @@ class Drone:
             if done(s):
                 return s
             if time.monotonic() > deadline:
-                raise DroneError(f"{self.name}: timed out waiting to {what}")
+                pos = s.get("position") or {}
+                why = (" (PX4 Home is not known, so the position from Home and height above it are unknown)"
+                       if pos.get("altitude") is None or pos.get("north") is None else "")
+                raise DroneError(f"{self.name}: timed out waiting to {what}{why}")
             time.sleep(interval)
+
+
+def _near(value, target, tolerance):
+    """True when `value` (None while PX4 Home is unknown: never reached) is within tolerance of target."""
+    return value is not None and abs(value - target) <= tolerance
 
 
 def preflight(name, client=None):

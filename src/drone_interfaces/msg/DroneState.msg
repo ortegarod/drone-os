@@ -20,12 +20,13 @@ bool velocity_valid
 # State information
 string nav_state
 string arming_state
-string landing_state
+string landing_state              # see "Landed state" below
 
 # Global position (GPS)
 float64 latitude
 float64 longitude
 float32 altitude
+float32 altitude_ellipsoid        # m above WGS84 ellipsoid (vehicle_global_position.alt_ellipsoid); NaN when invalid
 bool global_position_valid
 
 # Battery & Power
@@ -69,8 +70,8 @@ float32 altitude_rate
 
 # Safety status
 string geofence_status
-uint32 flight_time_elapsed
-uint32 flight_time_limit
+uint32 flight_time_elapsed        # s since PX4 detected takeoff (vehicle_status.takeoff_time); 0 before takeoff / disarmed
+uint32 flight_time_limit          # s, live PX4 COM_FLT_TIME_MAX; 0 = no PX4 limit (<= 0) or not reported
 
 # --- PX4-native health/failsafe (added) ---
 bool failsafe                     # vehicle_status.failsafe: a PX4 failsafe is active
@@ -109,3 +110,31 @@ string[] estimator_warnings       # short names (EstimatorStatusFlags.msg line):
 #   accel_clipping      fs_bad_acc_clipping (:60)  accel_bias fs_bad_acc_bias (:58)  accel_vertical_bad fs_bad_acc_vertical (:59)
 #   gps_yaw_fault       cs_gps_yaw_fault (:34)  rangefinder_fault cs_rng_fault (:35)
 #   estimator_stale     no estimator_status_flags for > 3 s
+
+# --- PX4 Home (<px4_namespace>out/home_position: PX4 v1.18 bridge, home_publisher on v1.15.4) ---
+# The point PX4 RTL, geofence distance/height limits and relative-altitude commands use. Moves with the
+# landed, disarmed vehicle. home_position_valid above is PX4's failsafe flag; home_valid is this data.
+bool home_valid                   # valid_hpos && valid_alt && valid_lpos and last message <= 5 s old
+float64 home_lat                  # deg WGS84 (last received; NaN before the first message)
+float64 home_lon                  # deg WGS84
+float32 home_alt_amsl             # m AMSL
+float32 home_x                    # m, local NED north of the EKF origin
+float32 home_y                    # m, local NED east of the EKF origin
+float32 home_z                    # m, local NED down from the EKF origin
+uint32 home_update_count          # PX4 counter; changes when Home moves
+float32 height_above_home         # m, up positive = home_z - local_z; NaN when !home_valid or local position invalid
+
+# --- Landed state (PX4 land detector) ---
+# landing_state above: UNKNOWN | ON_GROUND | AIRBORNE | LANDED, from the land detector (landed_source):
+#   disarmed -> LANDED; armed and in air -> AIRBORNE; armed, on the ground, not yet taken off -> ON_GROUND;
+#   armed, on the ground after takeoff (waiting for auto-disarm) -> LANDED; armed with the land detector input
+#   missing or > 3 s old -> UNKNOWN; no vehicle_status yet -> UNKNOWN.
+bool landed_state_valid           # landing_state != UNKNOWN
+string landed_source              # estimator_status_flags (cs_in_air, PX4 v1.15.4) or vehicle_land_detected (v1.18)
+bool disarmed_in_air              # PX4 disarmed while its land detector said "in air" (or while the landed state was
+                                  # unknown, for a kill switch / lockdown / failure detector disarm); cleared on arm
+string last_disarm_reason         # vehicle_status.latest_disarming_reason at the last disarm (e.g. KILL_SWITCH,
+                                  # AUTO_DISARM_LAND, COMMAND_EXTERNAL); "" until drone_core sees a disarm
+
+# --- Detect-and-avoid episode state (drone_core) ---
+string traffic_state              # "", "ALERT", "AVOIDING", "RECOVERING"

@@ -4,7 +4,7 @@
   "description": "DroneOS Web Interface",
   "main": "server.js",
   "scripts": {
-    "start": "vite --host 0.0.0.0 --port 3000",
+    "start": "node server.js",
     "dev": "vite --host 0.0.0.0 --port 3000 --open",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0 --port 3000",

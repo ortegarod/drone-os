@@ -1,0 +1,22 @@
+# PX4 flight controller links on the companion computer.
+#
+#   /dev/px4-dds      TELEM2, uXRCE-DDS at 921600 (micro_agent)
+#   /dev/px4-mavlink  TELEM1, MAVLink Onboard at 921600 with RTS/CTS (mavlink_router)
+#   /dev/px4-usb      the flight controller's own USB port, for bench work only
+#                     (QGroundControl, parameters, firmware); never used in flight
+#
+# Install with scripts/hw/write_udev_rules.sh: it keeps the px4-usb rules below
+# and adds the px4-dds and px4-mavlink rules for this companion's UARTs.
+
+# Pixhawk 6C (X500 v2) and Pixhawk 6X USB (PX4 boards/px4/fmu-v6c and fmu-v6x USB ids)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="3185", ATTRS{idProduct}=="0038", SYMLINK+="px4-usb", GROUP="dialout", MODE="0660"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="3185", ATTRS{idProduct}=="0035", SYMLINK+="px4-usb", GROUP="dialout", MODE="0660"
+
+# TELEM2 and TELEM1 depend on the unit's wiring, so they are not fixed here.
+# The script writes one of these forms per link:
+#   USB-UART adapter, matched on the USB port it is plugged into:
+#     SUBSYSTEM=="tty", ENV{ID_PATH}=="<by-path id>", SYMLINK+="px4-dds", GROUP="dialout", MODE="0660"
+#   USB-UART adapter, matched on its own serial number (FTDI adapters have unique ones):
+#     SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="<vid>", ENV{ID_MODEL_ID}=="<pid>", ENV{ID_SERIAL_SHORT}=="<serial>", SYMLINK+="px4-mavlink", GROUP="dialout", MODE="0660"
+#   Raspberry Pi GPIO UART:
+#     SUBSYSTEM=="tty", KERNEL=="ttyAMA2", SYMLINK+="px4-dds", GROUP="dialout", MODE="0660"

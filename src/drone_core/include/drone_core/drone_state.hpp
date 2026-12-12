@@ -2,6 +2,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <atomic>
+#include <functional>
 #include <string>
 #include <vector> // May need for returning bulk data
 #include <mutex>  // May need for protecting complex data access
@@ -17,6 +18,8 @@
 #include <px4_msgs/msg/estimator_status_flags.hpp>
 #include <px4_msgs/msg/position_setpoint_triplet.hpp>
 #include <px4_msgs/msg/mode_completed.hpp>
+#include <px4_msgs/msg/home_position.hpp>
+#include <px4_msgs/msg/vehicle_land_detected.hpp>
 #include <drone_interfaces/msg/mode_completed.hpp>
 
 // Include shared state enums
@@ -52,8 +55,44 @@ public:
     /** @brief Get the currently tracked navigation state. */
     NavState get_nav_state() const;
 
-    /** @brief Get the currently tracked landing state. */
+    /**
+     * @brief Landed state from PX4's land detector, evaluated now.
+     *
+     * Source: estimator_status_flags.cs_in_air (= !vehicle_land_detected.landed, EKF2.cpp:2547-2573), or
+     * vehicle_land_detected.landed with landed_source=vehicle_land_detected (bridged from PX4 v1.18).
+     *   no vehicle_status yet                  -> UNKNOWN
+     *   disarmed                               -> LANDED (PX4: landed = !armed, MulticopterLandDetector.cpp:296)
+     *   armed, land detector stale/missing     -> UNKNOWN
+     *   armed, in air                          -> AIRBORNE
+     *   armed, on ground, takeoff_time == 0    -> ON_GROUND (armed, not yet taken off)
+     *   armed, on ground, takeoff_time != 0    -> LANDED (touched down, waiting for auto-disarm)
+     */
     LandingState get_landing_state() const;
+    /** @brief Why get_landing_state() is UNKNOWN ("" when it is known). */
+    std::string landed_state_problem() const;
+    /** @brief "estimator_status_flags" or "vehicle_land_detected". */
+    const std::string& landed_source() const { return landed_source_; }
+    // Latched on a disarm while the land detector last said "in air" (fresh), or while the landed state was unknown
+    // and PX4 gave a forced-stop reason (kill switch, lockdown, failure detector). PX4 itself cannot report this:
+    // its land detector says landed whenever disarmed (MulticopterLandDetector.cpp:296). Cleared on the next arm.
+    bool disarmed_in_air() const;
+    // vehicle_status.latest_disarming_reason name at the last disarm seen (e.g. "KILL_SWITCH"); "" before any
+    std::string last_disarm_reason() const;
+    static std::string disarm_reason_name(uint8_t reason);
+    // Values PX4 v1.15.4 writes into vehicle_status.latest_disarming_reason: Commander's arm_disarm_reason_t
+    // (Commander.cpp:655, src/lib/events/enums.json), not the ARM_DISARM_REASON_* constants of VehicleStatus.msg,
+    // which list a SAFETY_BUTTON = 6 that Commander does not have (from 6 on the two are off by one).
+    enum Px4DisarmReason : uint8_t {
+        DISARM_TRANSITION_TO_STANDBY = 0, DISARM_RC_STICK = 1, DISARM_RC_SWITCH = 2, DISARM_COMMAND_INTERNAL = 3,
+        DISARM_COMMAND_EXTERNAL = 4, DISARM_MISSION_START = 5, DISARM_AUTO_DISARM_LAND = 6,
+        DISARM_AUTO_DISARM_PREFLIGHT = 7, DISARM_KILL_SWITCH = 8, DISARM_LOCKDOWN = 9, DISARM_FAILURE_DETECTOR = 10,
+        DISARM_SHUTDOWN = 11, DISARM_UNIT_TEST = 12, DISARM_RC_BUTTON = 13,
+    };
+    // The land detector input counts as stale after this long (EKF2 publishes the flags at >= 1 Hz, EKF2.cpp:1851)
+    static constexpr int64_t LANDED_STATE_STALE_NS = 3000000000LL;
+    // A disarm this soon after the land detector last said "in air" counts as in the air (covers the EKF2 delay,
+    // EKF2_DELAY_MAX default 200 ms, with which PX4's own post-disarm "landed" may arrive before the disarm)
+    static constexpr int64_t DISARM_IN_AIR_WINDOW_NS = 500000000LL;
 
     /** @brief Get the currently tracked position fix state. */
     PositionFixState get_position_fix_state() const;
@@ -69,8 +108,12 @@ public:
      * @return True if lat/lon and alt data are currently considered valid, false otherwise.
      */
     bool get_latest_global_position(double& lat, double& lon, float& alt) const;
+    /** Height above WGS84 ellipsoid (m) from vehicle_global_position.alt_ellipsoid; NaN when global position is invalid. */
+    float get_latest_altitude_ellipsoid() const;
     // Why get_latest_global_position() is false ("" when it is valid)
     std::string global_position_problem() const;
+    void set_traffic_state(const std::string& state);
+    std::string get_traffic_state() const;
     /** True if no VehicleLocalPosition has arrived for more than LOCAL_POS_STALE_NS (or none yet). */
     bool is_local_position_stale() const;
 
@@ -167,7 +210,17 @@ public:
     bool get_failsafe_data(FailsafeData& data) const;
     bool get_telemetry_data(TelemetryData& data) const;
     bool get_wind_data(WindData& data) const;
+    // s since PX4 detected takeoff (vehicle_status.timestamp - takeoff_time, as PX4's flightTimeCheck.cpp:38-40)
+    // while armed and taken off; else 0
     uint32_t get_flight_time_elapsed() const;
+    // s: live PX4 COM_FLT_TIME_MAX when > 0; 0 = no PX4 limit (COM_FLT_TIME_MAX <= 0, PX4 default -1) or not reported
+    uint32_t get_flight_time_limit() const;
+
+    // Live PX4 parameters (DroneController::px4_param: companion probe, 15 s freshness). Returns false when the
+    // parameter is not reported; every caller treats that as "unknown", never as a PX4 default.
+    using Px4ParamSource = std::function<bool(const std::string& name, double& value)>;
+    void set_px4_param_source(Px4ParamSource source);
+    bool px4_param(const std::string& name, double& value) const;
 
     // PX4-native health (vehicle_status / failsafe_flags)
     struct HealthData {
@@ -178,7 +231,7 @@ public:
         bool open_drone_id_system_healthy = false; // vehicle_status.open_drone_id_system_healthy (VehicleStatus.msg:127)
         std::string nav_state_user_intention = "UNKNOWN";
         bool flags_valid = false;
-        std::vector<std::string> failsafe_reasons; // active failsafe_flags (manual control filtered if rc_input_mode==4)
+        std::vector<std::string> failsafe_reasons; // active failsafe_flags (manual control filtered if COM_RC_IN_MODE==4)
         bool local_position_invalid = true;
         bool global_position_invalid = true;
         bool home_position_invalid = true;
@@ -195,10 +248,21 @@ public:
         std::vector<std::string> estimator_warnings;
     };
     AttitudeHealth get_attitude_health() const;
-    bool rc_input_disabled() const;
 
-    // Home as PX4 defines it: position while disarmed and landed (Commander.cpp:1801). home_position is not bridged.
-    bool get_home(double& lat, double& lon, float& alt_amsl) const;
+    // PX4's Home (the point RTL, geofence distance/height limits and relative-altitude missions use), from
+    // <ns>out/home_position: bridged by PX4 v1.18 (dds_topics.yaml:103), published by home_publisher on v1.15.4.
+    struct HomeData {
+        bool valid = false;            // last message has valid_hpos, valid_alt and valid_lpos and is <= HOME_STALE_NS old
+        std::string problem;           // why !valid ("" when valid)
+        double lat = NAN, lon = NAN;   // deg (last received; NaN before the first message)
+        float alt_amsl = NAN;          // m AMSL
+        float x = NAN, y = NAN, z = NAN;  // m, local NED (EKF origin) at the time PX4 set Home
+        uint32_t update_count = 0;     // PX4's counter; changes when Home moves
+    };
+    HomeData get_home() const;
+    static constexpr int64_t HOME_STALE_NS = 5000000000LL;
+    // home.z - local z (m, up positive); NaN unless both `home` and the local position are valid
+    float height_above_home(const HomeData& home) const;
     // raw PX4 nav_state / nav_state_user_intention (255 = none yet) and the PATROL external mode's id
     uint8_t get_raw_nav_state() const { return raw_nav_state_.load(); }
     uint8_t get_raw_user_intention() const { return raw_user_intention_.load(); }
@@ -253,10 +317,7 @@ private:
 
     mutable std::mutex health_mutex_;
     HealthData health_;
-    mutable std::mutex home_mutex_;
-    bool home_valid_{false};
-    double home_lat_{0.0}, home_lon_{0.0};
-    float home_alt_{0.0f};
+    mutable std::mutex ref_target_mutex_;  // EKF origin (ref_*), triplet_* and target_
     bool ref_valid_{false};
     double ref_lat_{0.0}, ref_lon_{0.0};
     double triplet_lat_{NAN}, triplet_lon_{NAN};
@@ -268,7 +329,11 @@ private:
     uint8_t last_mc_result_{255};
     uint64_t last_mc_px4_us_{0};
     int64_t triplet_rx_ns_{0};
-    void update_home(double lat, double lon, float alt, bool valid);
+
+    rclcpp::Subscription<px4_msgs::msg::HomePosition>::SharedPtr home_sub_;
+    void home_position_callback(const px4_msgs::msg::HomePosition::SharedPtr msg);
+    void log_home_transition();   // from the publish timer: logs once when Home becomes valid / invalid
+    int home_logged_valid_{-1};   // publish timer only: -1 nothing logged yet, else last logged validity
 
     // --- State Variables (Atomic for thread safety) ---
     std::atomic<NavState> current_nav_state_{NavState::UNKNOWN};
@@ -285,12 +350,14 @@ private:
     std::atomic<float> latest_compass_heading_{NAN}; // Compass heading in degrees (0-360, 0=North)
 
     // Guards global position (latest_lat_/lon_/alt_), local position and velocity
-    // (latest_local_x_..vz_), local heading (latest_local_yaw_), and their validity flags
-    // (lat_lon_valid_, alt_valid_, xy_valid_, z_valid_, v_xy_valid_, v_z_valid_).
+    // (latest_local_x_..vz_), local heading (latest_local_yaw_), their validity flags
+    // (lat_lon_valid_, alt_valid_, xy_valid_, z_valid_, v_xy_valid_, v_z_valid_) and PX4 Home (home_*).
     mutable std::mutex data_mutex_;
     double latest_lat_{0.0};
     double latest_lon_{0.0};
     float latest_alt_{0.0f};
+    float latest_alt_ellipsoid_{NAN};
+    std::string traffic_state_;
     bool lat_lon_valid_{false};
     bool alt_valid_{false};
     float latest_local_x_{0.0f};
@@ -304,6 +371,13 @@ private:
     bool z_valid_{false};
     bool v_xy_valid_{false};
     bool v_z_valid_{false};
+    // PX4 Home (home_position), also under data_mutex_
+    bool home_flags_ok_{false};   // valid_hpos && valid_alt && valid_lpos
+    bool home_hpos_{false}, home_alt_ok_{false}, home_lpos_{false};
+    double home_lat_{NAN}, home_lon_{NAN};
+    float home_alt_{NAN}, home_x_{NAN}, home_y_{NAN}, home_z_{NAN};
+    uint32_t home_update_count_{0};
+    int64_t home_rx_ns_{0};       // steady_clock ns of the last home_position; 0 = never
 
     // --- Telemetry Data ---
     mutable std::mutex battery_mutex_;
@@ -318,7 +392,26 @@ private:
     TelemetryData telemetry_data_;
     WindData wind_data_;
 
-    std::chrono::steady_clock::time_point flight_start_time_;
+    mutable std::mutex px4_param_mutex_;
+    Px4ParamSource px4_param_source_;
+
+    // Inputs of get_landing_state() (landed_mutex_)
+    mutable std::mutex landed_mutex_;
+    bool status_rx_{false};
+    bool status_armed_{false};
+    uint64_t takeoff_time_us_{0};     // vehicle_status.takeoff_time (PX4 µs; 0 = not taken off since arming)
+    uint64_t status_timestamp_us_{0}; // vehicle_status.timestamp (same PX4 clock)
+    bool in_air_{false};
+    int64_t in_air_rx_ns_{0};         // steady_clock ns of the last land detector input; 0 = never
+    int64_t in_air_true_ns_{0};       // steady_clock ns of the last input that said "in air"; 0 = never
+    bool disarmed_in_air_{false};
+    std::string last_disarm_reason_;
+    std::string landed_source_{"estimator_status_flags"};
+    rclcpp::Subscription<px4_msgs::msg::VehicleLandDetected>::SharedPtr land_detected_sub_;
+    LandingState compute_landing_state(int64_t now_ns) const;   // caller holds landed_mutex_
+    std::string landed_problem_locked(int64_t now_ns) const;    // caller holds landed_mutex_
+    void on_in_air(bool in_air);
+    void update_landing_state();      // re-evaluates get_landing_state() and logs transitions
 
     // --- Private Callbacks ---
     void vehicle_status_callback(const px4_msgs::msg::VehicleStatus::SharedPtr msg);

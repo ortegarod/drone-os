@@ -1,0 +1,227 @@
+# Hardware-free override for docker/prod/docker-compose.yml + docker-compose.web.yml
+# used by scripts/ci/compose_dds_smoke.sh to verify localhost-only DDS discovery and isolation.
+# The one DDS transport profile (config/dds/fastdds_localhost.xml): UDPv4 on 127.0.0.1 only, no shared memory.
+# Long-syntax bind so a missing file stops the service instead of falling back to Fast DDS's default transports.
+x-dds-profile: &dds_profile
+  type: bind
+  source: ../../config/dds/fastdds_localhost.xml
+  target: /etc/droneos/fastdds_localhost.xml
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  drone_core:
+    image: droneos-ci-core:${SMOKE_TAG:-local}
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-drone_core
+    volumes: !override
+      - *dds_profile
+      - ${SMOKE_STATE_DIR:-/tmp/droneos-smoke-state}/logs:/root/ws_droneOS/logs
+      - ${SMOKE_STATE_DIR:-/tmp/droneos-smoke-state}:/var/lib/droneos:ro
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+      - DRONEOS_PX4_PARAMS_DIR=/var/lib/droneos
+
+  patrol:
+    image: droneos-ci-core:${SMOKE_TAG:-local}
+    build: !reset null
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-patrol
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+
+  landing:
+    image: droneos-ci-core:${SMOKE_TAG:-local}
+    build: !reset null
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-landing
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+
+  lz_assessor:
+    image: droneos-ci-core:${SMOKE_TAG:-local}
+    build: !reset null
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-lz_assessor
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+      - PYTHONUNBUFFERED=1
+
+  # Built from docker/prod/object_detector.Dockerfile (pinned model and runtime downloads). No camera here: it starts,
+  # joins DDS and waits for frames; the Coral USB bus mount is dropped.
+  object_detector:
+    image: droneos-ci-detector:${SMOKE_TAG:-local}
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-object_detector
+    volumes: !override
+      - *dds_profile
+    device_cgroup_rules: !reset []
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+      - PYTHONUNBUFFERED=1
+
+  mavlink_router:
+    image: droneos-ci-core:${SMOKE_TAG:-local}
+    build: !reset null
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-mavlink_router
+    devices: !reset []
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+    command: [
+      "/root/ws_droneOS/install/geofence_loader/lib/geofence_loader/mavlink_hub",
+      "--upstream", "udp:127.0.0.1:24580",
+      "--listen", "127.0.0.1:24550",
+      "--peer", "127.0.0.1:24540",
+      "--peer", "127.0.0.1:24541",
+      "--peer", "127.0.0.1:24542",
+      "--peer", "127.0.0.1:24543"
+    ]
+
+  geofence_loader:
+    image: droneos-ci-core:${SMOKE_TAG:-local}
+    build: !reset null
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-geofence_loader
+    volumes: !override
+      - *dds_profile
+      - ${SMOKE_STATE_DIR:-/tmp/droneos-smoke-state}:/var/lib/droneos
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+      - DRONEOS_STATE_DIR=/var/lib/droneos
+    command: [
+      "/root/ws_droneOS/install/geofence_loader/lib/geofence_loader/geofence_loader",
+      "--drone", "drone1",
+      "--mavlink", "udpin:127.0.0.1:24540",
+      "--sysid", "1"
+    ]
+
+  flight_spooler:
+    image: droneos-ci-core:${SMOKE_TAG:-local}
+    build: !reset null
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-flight_spooler
+    volumes: !override
+      - *dds_profile
+      - ${SMOKE_STATE_DIR:-/tmp/droneos-smoke-state}:/var/lib/droneos
+      - ${SMOKE_STATE_DIR:-/tmp/droneos-smoke-state}/onboard_flights:/var/lib/droneos/onboard_flights
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+      - DRONEOS_ONBOARD_FLIGHTS_DIR=/var/lib/droneos/onboard_flights
+      - DRONEOS_PX4_COMPANION_FILE=/var/lib/droneos/px4_companion_drone1.json
+    command: [
+      "/root/ws_droneOS/install/flight_spooler/lib/flight_spooler/flight_spooler",
+      "--drone", "drone1",
+      "--dir", "/var/lib/droneos/onboard_flights",
+      "--mavlink", "udpin:127.0.0.1:24541",
+      "--companion-mavlink", "udpout:127.0.0.1:24550",
+      "--companion-file", "/var/lib/droneos/px4_companion_drone1.json",
+      "--sysid", "1"
+    ]
+
+  traffic_bridge:
+    image: droneos-ci-core:${SMOKE_TAG:-local}
+    build: !reset null
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-traffic_bridge
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+    command: [
+      "/root/ws_droneOS/install/traffic_bridge/lib/traffic_bridge/traffic_bridge",
+      "--drone", "drone1",
+      "--mavlink", "udpin:127.0.0.1:24542",
+      "--sysid", "1"
+    ]
+
+  home_publisher:
+    image: droneos-ci-core:${SMOKE_TAG:-local}
+    build: !reset null
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-home_publisher
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+    command: [
+      "/root/ws_droneOS/install/geofence_loader/lib/geofence_loader/home_publisher",
+      "--mavlink", "udpin:127.0.0.1:24543",
+      "--sysid", "1",
+      "--px4-namespace", "/fmu/"
+    ]
+
+  micro_agent:
+    image: droneos-ci-agent:${SMOKE_TAG:-local}
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-micro_agent
+    devices: !reset []
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+    command:
+      - bash
+      - -c
+      - |
+        MicroXRCEAgent udp4 -p ${SMOKE_DDS_PORT:-18888} &
+        agent=$$!
+        trap 'kill -TERM $$agent; wait $$agent; exit 0' TERM INT
+        wait $$agent
+
+  camera_service:
+    profiles: ["hardware"]
+    devices: !reset []
+
+  rosbridge_server:
+    image: droneos-ci-core:${SMOKE_TAG:-local}
+    build: !reset null
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-rosbridge
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+    command: [
+      "ros2", "launch", "rosbridge_server", "rosbridge_websocket_launch.xml",
+      "port:=${SMOKE_ROSBRIDGE_PORT:-19090}"
+    ]
+
+  video_stream:
+    image: droneos-ci-core:${SMOKE_TAG:-local}
+    build: !reset null
+    container_name: ${SMOKE_PROJECT:-droneos-smoke}-video_stream
+    depends_on: !reset []
+    volumes:
+      - *dds_profile
+    environment:
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/droneos/fastdds_localhost.xml
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - ROS_DOMAIN_ID=${SMOKE_ROS_DOMAIN_ID:-0}
+    command: [
+      "/opt/ros/humble/lib/web_video_server/web_video_server",
+      "--ros-args",
+      "--log-level", "info",
+      "-p", "port:=${SMOKE_VIDEO_PORT:-18080}"
+    ]

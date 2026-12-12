@@ -1,59 +1,58 @@
 const express = require('express');
-const { createProxyMiddleware } = require('http-proxy-middleware');
 const path = require('path');
-const { createAuthMiddleware } = require('./auth.mjs');
+const { createOriginGuard, createWebAuth } = require('./auth.mjs');
+const { createPluginFrameMiddleware } = require('./plugin-frame.mjs');
 
 function createApp(options = {}) {
   const app = express();
-  const fleetTarget = options.fleetTarget || process.env.FLEET_API_TARGET || 'http://127.0.0.1:8090';
-  const cameraTarget = options.cameraTarget || process.env.CAMERA_PROXY_TARGET || 'http://127.0.0.1:8080';
 
-  // Auto-login (allowed peer CIDRs only), session cookie endpoints, and /camera auth gate
-  app.use(createAuthMiddleware({
+  // Host/Origin checks and security headers on every request (pages, API, camera)
+  const guard = createOriginGuard({ env: options.env, logger: options.logger });
+  app.use(guard);
+
+  // Login (session cookie, auto-login) and the fleet API (/api/v1, HTTP and WebSocket) and camera
+  // (/camera) proxies, which add the session's key so the browser never holds it.
+  // Plugins are reached through the fleet API (/api/v1/plugins/<id>/...).
+  const auth = createWebAuth({
     env: options.env,
     logger: options.logger,
-  }));
-
-  // Proxy API requests — use pathFilter (http-proxy-middleware v3)
-  // In Express 5 + HPM v3, app.use() strips the mount path before forwarding.
-  // Using app.use('/') with pathFilter preserves the full original URL.
-
-  // Fleet API: all drone state and commands (HTTP + the telemetry WebSocket)
-  const fleetApi = createProxyMiddleware({
-    target: fleetTarget,
-    changeOrigin: true,
-    pathFilter: '/api/v1',
-    ws: true,
+    now: options.now,
+    sweepMs: options.sweepMs,
+    fleetTarget: options.fleetTarget,
+    cameraTarget: options.cameraTarget,
   });
-  app.use('/', fleetApi);
+  app.use(auth.middleware);
 
-  // Dispatch and other plugins are reached through the fleet API (/api/v1/plugins/<id>/...).
-
-  // Camera streams (MJPEG) from the camera proxy, gated by session cookie above
-  app.use('/', createProxyMiddleware({
-    target: cameraTarget,
-    changeOrigin: true,
-    pathFilter: '/camera',
-    pathRewrite: { '^/camera': '' },
-  }));
+  // The sandboxed page plugin UIs run in (its own CSP; built into dist/plugin-frame by `vite build`)
+  app.use(createPluginFrameMiddleware({ env: options.env || process.env }));
 
   // Serve static production build
   app.use(express.static(path.join(__dirname, 'dist')));
 
   // SPA fallback - MUST be last
+  // (answered here so a missing build keeps the guard's security headers)
   app.get('/{*path}', (_req, res) => {
-    res.sendFile(path.join(__dirname, 'dist', 'index.html'));
+    res.sendFile(path.join(__dirname, 'dist', 'index.html'), (err) => {
+      if (err && !res.headersSent) res.status(404).type('text/plain').send('UI not built\n');
+    });
   });
 
-  return { app, fleetApi };
+  // WebSocket handshakes: same Host/Origin rules, then the fleet API proxy (telemetry, events)
+  const upgrade = (req, socket, head) => {
+    if (!guard.upgrade(req, socket)) return;
+    if (!auth.upgrade(req, socket, head)) socket.destroy();
+  };
+
+  return { app, auth, upgrade };
 }
 
 if (require.main === module) {
-  const { app, fleetApi } = createApp();
-  const server = app.listen(3000, '0.0.0.0', () => {
-    console.log('DroneOS frontend serving on :3000 (production build)');
+  const { app, upgrade } = createApp();
+  const bind = process.env.DRONEOS_WEB_BIND || '0.0.0.0';
+  const server = app.listen(3000, bind, () => {
+    console.log(`DroneOS frontend serving on ${bind}:3000 (production build)`);
   });
-  server.on('upgrade', fleetApi.upgrade);
+  server.on('upgrade', upgrade);
 }
 
 module.exports = { createApp };

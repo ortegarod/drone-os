@@ -12,7 +12,58 @@ description: "The C++ SDK for drone control on ROS 2."
 Tracks drone state through PX4 topic subscriptions:
 - Navigation state, arming state, landing state, position fix (`NONE`, `2D`, `3D`, `DGPS`, `RTK_FLOAT`, `RTK_FIXED`, `EXTRAPOLATED`, `UNKNOWN`)
 - Compass heading validity (`compass_heading_valid`): `true` only when `VehicleLocalPosition.heading_good_for_control` is `true` and the `VehicleLocalPosition` sample is at most 1 s old (`steady_clock`); `get_latest_compass_heading()` returns `NaN` otherwise
-- Subscribes to: `VehicleStatus`, `VehicleGlobalPosition`, `VehicleLocalPosition`, `BatteryStatus`, `SensorGps`, `FailsafeFlags`, `VehicleAttitude`, `EstimatorStatusFlags`, `PositionSetpointTriplet`, `ModeCompleted`
+- Subscribes to: `VehicleStatus`, `VehicleGlobalPosition`, `VehicleLocalPosition`, `BatteryStatus`, `SensorGps`, `FailsafeFlags`, `VehicleAttitude`, `EstimatorStatusFlags`, `PositionSetpointTriplet`, `ModeCompleted`, `HomePosition`
+- PX4 Home from `<px4_namespace>out/home_position` (PX4 v1.18 bridges it; on v1.15.4 the onboard `home_publisher` (geofence_loader package) publishes it from MAVLink `HOME_POSITION`). This is the only Home drone_core uses: `goto_location` and `orbit` with an `altitude`, and a mission started on the ground, are refused with the reason while it is invalid. `takeoff` stays current altitude + requested height.
+
+`DroneState` (`/{drone}/drone_state`) and `GetState` (`/{drone}/get_state`) Home fields:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `home_position_valid` | `bool` | PX4's `failsafe_flags.home_position_invalid`, inverted. |
+| `home_valid` | `bool` | Last `home_position` has `valid_hpos`, `valid_alt` and `valid_lpos` and is at most 5 s old. |
+| `home_lat`, `home_lon` | `float64` | Home, degrees WGS84 (last received; `NaN` before the first message). |
+| `home_alt_amsl` | `float32` | Home altitude, m AMSL. |
+| `home_x`, `home_y`, `home_z` | `float32` | Home in the local NED frame (m from the EKF origin: north, east, down). |
+| `home_update_count` | `uint32` | PX4's Home counter; changes when Home moves (it follows the landed, disarmed vehicle). |
+| `height_above_home` | `float32` | m, up positive: `home_z - local_z`; `NaN` when `home_valid` is false or the local position is invalid. |
+
+#### Landed state
+
+`landing_state` comes from PX4's land detector: `EstimatorStatusFlags.cs_in_air` (EKF2 copies the land detector's `landed` bit into it; PX4 v1.15.4 bridges it), or `VehicleLandDetected.landed` with the ROS parameter `landed_source:=vehicle_land_detected` (bridged from PX4 v1.18).
+
+Latency target: `LANDED` within 0.2 s of PX4's own `land_detected` / `cs_in_air` change. The time from physical touchdown is not a DroneOS target: PX4's land detector itself needs about 1.2-1.3 s after touchdown (SITL, PX4 v1.15.4), and drone_core can only follow it.
+
+| Condition | `landing_state` |
+|-----------|-----------------|
+| no `VehicleStatus` yet | `UNKNOWN` |
+| disarmed | `LANDED` (PX4 reports landed whenever disarmed) |
+| armed, land detector input missing or older than 3 s | `UNKNOWN` |
+| armed, in air | `AIRBORNE` |
+| armed, landed, PX4 has not detected takeoff (`takeoff_time == 0`) | `ON_GROUND` |
+| armed, landed after takeoff (waiting for PX4's auto-disarm, `COM_DISARM_LAND`) | `LANDED` |
+
+`goto_location`, `orbit` and mission `START` from the air need `AIRBORNE`; `takeoff_to` needs disarmed and `LANDED`. After touchdown and while the state is `UNKNOWN` they are refused with the reason. `land`, `return_to_launch`, `hold` and `kill` are always accepted.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `landed_state_valid` | `bool` | `landing_state != UNKNOWN`. |
+| `landed_source` | `string` | `estimator_status_flags` or `vehicle_land_detected`. |
+| `disarmed_in_air` | `bool` | PX4 disarmed while its land detector said "in air" (or, with the landed state unknown, for a kill switch, lockdown or failure detector disarm). PX4 itself can't report this. Cleared on the next arm. |
+| `last_disarm_reason` | `string` | `VehicleStatus.latest_disarming_reason` at the last disarm (`KILL_SWITCH`, `AUTO_DISARM_LAND`, `COMMAND_EXTERNAL`, ...); `""` before any. |
+| `flight_time_elapsed` | `uint32` | s since PX4 detected takeoff (`VehicleStatus.takeoff_time`); 0 before takeoff and when disarmed. |
+| `flight_time_limit` | `uint32` | s, PX4's live `COM_FLT_TIME_MAX`; 0 = no PX4 limit (`COM_FLT_TIME_MAX <= 0`, the PX4 default) or not reported. |
+
+#### PX4 parameters
+
+drone_core uses PX4's live parameters (`px4_params` from the companion probe, see below), never copies of them. A parameter that is not reported (stale > 15 s, or absent) counts as unknown:
+
+- `manual_control_signal_lost` is dropped from `failsafe_reasons` only when `COM_RC_IN_MODE` is 4 (stick input disabled: PX4 then always sets the flag and ignores it). Unknown: it is reported, with "(COM_RC_IN_MODE unknown)" in `critical_failures`.
+- `takeoff_to`, and `goto_location`/`orbit` with an `altitude`, are refused above `GF_MAX_VER_DIST` (when > 0) and above DroneOS's own 120 m bound above Home. `takeoff_to` below 2 m is refused.
+- `orbit` is refused when the circle reaches beyond `GF_MAX_HOR_DIST` (when > 0) from Home, or when the radius is outside DroneOS's 2-300 m range.
+- `goto_location` speeds below 1 m/s are refused; 0 means PX4's `MPC_XY_CRUISE`. The reply says the speed PX4 flies (PX4 caps it at `MPC_XY_VEL_MAX`).
+- Mission uploads with a cruise speed outside DroneOS's 1-10 m/s are refused. `PatrolPlan.effective_cruise_speed` = min(cruise speed, `MPC_XY_CRUISE`); drone_patrol's leg timeout is `max(leg / effective_cruise_speed + 10, 5) × timeout_multiplier` s.
+
+Nothing is clamped: an out-of-range request is refused with the reason.
 
 ### DroneAgent (`drone_agent.hpp`)
 
@@ -40,7 +91,8 @@ The ROS 2 node that exposes drone control as services:
 | `/{drone}/return_to_launch` | RTL |
 | `/{drone}/set_offboard` | Enter offboard mode |
 | `/{drone}/set_position` | Fly to position (NED) |
-| `/{drone}/get_state` | Full telemetry snapshot (including `compass_heading_valid` and all `SensorGps` fix types) |
+| `/{drone}/traffic_override` | Clear an active onboard traffic-avoidance lockout episode and hold position (`std_srvs/srv/Trigger`) |
+| `/{drone}/get_state` | Full telemetry snapshot (including `altitude_ellipsoid`, `traffic_state`, `compass_heading_valid`, and all `SensorGps` fix types) |
 
 ## Capabilities, Companion Probe Input, and Onboard Traffic Avoidance
 
@@ -68,17 +120,20 @@ The ROS 2 node that exposes drone control as services:
 `drone_core` ingests companion probe telemetry from two sources (expiring any subsystem older than 15 s on `steady_clock`):
 
 - **ROS 2 topic `/{drone}/px4_companion_status`** (`std_msgs/msg/String` JSON, `RELIABLE` + `TRANSIENT_LOCAL`): published every 5 s (and immediately on change) by `flight_spooler`'s `px4_companion_probe`.
-- **File fallback `<DRONEOS_PX4_PARAMS_DIR>/px4_companion_{drone}.json`**: polled when `mtime` and payload `stamp` are at most 15 s old (with legacy `px4_params_{drone}.json` fallback when no companion status has arrived).
-- **`DRONEOS_PX4_PARAMS_DIR`**: directory holding `px4_companion_{drone}.json` and `px4_params_{drone}.json` (defaults to `/var/lib/droneos`).
+- **File fallback `<DRONEOS_PX4_PARAMS_DIR>/px4_companion_{drone}.json`**: polled when `mtime` and payload `stamp` are at most 15 s old.
+- **`DRONEOS_PX4_PARAMS_DIR`**: directory holding `px4_companion_{drone}.json` (defaults to `/var/lib/droneos`).
 - **`DRONE_CORE_IMAGE_DIGEST`**: optional OCI image digest surfaced as `drone_core_image_digest` in `/{drone}/capabilities` (unset or `"unknown"` maps to `null`).
 
-### Onboard Traffic Avoidance (`/{drone}/traffic_conflict` → `/{drone}/traffic_avoidance`)
+### Onboard Traffic Avoidance (`/{drone}/traffic/status` → `/{drone}/traffic/avoidance`)
 
-`drone_core` subscribes to `/{drone}/traffic_conflict` (`std_msgs/msg/String` JSON from `traffic_bridge`). When a conflict arrives while the vehicle is armed, airborne, and in an autonomous/job navigation mode (excluding manual pilot modes and active return/land/descend/termination):
+`drone_core` subscribes to typed `/{drone}/traffic/status` (`drone_interfaces/msg/TrafficStatus`, 4 Hz `RELIABLE` from `traffic_bridge`), `/{drone}/geofence_status` (for `min_cruise_altitude_m`), and `/{drone}/bvlos_mode` (`std_msgs/msg/Bool`, `TRANSIENT_LOCAL`):
 
-1. `drone_core` stops any active offboard/mission control and commands PX4 `AUTO_RTL` (`VEHICLE_CMD_NAV_RETURN_TO_LAUNCH`) itself without waiting for the cloud link.
-2. If PX4 rejects `AUTO_RTL`, the command times out, or the command service is unavailable, `drone_core` escalates immediately to `VEHICLE_CMD_NAV_LAND`.
-3. `drone_core` publishes a `traffic_avoidance_triggered` JSON event on `/{drone}/traffic_avoidance` (`"action": "AUTO_RTL"` or `"LAND"` with `"result": "accepted"`, or `"action": "NONE"`, `"result": "failed"` with `"reason"`), recorded by both `flight_spooler` and `fleet_api`.
+1. **Manoeuvre selection (`choose_traffic_action`)**: On a warning while armed and `AIRBORNE` in an autonomous/job mode or non-failsafe `AUTO_RTL` (never overriding manual modes, active landings, or PX4 failsafes), `drone_core` releases external/offboard control and commands:
+   - `NAV_LAND` if in `AUTO_TAKEOFF` below the site floor;
+   - `HOLD` (`AUTO_LOITER` at current altitude) if the aircraft is below the drone by more than the datum uncertainty margin (`15 m` pressure / `30 m` HAE) or if already at/below `floor + 2 m` or Home/floor is unknown;
+   - `DESCEND_HOLD` (`VEHICLE_CMD_DO_CHANGE_ALTITUDE` to `home_alt_amsl + min_cruise_altitude_m` in `MAV_FRAME_GLOBAL`) when the aircraft is above, co-altitude, or `DATUM_UNKNOWN` and the drone is above `floor + 2 m`.
+2. **Escalation**: If PX4 rejects or does not acknowledge `DESCEND_HOLD`, `drone_core` escalates `DESCEND_HOLD → HOLD → LAND` (`PHASE_ESCALATED`).
+3. **Lockout, override, recovery, and surveillance loss**: During an active episode (`DroneState.traffic_state` in `"AVOIDING"` or `"RECOVERING"`), `drone_core` refuses `goto_location`, `orbit`, `takeoff`, `mission_control` (`START`/`RESUME`), `set_offboard`, and `set_position` until cleared via `/{drone}/traffic_override` or until `20 s` clear (`traffic.clear_s`) with opening range rate triggers `PHASE_CLEARED` + `AUTO_RTL`. If `TrafficStatus` is missing/stale (`> 1.5 s`) or `surveillance_ok == false` in flight, `drone_core` publishes `PHASE_ALERT_ONLY` and, in BVLOS mode, commands `AUTO_RTL` after `10 s` (`traffic.lost_grace_s`).
 
 ## Building
 

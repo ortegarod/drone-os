@@ -1,9 +1,9 @@
 // Unified drone status, 3-second telemetry staleness rule, sort priority, and control badge helpers.
 import { useEffect, useRef, useState } from 'react';
-import { FleetDrone, FleetSnapshot } from '../api/fleet';
+import { FleetDrone, FleetSnapshot, Px4Failsafe } from '../api/fleet';
 import { SemanticState } from '../components/ui';
 import type { Job } from './apps/registry';
-import type { PluginInfo } from './apps/external';
+import type { PluginInfo } from './apps/sandbox';
 
 export interface PatrolStatus {
   loaded: boolean;
@@ -21,6 +21,8 @@ export interface PreflightCheck {
   id: string;
   ok: boolean;
   detail: string;
+  // ok, but degraded: shown as a warning, never blocks (e.g. landing_check without the object detector)
+  warn?: boolean;
 }
 
 export interface PreflightData {
@@ -140,9 +142,84 @@ export function plainPreflightReason(c: PreflightCheck | undefined): string {
   return c.detail || `${c.id.replace(/_/g, ' ')} check failing`;
 }
 
+// ---- What PX4 does on a failsafe: the fleet API's sentence from the drone's live parameters ----
+
+export type Px4FailsafeTrigger = 'link_loss' | 'rc_loss' | 'low_battery' | 'geofence' | 'flight_time';
+
+export const PX4_PARAM_NOT_REPORTED = 'PX4 parameter not reported';
+
+/** The fleet API's entry for one trigger; "not reported" when the API or the drone does not give it. */
+export function px4Failsafe(d: FleetDrone | undefined, trigger: Px4FailsafeTrigger): Px4Failsafe {
+  const hit = (d?.px4_failsafes || []).find(f => f.trigger === trigger);
+  if (hit && hit.known && hit.text) return hit;
+  return {
+    trigger,
+    known: false,
+    action: hit?.action ?? null,
+    text: hit?.text || PX4_PARAM_NOT_REPORTED,
+    params: hit?.params || {},
+  };
+}
+
+// ---- Battery: severity only from PX4's own warning, never from the percentage alone ----
+
+const BATTERY_CRIT_WARNINGS = new Set(['CRITICAL', 'EMERGENCY', 'FAILED']);
+
+/** crit: PX4 warning CRITICAL / EMERGENCY / FAILED or not enough flight time left; warn: PX4 warning LOW. */
+export function batteryLevel(d: FleetDrone | undefined): 'crit' | 'warn' | 'ok' {
+  const w = (d?.battery.warning || '').toUpperCase();
+  if (d?.battery.low_remaining_time || BATTERY_CRIT_WARNINGS.has(w)) return 'crit';
+  if (w === 'LOW') return 'warn';
+  return 'ok';
+}
+
+/** Why PX4 says the battery is low, in words. */
+export function batteryWhy(d: FleetDrone): string {
+  const w = (d.battery.warning || '').toUpperCase();
+  if (w && w !== 'NONE') return `PX4 battery warning ${w}`;
+  if (d.battery.low_remaining_time) return 'PX4: not enough flight time left';
+  return 'PX4 battery OK';
+}
+
+/** "PX4 low 15% / critical 7% / emergency 5%" from the live BAT_* parameters. */
+export function batteryThresholdsText(d: FleetDrone | undefined): string {
+  const t = d?.battery.thresholds;
+  const pct = (v: number | null | undefined) => (v == null ? 'not reported' : `${Math.round(v * 100)}%`);
+  if (!t || (t.low == null && t.crit == null && t.emergency == null)) return 'PX4 battery thresholds not reported';
+  return `PX4 low ${pct(t.low)} / critical ${pct(t.crit)} / emergency ${pct(t.emergency)}`;
+}
+
+// ---- Limits: PX4's live parameters first, the release pins when the drone does not report them ----
+
+/** Altitude bound DroneOS applies when neither PX4 nor a site fence sets a ceiling. */
+export const DRONEOS_MAX_ALT_M = 120;
+
+const liveOrPinned = (live: number | null | undefined, pinned: number | null | undefined): number | null => {
+  if (live != null) return live > 0 ? live : null;   // 0 or less: PX4's limit is off
+  return pinned != null && pinned > 0 ? pinned : null;
+};
+
+/** PX4 fence radius around Home (GF_MAX_HOR_DIST); null when PX4 has no horizontal limit. */
+export function fenceRadiusOf(d: FleetDrone | undefined, pinnedM: number | null | undefined): number | null {
+  return liveOrPinned(d?.limits?.gf_max_hor_dist, pinnedM);
+}
+
+/** PX4 ceiling above Home (GF_MAX_VER_DIST); null when PX4 has no vertical limit. */
+export function ceilingOf(d: FleetDrone | undefined, pinnedM: number | null | undefined): number | null {
+  return liveOrPinned(d?.limits?.gf_max_ver_dist, pinnedM);
+}
+
+/** Highest mission cruise speed: PX4's MPC_XY_CRUISE and the release's speed cap, whichever is known and lower. */
+export function cruiseCapOf(d: FleetDrone | undefined, maxSpeedMps: number | null | undefined): number | null {
+  const caps = [d?.limits?.mpc_xy_cruise, maxSpeedMps].filter((v): v is number => v != null && v > 0);
+  return caps.length ? Math.min(...caps) : null;
+}
+
 export const COMPASS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
 export const compass = (deg: number) => COMPASS[Math.round((((deg % 360) + 360) % 360) / 45) % 8];
 export const fmt = (v: number | null | undefined, d = 0) => (v == null || isNaN(v) ? '—' : v.toFixed(d));
+/** Height above PX4 Home as text, or "—" while Home (and so the height) is unknown. */
+export const aboveHome = (v: number | null | undefined) => (v == null || isNaN(v) ? '—' : `${v.toFixed(0)} m above Home`);
 
 export function motion(d?: FleetDrone) {
   const vn = d?.velocity.north || 0;
@@ -162,18 +239,27 @@ export function formatMode(mode: string | null | undefined): string {
     .replace(/_/g, ' ');
 }
 
+const LANDED_ARMED = 'Landed, waiting for PX4 to disarm';
+
+/** PX4 disarmed while its land detector said "in air" (drone_core latches it until the next arm). */
+export function disarmedInAirText(d: FleetDrone): string {
+  return `Disarmed in air${d.last_disarm_reason ? ` (${d.last_disarm_reason})` : ''}`;
+}
+
 export function statusOf(d: FleetDrone | undefined, patrol?: PatrolStatus | null): { label: string; tone: Tone } {
   if (!d || !d.online) return { label: 'Offline', tone: 'off' };
   const mode = (d.mode || '').toUpperCase();
-  const alt = d.position.altitude ?? 0;
   if (mode.includes('TERMINAT')) {
     return { label: 'Emergency stop (terminated)', tone: 'bad' };
   }
+  if (d.disarmed_in_air) return { label: disarmedInAirText(d), tone: 'bad' };
   if (d.failsafe) {
     const why = (d.failsafe_reasons || []).map(reasonText)[0];
     return { label: why ? `Failsafe: ${why}` : 'Failsafe', tone: 'bad' };
   }
-  if (!d.armed) return alt > 1.5 ? { label: 'Disarmed in air?', tone: 'bad' } : { label: 'Landed', tone: 'ok' };
+  if (!d.armed) return { label: 'Landed', tone: 'ok' };
+  if (d.landed_state === 'LANDED') return { label: LANDED_ARMED, tone: 'warn' };
+  if (d.landed_state === 'UNKNOWN') return { label: 'Landed state unknown', tone: 'warn' };
   if (mode.includes('RTL') || mode.includes('RETURN')) return { label: 'Returning home', tone: 'warn' };
   if (mode.includes('LAND')) return { label: 'Landing', tone: 'warn' };
   if (mode.includes('TAKEOFF') || d.landed_state === 'ON_GROUND') return { label: 'Taking off', tone: 'busy' };
@@ -422,7 +508,7 @@ export function evaluateDroneReadiness(
     };
   }
 
-  if (!d.armed && (d.position.altitude ?? 0) > 1.5) {
+  if (d.disarmed_in_air) {
     return {
       kind: 'blocked',
       sortRank: 0,
@@ -430,11 +516,12 @@ export function evaluateDroneReadiness(
       badgeText: 'CRIT · DISARMED IN AIR',
       railWord: 'CRT',
       borderColor: 'var(--status-danger-solid)',
-      summary: `Disarmed at ${fmt(d.position.altitude, 0)} m AGL`,
+      summary: d.position.altitude != null ? `${disarmedInAirText(d)} · ${aboveHome(d.position.altitude)}` : disarmedInAirText(d),
     };
   }
 
-  if (d.battery.low_remaining_time || (d.battery.percent != null && d.battery.percent <= 20)) {
+  const battery = batteryLevel(d);
+  if (battery === 'crit') {
     return {
       kind: 'blocked',
       sortRank: 0,
@@ -442,7 +529,7 @@ export function evaluateDroneReadiness(
       badgeText: 'CRIT · BATTERY',
       railWord: 'CRT',
       borderColor: 'var(--status-danger-solid)',
-      summary: `Battery critically low (${fmt(d.battery.percent, 0)}%)`,
+      summary: `Battery critical: ${batteryWhy(d)} (${fmt(d.battery.percent, 0)}%)`,
     };
   }
 
@@ -512,7 +599,7 @@ export function evaluateDroneReadiness(
     };
   }
 
-  if (d.battery.percent != null && d.battery.percent <= 35) {
+  if (battery === 'warn') {
     return {
       kind: 'degraded',
       sortRank: 1,
@@ -520,7 +607,19 @@ export function evaluateDroneReadiness(
       badgeText: 'WARN · BATTERY',
       railWord: 'WRN',
       borderColor: 'var(--status-warn-solid)',
-      summary: `Battery low (${fmt(d.battery.percent, 0)}%)`,
+      summary: `Battery low: ${batteryWhy(d)} (${fmt(d.battery.percent, 0)}%)`,
+    };
+  }
+
+  if (d.armed && d.landed_state === 'UNKNOWN') {
+    return {
+      kind: 'degraded',
+      sortRank: 1,
+      badgeState: 'warn',
+      badgeText: 'WARN · LANDED STATE',
+      railWord: 'WRN',
+      borderColor: 'var(--status-warn-solid)',
+      summary: 'Landed state unknown: PX4 land detector not reporting',
     };
   }
 
@@ -529,8 +628,9 @@ export function evaluateDroneReadiness(
     const modeUpper = (d.mode || '').toUpperCase();
     const jobLabel = job ? job.plugin.toUpperCase() : patrol?.running ? 'PATROL' : formatMode(d.mode);
     const isRtlOrLand = modeUpper.includes('RTL') || modeUpper.includes('RETURN') || modeUpper.includes('LAND');
-    let summary = `${formatMode(d.mode)} · ${fmt(d.position.altitude, 0)} m AGL`;
-    if (job?.text) summary = job.text;
+    let summary = `${formatMode(d.mode)} · ${aboveHome(d.position.altitude)}`;
+    if (d.armed && d.landed_state === 'LANDED') summary = LANDED_ARMED;
+    else if (job?.text) summary = job.text;
     else if (patrol?.running) summary = `Patrol point ${patrolAt(patrol)} of ${patrolTotal(patrol)}`;
     else if (patrol?.paused) summary = `Patrol paused at point ${patrolAt(patrol)} of ${patrolTotal(patrol)}`;
     return {
@@ -552,7 +652,7 @@ export function evaluateDroneReadiness(
     badgeText: 'READY',
     railWord: 'RDY',
     borderColor: 'var(--status-ok-solid)',
-    summary: 'On the ground, ready to fly',
+    summary: 'Landed, ready to fly',
   };
 }
 

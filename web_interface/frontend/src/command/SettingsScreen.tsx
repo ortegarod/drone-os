@@ -24,10 +24,17 @@ import { FenceInfo } from './GeofenceAdmin';
 import OperatorAdmin from './OperatorAdmin';
 import PluginAdmin from './PluginAdmin';
 import DevState from './DevState';
-import { DroneReadiness, PreflightData } from './status';
+import {
+  ceilingOf,
+  DroneReadiness,
+  DRONEOS_MAX_ALT_M,
+  PreflightData,
+  PX4_PARAM_NOT_REPORTED,
+  px4Failsafe,
+} from './status';
 import { homeOf, LatLon, toLatLon, toLocal } from './geo';
 import type { Shape } from './apps/registry';
-import type { PluginInfo } from './apps/external';
+import type { PluginInfo } from './apps/sandbox';
 import type { NE } from './surveyPlan';
 
 type SettingsSection = 'sites' | 'drones' | 'people' | 'plugins' | 'diagnostics';
@@ -320,6 +327,28 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({
     .filter(([, s]) => s.applies)
     .map(([n]) => n);
 
+  // What PX4 does at the fence (live GF_ACTION per drone); one line when every drone agrees.
+  const fenceActionDrones = appliesDrones.length ? appliesDrones : selected ? [selected] : [];
+  const fenceActions = fenceActionDrones.map(n => ({ n, text: px4Failsafe(fleet.drones[n], 'geofence').text }));
+  // Site ceiling bound: the lowest live PX4 GF_MAX_VER_DIST among those drones; DroneOS's bound when none reports one
+  const pxCeilings = fenceActionDrones
+    .map(n => ceilingOf(fleet.drones[n], null))
+    .filter((v): v is number => v != null);
+  const maxAltBound = pxCeilings.length
+    ? { m: Math.min(...pxCeilings), source: 'PX4 ceiling (GF_MAX_VER_DIST)' }
+    : { m: DRONEOS_MAX_ALT_M, source: 'DroneOS bound' };
+  const maxAltError =
+    !Number.isFinite(maxAlt) || maxAlt < 5
+      ? 'Max altitude must be at least 5 m'
+      : maxAlt > maxAltBound.m
+      ? `${maxAlt} m is above the ${maxAltBound.m} m ${maxAltBound.source}`
+      : undefined;
+  const fenceActionText = !fenceActions.length
+    ? PX4_PARAM_NOT_REPORTED
+    : new Set(fenceActions.map(a => a.text)).size === 1
+    ? fenceActions[0].text
+    : fenceActions.map(a => `${a.n}: ${a.text}`).join('; ');
+
   const staticFence: MapFence | null =
     !editing && f ? { polygon: f.inclusion, exclusions: f.exclusions } : null;
 
@@ -346,7 +375,7 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({
         onShape={handleFenceShape}
         origin={origin}
         defaultFollow={false}
-        homeLabel={section === 'sites' ? 'Home / launch point' : null}
+        homeLabel={section === 'sites' ? 'Home' : null}
         hideTools={section !== 'sites'}
         toolsClassName="fm-tools--settings"
       />
@@ -550,15 +579,23 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <UnitInput
                   type="number"
                   min={5}
-                  max={120}
-                  unit="m AGL"
+                  max={maxAltBound.m}
+                  unit="m above Home"
                   disabled={!editing}
                   value={maxAlt}
+                  aria-label="Max altitude"
+                  aria-invalid={!!maxAltError}
+                  title={`Max ${maxAltBound.m} m above Home (${maxAltBound.source})`}
                   onChange={e => {
-                    setMaxAlt(Math.max(5, Math.min(120, Number(e.target.value) || 60)));
+                    setMaxAlt(Number(e.target.value) || 0);
                     setDirty(true);
                   }}
                 />
+                {editing && maxAltError && (
+                  <small className="v1-field-error" role="alert" data-testid="max-alt-error">
+                    {maxAltError}
+                  </small>
+                )}
               </div>
 
               <div className="v1-rule-cell">
@@ -582,7 +619,9 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <input
                   type="text"
                   className="ui-input"
-                  value="— (PX4 GF_ACTION)"
+                  value={fenceActionText}
+                  title={fenceActionText}
+                  aria-label="If the fence is crossed"
                   disabled
                 />
               </div>
@@ -593,7 +632,7 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   type="number"
                   min={2}
                   max={maxAlt}
-                  unit="m AGL"
+                  unit="m above Home"
                   disabled={!editing}
                   value={rtlAlt}
                   onChange={e => {
@@ -626,9 +665,11 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   </Button>
                   <Button
                     variant="primary"
-                    disabled={busy || inc.length < 3 || rtlAlt < cruiseFloor}
+                    disabled={busy || inc.length < 3 || rtlAlt < cruiseFloor || !!maxAltError}
                     disabledReason={
-                      inc.length < 3
+                      maxAltError
+                        ? maxAltError
+                        : inc.length < 3
                         ? 'Need at least 3 corners'
                         : rtlAlt < cruiseFloor
                         ? 'Return-home altitude must be >= cruise floor'

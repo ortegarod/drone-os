@@ -25,6 +25,17 @@ DroneOS does **not** replace the flight controller.
 
 DroneOS sits above it and interacts through the existing software interfaces in the stack.
 
+## Ports used by DroneOS
+
+| Port | Service | Companion device |
+|---|---|---|
+| `TELEM2` | uXRCE-DDS at 921600 (all `/fmu/*` ROS 2 topics) | `/dev/px4-dds` |
+| `TELEM1` | MAVLink Onboard at 921600 with RTS/CTS (Home, traffic, fence and parameter writes, flight log download) | `/dev/px4-mavlink` |
+| `TELEM3` | ground telemetry radio, if fitted (57600) | — |
+| `USB` | bench only (QGroundControl, parameters, firmware); PX4 refuses to arm with it attached | `/dev/px4-usb` |
+
+The parameters are in `config/px4/x500_companion.params`. Wiring, device names and the bench checklist are in [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment).
+
 ## Practical rule
 
 Keep the architecture separation clear:

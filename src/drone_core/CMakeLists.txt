@@ -99,6 +99,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_controller_surface drone_core_lib)
   ament_target_dependencies(test_controller_surface rclcpp px4_msgs drone_interfaces std_msgs)
 
+  ament_add_gtest(test_home_position test/test_home_position.cpp TIMEOUT 120)
+  target_include_directories(test_home_position PUBLIC include)
+  target_link_libraries(test_home_position drone_core_lib)
+  ament_target_dependencies(test_home_position rclcpp px4_msgs drone_interfaces std_msgs)
+
   ament_add_gtest(test_offboard_control test/test_offboard_control.cpp)
   target_include_directories(test_offboard_control PUBLIC include)
   target_link_libraries(test_offboard_control drone_core_lib)

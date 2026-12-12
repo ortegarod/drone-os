@@ -1,6 +1,6 @@
 """BVLOS Mode pre-flight readiness gate.
 
-evaluate() runs 10 checks for one drone against the frozen waiver manifest (config/bvlos_release.json,
+evaluate() runs 13 checks for one drone against the frozen waiver manifest (config/bvlos_release.json,
 or the runtime copy written by POST /api/v1/bvlos/freeze):
   software   PX4 firmware version, fleet API + drone_core git SHA (prefix match), PX4 link fresh
   px4_params every pinned PX4 parameter matches live PX4 (exact, or {"min", "max"})
@@ -11,10 +11,15 @@ or the runtime copy written by POST /api/v1/bvlos/freeze):
              operating band when the release config sets one (min_cruise_floor_m / max_ceiling_m)
   gps        3D fix or better, satellites >= min, HDOP <= max
   battery    >= min percent
+  battery_reserve  >= min percent plus two RTL_LAND_DELAY pauses at PX4's own draw estimate
   airspace   ADS-B feed healthy, no caution/warning traffic for this drone
   logger     onboard flight logger running
   remote_id  PX4 Open Drone ID healthy with COM_ARM_ODID >= min, or an operator attestation of a
              standalone FAA DoC-listed broadcast module made within remote_id_attestation_max_age_h
+  onboard_checks  PATROL, the DAA arming check and LZ_CHECK in force in PX4
+  landing_check   drone_landing has the landing pads; a silent detector only warns ("warn": true), because
+             landing "not checked" is the designed fallback
+A check may carry "warn": true while ok: it doesn't block, the pilot should know.
 In BVLOS Mode the fleet API refuses takeoff and job start (HTTP 409) with the failing checks, and
 stamps a signed receipt (HMAC-SHA256) into the command log, which the flight report picks up.
 """
@@ -39,8 +44,11 @@ log = logging.getLogger("preflight")
 _LOCAL_BUNDLED = Path(__file__).resolve().parent / "config" / "bvlos_release.json"
 BUNDLED = _LOCAL_BUNDLED if _LOCAL_BUNDLED.parent.is_dir() else Path(__file__).resolve().parent.parent / "config" / "bvlos_release.json"
 AIRSPACE_MAX_AGE_S = 15.0   # same limit as an armed drone: older traffic data counts as no feed
+MAVLINK_MAX_AGE_S = 5.0     # companion MAVLink link must have seen a PX4 packet within 5 s
 GOOD_FIX = ("3D", "DGPS", "RTK_FLOAT", "RTK_FIXED")
-CHECK_IDS = ("software", "px4_params", "can_arm", "failsafe", "geofence", "gps", "battery", "airspace", "logger", "remote_id")
+CHECK_IDS = ("software", "px4_params", "can_arm", "failsafe", "geofence", "gps", "battery", "battery_reserve", "airspace",
+             "logger", "remote_id", "onboard_checks", "landing_check")
+RESERVE_PAUSES = 2   # a crash of the landing check sends PX4 into a full second RTL_LAND_DELAY pause (bvlos-safety.mdx)
 _NUM_MANIFEST_KEYS = ("min_battery_percent", "max_hdop", "min_satellites", "min_rally_points", "remote_id_min_com_arm_odid")
 _BOOL_MANIFEST_KEYS = ("require_cruise_floor", "require_adsb_feed")
 # Optional (number or null): the site's operating band and how long a Remote ID attestation lasts.
@@ -121,6 +129,19 @@ def _load_manifest_file(path, label):
     if err:
         return {"_error": f"{err} ({label})"}
     return obj
+
+
+def pinned_max(manifest, param):
+    """The upper value a release manifest pins for a PX4 param: the number itself, or `max` of a {min, max}
+    spec. None when the manifest is unreadable or doesn't pin an upper value."""
+    if not isinstance(manifest, dict) or manifest.get("_error"):
+        return None
+    params = manifest.get("px4_params")
+    spec = params.get(param) if isinstance(params, dict) else None
+    if not _valid_param_spec(spec):
+        return None
+    v = spec if _is_finite_number(spec) else spec.get("max")
+    return float(v) if _is_finite_number(v) else None
 
 
 def max_speed_mps(manifest_path=None):
@@ -219,8 +240,70 @@ def _attestation_fresh(att, max_age_h, now=None):
     return -60.0 <= (now if now is not None else time.time()) - t <= float(max_age_h) * 3600.0
 
 
-def evaluate(drone, view, caps, fence_drone, fence, traffic, manifest, attestation=None, fleet_api_sha=None):
-    """-> {"drone", "ready", "checks": [{"id", "ok", "detail"}], "manifest": {...}}"""
+def onboard_check_problems(caps, landing):
+    """Why the onboard PX4 registrations are not in force: PATROL + the DAA arming check (drone_patrol, through
+    drone_core's capabilities) and LZ_CHECK (drone_landing's lz_status). PX4 v1.15.4 drops one silently when its node
+    stops answering for ~1 s; the nodes report that and register again once disarmed. [] = all in force."""
+    problems = []
+    patrol = next((x for x in (caps or {}).get("modes") or [] if isinstance(x, dict) and x.get("name") == "PATROL"), None)
+    if not patrol:
+        problems.append("drone_patrol not reporting: no onboard DAA arming check")
+    elif not patrol.get("heartbeat_fresh"):
+        problems.append("drone_patrol heartbeat stale: onboard DAA arming check unknown")
+    else:
+        out = [w for w, ok in (("PATROL mode", patrol.get("registered") is True),
+                               ("DAA arming check", patrol.get("daa_check_registered") is True)) if not ok]
+        if out:
+            problems.append(patrol.get("problem") or f"{' and '.join(out)} not in force in PX4")
+    if not isinstance(landing, dict):
+        problems.append("drone_landing not reporting: no onboard landing-spot check")
+    elif not landing.get("registered"):
+        problems.append(landing.get("registration_problem") or "LZ_CHECK mode not in force in PX4")
+    return problems
+
+
+def landing_check_problems(landing):
+    """-> (problems, warnings) for the onboard landing-spot check being usable on this flight. landing: drone_landing's
+    lz_status. Registration itself is onboard_checks'."""
+    if not isinstance(landing, dict):
+        return ["drone_landing not reporting: no onboard landing-spot check"], []
+    problems, warnings = [], []
+    if not landing.get("pads_valid"):
+        problems.append("drone_landing has no landing pads from the onboard fence loader: every Return lands unchecked")
+    if not landing.get("detector_ok"):
+        warnings.append("object detector not reporting to the landing check: Returns land after the "
+                        "RTL_LAND_DELAY pause marked 'not checked' (the designed fallback), with no look at the pad")
+    return problems, warnings
+
+
+def battery_reserve(view, caps, min_percent):
+    """-> (ok, detail). The launch minimum plus RESERVE_PAUSES x RTL_LAND_DELAY of hover. The draw is PX4's own
+    estimate: battery_status.time_remaining_s = state_of_charge x BAT1_CAPACITY / average current, where the average
+    starts at BAT_AVRG_CURRENT and is learnt in flight (PX4 v1.15.4 src/lib/battery/battery.cpp:320-338), so
+    remaining / time_remaining is the fraction PX4 expects to use per second of flight."""
+    bat = (view or {}).get("battery") or {}
+    pct, t_rem = bat.get("percent"), bat.get("time_remaining_s")
+    delay = ((caps or {}).get("px4_params") or {}).get("RTL_LAND_DELAY")
+    if not _is_finite_number(delay):
+        return False, "RTL_LAND_DELAY not reported by the drone: the landing pause can't be budgeted"
+    if float(delay) < 0:
+        return False, f"RTL_LAND_DELAY {float(delay):g} s holds without limit: the landing pause can't be budgeted"
+    if not _is_finite_number(pct) or not _is_finite_number(t_rem) or float(t_rem) <= 0 or float(pct) <= 0:
+        return False, ("PX4 gives no flight-time estimate, so the two landing pauses can't be budgeted. Set the PX4 "
+                       "params BAT1_CAPACITY (the pack's capacity in mAh; the default -1 means unset) and "
+                       "BAT_AVRG_CURRENT (hover current in A from a flight log; default 15 A), then reboot PX4")
+    per_s = float(pct) / float(t_rem)                     # % per second of flight
+    pauses_pct = RESERVE_PAUSES * float(delay) * per_s
+    need = float(min_percent or 0) + pauses_pct
+    detail = (f"{float(pct):g}%, needs {need:.1f}%: launch minimum {float(min_percent or 0):g}% + "
+              f"{RESERVE_PAUSES} x RTL_LAND_DELAY {float(delay):g} s at {per_s * 60:.2f}%/min "
+              f"(PX4 estimate {float(t_rem) / 60:.1f} min left) = {pauses_pct:.1f}%")
+    return float(pct) >= need, detail
+
+
+def evaluate(drone, view, caps, fence_drone, fence, traffic, manifest, attestation=None, fleet_api_sha=None, landing=None):
+    """-> {"drone", "ready", "checks": [{"id", "ok", "detail"}], "manifest": {...}}
+    landing: drone_landing's latest lz_status (fleet.lz_status), None when it isn't reporting."""
     m = manifest if isinstance(manifest, dict) else {}
     m_err = manifest_error(m)
     caps = caps or {}
@@ -242,6 +325,7 @@ def evaluate(drone, view, caps, fence_drone, fence, traffic, manifest, attestati
 
     # 1 software
     fw, want_fw = caps.get("px4_firmware_version"), m.get("px4_firmware_version")
+    mav_age = caps.get("mavlink_rx_age_s")
     problems = []
     if not view.get("online"):
         problems.append("drone offline")
@@ -249,6 +333,10 @@ def evaluate(drone, view, caps, fence_drone, fence, traffic, manifest, attestati
         problems.append("PX4 link stale (no firmware version)")
     elif want_fw and fw != want_fw:
         problems.append(f"PX4 {fw}, waiver requires {want_fw}")
+    if _is_finite_number(mav_age) and float(mav_age) > MAVLINK_MAX_AGE_S:
+        problems.append(f"PX4 MAVLink link stale ({float(mav_age):.1f} s)")
+    elif "mavlink_rx_age_s" in caps and mav_age is None and fw is not None:
+        problems.append("PX4 MAVLink link stale (no packets received)")
     for key, live, label in (("git_sha", fleet_api_sha, "fleet API"), ("drone_core_git_sha", caps.get("drone_core_git_sha"), "drone_core")):
         pin = m.get(key)
         live_s = str(live or "unknown").strip()
@@ -303,7 +391,21 @@ def evaluate(drone, view, caps, fence_drone, fence, traffic, manifest, attestati
         want_rtl = float(fence["rtl_return_alt_m"])
         if not _param_ok(want_rtl, live_rtl):
             bad.append(f"RTL_RETURN_ALT={float(live_rtl):g} m differs from fence rtl_return_alt_m={want_rtl:g} m")
-    add("px4_params", not bad, ("drifted: " + ", ".join(bad)) if bad else f"{len(m.get('px4_params') or {})} pinned PX4 params match live PX4")
+    # The onboard landing-spot check takes over during Return's pause RTL_DESCEND_ALT above the pad's ground: that
+    # pause must be above the trees (the site's cruise floor) and PX4 never descends to it from below RTL_RETURN_ALT.
+    live_desc = live.get("RTL_DESCEND_ALT")
+    fence_floor = (fence or {}).get("min_cruise_altitude_m") if isinstance(fence, dict) else None
+    if _is_finite_number(live_desc):
+        desc_f = float(live_desc)
+        if (isinstance(fence, dict) and (fence_drone or {}).get("applies") and not (fence_drone or {}).get("fence_error")
+                and _is_finite_number(fence_floor) and desc_f + 1e-6 < float(fence_floor)):
+            bad.append(f"RTL_DESCEND_ALT={desc_f:g} m is below the cruise floor {float(fence_floor):g} m "
+                       "(the landing-spot check pauses there)")
+        if _is_finite_number(live_rtl) and desc_f > float(live_rtl) + 1e-6:
+            bad.append(f"RTL_DESCEND_ALT={desc_f:g} m is above RTL_RETURN_ALT={float(live_rtl):g} m")
+    n_checked = len(m.get("px4_params") or {})
+    add("px4_params", not bad, ("drifted: " + ", ".join(bad)) if bad
+        else f"{n_checked} pinned PX4 params match live PX4")
 
     # 3 can_arm
     health = view.get("health") or {}
@@ -408,18 +510,25 @@ def evaluate(drone, view, caps, fence_drone, fence, traffic, manifest, attestati
 
     # 5 battery
     pct = (view.get("battery") or {}).get("percent")
+    # DroneOS's own launch rule from the release manifest, not a PX4 threshold (PX4 warns at BAT_LOW_THR etc.).
     add("battery", pct is not None and pct >= m.get("min_battery_percent", 0),
-        f"{pct}% (needs >= {m.get('min_battery_percent')}%)")
+        f"{pct}% (DroneOS launch minimum {m.get('min_battery_percent')}%)")
+    add("battery_reserve", *battery_reserve(view, caps, m.get("min_battery_percent", 0)))
 
     # 6 airspace
     t = traffic or {}
     feed = t.get("feed") or {}
     near = [c for c in (t.get("conflicts") or {}).get(drone, []) if c.get("tier") in ("caution", "warning")]
+    onboard_st = (t.get("onboard_status") or {}).get(drone)
     problems = []
     if m.get("require_adsb_feed") and not feed.get("ok"):
-        problems.append(f"ADS-B feed not healthy ({feed.get('error') or 'stale'})")
+        age = feed.get("age_s")
+        problems.append(f"ADS-B feed not healthy ({feed.get('error') or 'stale'}; "
+                        f"{'no data yet' if age is None else f'data {age:g} s old'}, refreshing)")
     elif m.get("require_adsb_feed") and (feed.get("age_s") is None or feed["age_s"] > AIRSPACE_MAX_AGE_S):
         problems.append(f"ADS-B data {feed.get('age_s')} s old (needs <= {AIRSPACE_MAX_AGE_S:g} s)")
+    if isinstance(onboard_st, dict) and onboard_st.get("fresh") and not onboard_st.get("surveillance_ok", True):
+        problems.append(f"onboard DAA: {onboard_st.get('surveillance_problem') or 'surveillance unhealthy'}")
     if near:
         problems.append("traffic: " + ", ".join(f"{c.get('callsign') or c['icao']} {c['tier']} {c['range_m']:.0f} m" for c in near))
     add("airspace", not problems, "; ".join(problems) or
@@ -446,6 +555,18 @@ def evaluate(drone, view, caps, fence_drone, fence, traffic, manifest, attestati
     else:
         add("remote_id", False, f"no Remote ID: PX4 says {rid.get('error') or 'unknown'}, COM_ARM_ODID={odid}; "
                                 f"needs COM_ARM_ODID >= {need} with a healthy module, or an attested broadcast module")
+
+    # 11 onboard_checks
+    problems = onboard_check_problems(caps, landing)
+    add("onboard_checks", not problems, "; ".join(problems) or
+        "PATROL mode, DAA arming check and LZ_CHECK mode in force in PX4")
+
+    # 12 landing_check
+    problems, warnings = landing_check_problems(landing)
+    add("landing_check", not problems, "; ".join(problems + warnings) or
+        "landing pads loaded, object detector reporting: every Return looks at the pad before landing")
+    if warnings and not problems:
+        checks[-1]["warn"] = True
 
     return {"drone": drone, "ready": all(c["ok"] for c in checks), "checks": checks,
             "failing": [c["id"] for c in checks if not c["ok"]],

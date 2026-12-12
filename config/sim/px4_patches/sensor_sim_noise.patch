@@ -1,0 +1,61 @@
+diff --git a/src/modules/simulation/sensor_gps_sim/SensorGpsSim.cpp b/src/modules/simulation/sensor_gps_sim/SensorGpsSim.cpp
+index 5641706345..702958a4c6 100644
+--- a/src/modules/simulation/sensor_gps_sim/SensorGpsSim.cpp
++++ b/src/modules/simulation/sensor_gps_sim/SensorGpsSim.cpp
+@@ -114,11 +114,21 @@ void SensorGpsSim::Run()
+ 		vehicle_global_position_s gpos{};
+ 		_vehicle_global_position_sub.copy(&gpos);
+
+-		double latitude = gpos.lat + math::degrees((double)generate_wgn() * 0.2 / CONSTANTS_RADIUS_OF_EARTH);
+-		double longitude = gpos.lon + math::degrees((double)generate_wgn() * 0.2 / CONSTANTS_RADIUS_OF_EARTH);
+-		double altitude = (double)(gpos.alt + (generate_wgn() * 0.5f));
+-
+-		Vector3f gps_vel = Vector3f{lpos.vx, lpos.vy, lpos.vz} + noiseGauss3f(0.06f, 0.077f, 0.158f);
++		// DroneOS: time-correlated (Gauss-Markov) error, PX4 v1.16's GZBridge::addGpsNoise (3b2d74b017), instead of
++		// fresh white noise per 8 Hz sample: a real receiver's error wanders slowly, while 0.5 m of new vertical noise
++		// every 125 ms reads as ~5 m/s of movement and tripped EKF2's at-rest drift checks (gps_checks.cpp:158-196).
++		_pos_noise(0) = 0.95f * _pos_noise(0) + 0.01f * generate_wgn() * 0.8f - 0.02f * _pos_noise(0);
++		_pos_noise(1) = 0.95f * _pos_noise(1) + 0.01f * generate_wgn() * 0.8f - 0.02f * _pos_noise(1);
++		_pos_noise(2) = 0.95f * _pos_noise(2) + 0.01f * generate_wgn() * 0.8f * 1.5f - 0.02f * _pos_noise(2);
++		_vel_noise(0) = 0.85f * _vel_noise(0) + 0.2f * generate_wgn() * 0.05f;
++		_vel_noise(1) = 0.85f * _vel_noise(1) + 0.2f * generate_wgn() * 0.05f;
++		_vel_noise(2) = 0.85f * _vel_noise(2) + 0.2f * generate_wgn() * 0.05f * 1.2f;
++
++		double latitude = gpos.lat + math::degrees((double)_pos_noise(0) / CONSTANTS_RADIUS_OF_EARTH);
++		double longitude = gpos.lon + math::degrees((double)_pos_noise(1) / CONSTANTS_RADIUS_OF_EARTH);
++		double altitude = (double)gpos.alt + (double)_pos_noise(2);
++
++		Vector3f gps_vel = Vector3f{lpos.vx, lpos.vy, lpos.vz} + _vel_noise;
+
+ 		// device id
+ 		device::Device::DeviceId device_id;
+diff --git a/src/modules/simulation/sensor_gps_sim/SensorGpsSim.hpp b/src/modules/simulation/sensor_gps_sim/SensorGpsSim.hpp
+index fac4e5201e..968df60827 100644
+--- a/src/modules/simulation/sensor_gps_sim/SensorGpsSim.hpp
++++ b/src/modules/simulation/sensor_gps_sim/SensorGpsSim.hpp
+@@ -80,6 +80,10 @@ private:
+
+ 	uORB::PublicationMulti<sensor_gps_s> _sensor_gps_pub{ORB_ID(sensor_gps)};
+
++	// DroneOS: Gauss-Markov GNSS error state (N, E, D), see Run()
++	matrix::Vector3f _pos_noise{};
++	matrix::Vector3f _vel_noise{};
++
+ 	perf_counter_t _loop_perf{perf_alloc(PC_ELAPSED, MODULE_NAME": cycle")};
+
+ 	DEFINE_PARAMETERS(
+diff --git a/src/modules/simulation/sensor_mag_sim/SensorMagSim.cpp b/src/modules/simulation/sensor_mag_sim/SensorMagSim.cpp
+index ff5e5e31aa..c00b43b2e8 100644
+--- a/src/modules/simulation/sensor_mag_sim/SensorMagSim.cpp
++++ b/src/modules/simulation/sensor_mag_sim/SensorMagSim.cpp
+@@ -130,7 +130,9 @@ void SensorMagSim::Run()
+ 		if (_vehicle_attitude_sub.update(&attitude)) {
+ 			Vector3f expected_field = Dcmf{Quatf{attitude.q}} .transpose() * _mag_earth_pred;
+
+-			expected_field += noiseGauss3f(0.02f, 0.02f, 0.03f);
++			// DroneOS: was 0.02/0.02/0.03 G, about 10x a real compass; single samples beyond 1.5x the EKF's
++			// expected spread tripped "Yaw estimate error" (estimatorCheck.cpp:265-279) on a parked vehicle.
++			expected_field += noiseGauss3f(0.005f, 0.005f, 0.005f);
+
+ 			_px4_mag.update(attitude.timestamp,
+ 					expected_field(0) + _sim_mag_offset_x.get(),

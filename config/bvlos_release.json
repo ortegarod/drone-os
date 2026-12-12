@@ -1,5 +1,5 @@
 {
-  "_comment": "BVLOS waiver frozen configuration. In BVLOS Mode, takeoff and job start are refused unless every check passes. Null version pins fail in BVLOS Mode: freeze the running release with POST /api/v1/bvlos/freeze (writes a runtime copy) or pin them here for a tagged release. RTL_MIN_DIST=10 must match PAD_RADIUS_M in fleet_api/geofence.py; RTL_CONE_ANG=45 pins PX4 v1.15.4's default half-cone angle (rtl_params.c). MPC_XY_VEL_MAX, MPC_ACC_HOR, MPC_JERK_AUTO, MPC_Z_VEL_MAX_UP, MPC_ACC_DOWN_MAX and GF_PREDICT are the inputs of the fence stopping margin; speeds may be lower, accelerations and jerk are exact. fence_margin holds JARUS SORA 2.5 Annex A defaults and worst-case overspeeds measured in the fence-stop drill.",
+  "_comment": "BVLOS waiver frozen configuration. In BVLOS Mode, takeoff and job start are refused unless every check passes. Null version pins fail in BVLOS Mode: freeze the running release with POST /api/v1/bvlos/freeze (writes a runtime copy) or pin them here for a tagged release. RTL_MIN_DIST=10 must match PAD_RADIUS_M in fleet_api/geofence.py; RTL_CONE_ANG=45 pins PX4 v1.15.4's default half-cone angle (rtl_params.c). RTL_DESCEND_ALT and RTL_LAND_DELAY make every Return pause above every pad, above the trees, for the onboard landing-spot check: the pre-flight gate also checks RTL_DESCEND_ALT live against the site's cruise floor (at least the floor, at most RTL_RETURN_ALT); RTL_LAND_DELAY=30 s is the fallback pause when the check can't run, so the battery reserve must cover two pauses. MPC_XY_VEL_MAX, MPC_ACC_HOR, MPC_JERK_AUTO, MPC_Z_VEL_MAX_UP, MPC_ACC_DOWN_MAX and GF_PREDICT are the inputs of the fence stopping margin; speeds may be lower, accelerations and jerk are exact. fence_margin holds JARUS SORA 2.5 Annex A defaults and worst-case overspeeds measured in the fence-stop drill. EKF2_BARO_NOISE pins PX4's default 3.5 m until X500 flight logs justify another value (see docs/content/docs/operations/bvlos-safety.mdx). UXRCE_DDS_PTCFG=1 keeps PX4's companion DDS participant localhost-only; CBRK_USB_CHK=0 keeps PX4's USB-attached arming refusal active. The companion MAVLink link itself (TELEM1) is checked live by its freshness, not by a pin. Battery thresholds (BAT_*), COM_FLT_TIME_MAX and the RC parameters (COM_RC_IN_MODE, NAV_RCL_ACT) are not pinned: DroneOS reads them live from PX4.",
   "release": "bvlos-dev",
   "px4_firmware_version": "1.15.4",
   "git_sha": null,
@@ -21,9 +21,14 @@
     },
     "RTL_MIN_DIST": 10,
     "RTL_CONE_ANG": 45,
+    "RTL_DESCEND_ALT": {
+      "min": 10,
+      "max": 45
+    },
+    "RTL_LAND_DELAY": 30,
     "EKF2_HGT_REF": 1,
     "EKF2_BARO_CTRL": 1,
-    "EKF2_BARO_NOISE": 15,
+    "EKF2_BARO_NOISE": 3.5,
     "EKF2_NOAID_TOUT": 5000000,
     "COM_ARM_WO_GPS": 0,
     "COM_POSCTL_NAVL": 1,
@@ -40,7 +45,13 @@
     },
     "MPC_ACC_DOWN_MAX": 3,
     "GF_PREDICT": 0,
-    "NAV_TRAFF_AVOID": 2
+    "NAV_TRAFF_AVOID": 1,
+    "NAV_TRAFF_A_HOR": 610,
+    "NAV_TRAFF_A_VER": 76,
+    "NAV_TRAFF_COLL_T": 45,
+    "SENS_BARO_QNH": 1013.25,
+    "UXRCE_DDS_PTCFG": 1,
+    "CBRK_USB_CHK": 0
   },
   "fence_margin": {
     "reaction_time_s": 1.0,
