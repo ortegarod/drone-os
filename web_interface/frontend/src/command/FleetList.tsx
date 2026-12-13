@@ -28,6 +28,7 @@ function motion(d?: FleetDrone) {
 
 function doing(d: FleetDrone | undefined, p: PatrolStatus | null | undefined, job?: Job | null): string {
   if (!d || !d.online) return 'No telemetry';
+  if (d.stale) return `No PX4 data: ${d.stale_reason || 'PX4 data stale'}`;
   if (d.failsafe) return `PX4 failsafe: ${(d.failsafe_reasons || []).map(reasonText).join(', ') || 'active'}`;
   const home = homeOf(d);
   const here = d.gps.lat != null && d.gps.lon != null ? { lat: d.gps.lat, lon: d.gps.lon } : null;

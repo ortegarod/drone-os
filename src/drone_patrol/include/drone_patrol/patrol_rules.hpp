@@ -9,8 +9,9 @@
 
 namespace drone_patrol {
 
-// PX4's land detector input (estimator_status_flags.cs_in_air) counts as stale after this long; same rule as
-// drone_core's DroneState::LANDED_STATE_STALE_NS (EKF2 publishes the flags at >= 1 Hz).
+// PX4's land detector input (vehicle_land_detected) counts as stale after this long; same rule as drone_core's
+// DroneState::LANDED_STATE_STALE_NS (PX4 publishes it on every change and at least once a second,
+// LandDetector.cpp:144-170).
 constexpr double kLandedStaleS = 3.0;
 
 // TrafficStatus (published at 4 Hz by traffic_bridge) counts as stale after 1.5 s.
@@ -106,9 +107,9 @@ inline std::string daa_arming_failure(
 }
 
 // After the last leg the executor hands the drone to PX4 Return. The onboard landing-spot check takes over during
-// Return's pause above the pad (a mode switch, so the executor's rtl() step ends "Deactivated"), and on PX4 v1.15.4
-// an RTL that lands never reports completion (rtl_direct.cpp:103, :306): both end the step with Deactivated. The
-// patrol itself is complete then; only an RTL that PX4 refused is not.
+// Return's pause above the pad (a mode switch, so the executor's rtl() step ends "Deactivated"); an RTL that lands
+// without it reports Success on PX4 v1.18 (rtl_direct.cpp:121; v1.15.4 never reported it and the step ended
+// Deactivated at disarm). The patrol itself is complete then; only an RTL that PX4 refused is not.
 inline bool final_return_completes_patrol(bool success, bool deactivated) {return success || deactivated;}
 
 constexpr const char * kReturnHandedOver = "landing handed to the landing-spot check";

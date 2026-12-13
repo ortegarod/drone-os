@@ -316,6 +316,8 @@ struct CompanionData {
     double onboard_disk_free_mb = -1.0;
     bool has_sdlog_mode = false;
     int px4_sdlog_mode = 0;
+    bool has_sdlog_backend = false;
+    int px4_sdlog_backend = 0;   // SDLOG_BACKEND bitmask; bit 0 = SD card (PX4 v1.18 logger/module.yaml)
     int com_arm_odid = 0;
     bool odid_mav_fresh = false;
     bool odid_mav_status_ok = true;
@@ -405,6 +407,15 @@ inline CompanionParseStatus parse_companion_json(
             return CompanionParseStatus::REJECTED;
         }
         has_sdlog = true;
+    }
+    bool has_backend = false;
+    int sdlog_backend = 0;
+    if (doc["px4_sdlog_backend"] && !is_yaml_null(doc["px4_sdlog_backend"])) {
+        if (!parse_finite_int_node(doc["px4_sdlog_backend"], sdlog_backend)) {
+            reject_reason = "non-finite or invalid numeric field 'px4_sdlog_backend'";
+            return CompanionParseStatus::REJECTED;
+        }
+        has_backend = true;
     }
 
     if (doc["px4_link_age_s"] && !is_yaml_null(doc["px4_link_age_s"])) {
@@ -506,6 +517,12 @@ inline CompanionParseStatus parse_companion_json(
         next.has_sdlog_mode = true;
     } else if (doc["px4_sdlog_mode"] && is_yaml_null(doc["px4_sdlog_mode"])) {
         next.has_sdlog_mode = false;
+    }
+    if (has_backend) {
+        next.px4_sdlog_backend = sdlog_backend;
+        next.has_sdlog_backend = true;
+    } else if (doc["px4_sdlog_backend"] && is_yaml_null(doc["px4_sdlog_backend"])) {
+        next.has_sdlog_backend = false;
     }
     if (has_com_arm_odid) {
         next.com_arm_odid = com_arm_odid;
@@ -626,8 +643,10 @@ inline CompanionVerdict evaluate_companion(
         v.onboard_logger_reason = "onboard logger status stale (" + std::to_string(l_age) + " s)";
     } else if (!cs.onboard_logger_ok) {
         v.onboard_logger_ok = false;
-        if (cs.has_sdlog_mode && cs.px4_sdlog_mode < 0) {
-            v.onboard_logger_reason = "PX4 onboard logger disabled (SDLOG_MODE < 0)";
+        // PX4 v1.18 disables the logger with SDLOG_BACKEND = 0 (no SD card bit); SDLOG_MODE -1 is migrated to it
+        // (logger/module.yaml, param_translation.cpp:154-165)
+        if (cs.has_sdlog_backend && (cs.px4_sdlog_backend & 1) == 0) {
+            v.onboard_logger_reason = "PX4 onboard logger disabled (SDLOG_BACKEND without the SD card bit)";
         } else {
             v.onboard_logger_reason = "onboard logger reported not ready";
         }
@@ -865,6 +884,7 @@ inline bool parse_geofence_floor_json(const std::string& raw_in, bool& floor_kno
 struct TrafficDecisionInput {
     bool armed = false;
     bool airborne = false;                  // landing_state == LandingState::AIRBORNE
+    std::string landed_state_unknown;       // why the landed state is UNKNOWN (PX4 data stale...), "" when known
     uint8_t raw_nav_state = 255;
     bool px4_failsafe = false;
     std::vector<std::string> failsafe_reasons;
@@ -934,7 +954,7 @@ inline std::vector<std::pair<std::string, std::string>> onboard_nodes_lost(bool 
     return out;
 }
 
-// The onboard DAA arming check (drone_patrol) as a surveillance problem: "" while it is in force. PX4 v1.15.4 drops
+// The onboard DAA arming check (drone_patrol) as a surveillance problem: "" while it is in force. PX4 v1.18 drops
 // it silently when drone_patrol stops answering (drone_patrol/registration_watch.hpp): either drone_patrol's fresh
 // heartbeat says so, or drone_patrol itself has gone quiet (patrol_age_s > ONBOARD_NODE_STALE_S), which takes the
 // check with it.
@@ -957,6 +977,17 @@ inline TrafficDecision choose_traffic_action(const TrafficDecisionInput& in) {
 
     TrafficDecision out;
     if (!in.has_warning && !in.surveillance_lost) {
+        return out;
+    }
+
+    // 0. PX4 landed state unknown (e.g. PX4 data stale): not "on the ground", and nothing to command against.
+    if (!in.landed_state_unknown.empty()) {
+        if (in.has_warning) {
+            out.valid = true;
+            out.action = TA::ACTION_NONE;
+            out.phase = TA::PHASE_ALERT_ONLY;
+            out.reason = in.landed_state_unknown + "; no manoeuvre sent";
+        }
         return out;
     }
 
@@ -1083,11 +1114,11 @@ inline TrafficDecision choose_traffic_action(const TrafficDecisionInput& in) {
     return out;
 }
 
-// The built-in modes PX4 v1.15.4 won't arm in: mode_req_prevent_arming (commander/ModeUtil/mode_requirements.cpp:
-// 114 RTL, 124 Descend, 127 Termination, 150 Land, 157 Follow, 165 Precland, 172 Orbit), failed by
-// ModeChecks::checkArmingRequirement (HealthAndArmingChecks/checks/modeCheck.cpp:178-189, "Mode not suitable for
-// arming"), so pre_flight_checks_pass = canArm(nav_state) stays false there (Commander.cpp:1834) and an arm request
-// is denied (Commander.cpp:597-604). A disarmed vehicle stays in the mode until another one is selected.
+// The built-in modes PX4 v1.18 won't arm in: mode_req_prevent_arming (commander/ModeUtil/mode_requirements.cpp:
+// 148 RTL, 157 Descend, 160 Termination, 187 Land, 194 Follow, 202 Precland, 209 Orbit), failed by
+// ModeChecks::checkArmingRequirement (HealthAndArmingChecks/checks/modeCheck.cpp, "Mode not suitable for
+// arming"), so pre_flight_checks_pass = canArm(nav_state) stays false there (Commander.cpp:2059) and an arm request
+// is denied (Commander.cpp:717-724). A disarmed vehicle stays in the mode until another one is selected.
 inline bool px4_mode_prevents_arming(uint8_t nav_state) {
     using VS = px4_msgs::msg::VehicleStatus;
     switch (nav_state) {

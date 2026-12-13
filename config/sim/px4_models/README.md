@@ -1,14 +1,17 @@
 # PX4 sim model overrides
 
-PX4 v1.15.4 `Tools/simulation/gz/models/` lives in the PX4-Autopilot tree (gz submodule), outside this repo.
+PX4 v1.18.0 `Tools/simulation/gz/models/` lives in the PX4-Autopilot tree (gz submodule), outside this repo.
 Copies of the models we change are kept here.
 
 - `x500_mono_cam/model.sdf`: camera pitched **45 deg down** (SDF pose pitch 0.785398 rad, nose-down in FLU) at
   .12 .03 .242 from base_link, both in the `mono_cam` include pose and the `CameraJoint` pose.
   Camera (from `mono_cam/model.sdf`): HFOV 1.74 rad = 99.7 deg, 640x480, update_rate 15 Hz (VFOV ~83.9 deg).
-  `x500_mono_cam.patch` is the diff against stock PX4.
+  `x500_mono_cam.patch` is the diff against stock PX4 v1.18.0's gz models (applies with `git -C
+  ~/PX4-Autopilot-1.18/Tools/simulation/gz apply`); nothing applies it automatically. The sim's default model is
+  `config/sim/models/x500_mono_cam_hd` (run.sh points `PX4_GZ_MODELS` there), which includes our own `mono_cam_hd`
+  (sensor `imager`, 1280x960); PX4 v1.18's stock `mono_cam` renamed its sensor to `camera` (1280x960, 30 Hz).
 
-Install: `cp config/sim/px4_models/x500_mono_cam/model.sdf ~/PX4-Autopilot/Tools/simulation/gz/models/x500_mono_cam/`
+Install: `cp config/sim/px4_models/x500_mono_cam/model.sdf ~/PX4-Autopilot-1.18/Tools/simulation/gz/models/x500_mono_cam/`
 then restart the sim (`~/sim/sim_up.sh`); the PATROL nodes must be restarted after PX4 restarts.
 
 ## drone1 HD camera (1280x960)
@@ -19,7 +22,7 @@ then restart the sim (`~/sim/sim_up.sh`); the PATROL nodes must be restarted aft
   (`PX4_SIM_MODEL=gz_x500_mono_cam_hd`, `PX4_SYS_AUTOSTART=4010` keeps the gz_x500_mono_cam airframe). PX4 spawns
   `<model>/model.sdf` named `<model>_<instance>` (GZBridge.cpp:75, px4-rc.simulator:117), so drone1 is `x500_mono_cam_hd_0`.
 - `../systemd/ros-gz-bridge.service`: drone1 camera bridged from `/world/baylands/model/x500_mono_cam_hd_0/...` to `/drone1/camera`.
-- Install: copy both model dirs into `~/PX4-Autopilot/Tools/simulation/gz/models/`, the two systemd files into place,
+- Install: nothing to copy since PX4 v1.18 (run.sh sets `PX4_GZ_MODELS` to `config/sim/models`); before, both model dirs were copied into `~/PX4-Autopilot/Tools/simulation/gz/models/`, the two systemd files into place,
   `systemctl --user daemon-reload`, `~/sim/sim_up.sh`. Revert: remove the drop-in, restore the bridge unit, sim_up.
 - Measured: RTF 0.952 (30 s) vs 0.973 before; /drone1/camera 10.7 Hz (12.5 before). web_video_server scales on request
   (`width=640&height=480` -> 640x480, 54 KB), so the VPS stream bandwidth is unchanged.

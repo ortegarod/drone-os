@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Verify that vendored src/px4_msgs top-level .msg and .srv files match the
-# PX4 tag declared in config/bvlos_release.json byte-for-byte, and run
+# Verify that vendored src/px4_msgs .msg and .srv files match the PX4 tag
+# declared in config/bvlos_release.json byte-for-byte, and run
 # px4-ros2-interface-lib's message compatibility check against that PX4 tree.
+# Since PX4 v1.16 the current version of each versioned message lives in
+# msg/versioned/ (srv/versioned/); px4_msgs ships them flat in msg/ (srv/), so
+# both PX4 directories are compared against the one px4_msgs directory. The
+# message history in msg/px4_msgs_old/ is only for PX4's translation node,
+# which DroneOS doesn't run, and is not vendored.
 set -euo pipefail
 
 if [ "$#" -ne 0 ]; then
@@ -48,7 +53,7 @@ else
 fi
 
 if ! compgen -G "$PX4_SRC/msg/*.msg" > /dev/null; then
-  echo "ERROR: No top-level .msg files found in $PX4_SRC/msg." >&2
+  echo "ERROR: No .msg files found in $PX4_SRC/msg." >&2
   exit 2
 fi
 
@@ -58,22 +63,32 @@ compare_top_level() {
   local subdir="$1"
   local ext="$2"
   local left_dir="src/px4_msgs/$subdir"
-  local right_dir="$PX4_SRC/$subdir"
   local names_file="$TMP_WORK_DIR/${subdir}.names"
   : > "$names_file"
 
   if [ -d "$left_dir" ]; then
     find "$left_dir" -maxdepth 1 -type f -name "*.${ext}" -printf '%f\n' >> "$names_file"
   fi
-  if [ -d "$right_dir" ]; then
-    find "$right_dir" -maxdepth 1 -type f -name "*.${ext}" -printf '%f\n' >> "$names_file"
-  fi
+  local right_dir
+  for right_dir in "$PX4_SRC/$subdir" "$PX4_SRC/$subdir/versioned"; do
+    if [ -d "$right_dir" ]; then
+      find "$right_dir" -maxdepth 1 -type f -name "*.${ext}" -printf '%f\n' >> "$names_file"
+    fi
+  done
 
   local base
   while IFS= read -r base; do
     [ -n "$base" ] || continue
     local left_file="$left_dir/$base"
-    local right_file="$right_dir/$base"
+    local right_file="$PX4_SRC/$subdir/$base"
+    if [ -f "$PX4_SRC/$subdir/versioned/$base" ]; then
+      if [ -f "$right_file" ]; then
+        echo "AMBIGUOUS in PX4 ($PX4_TAG): $subdir/$base and $subdir/versioned/$base"
+        rc=1
+        continue
+      fi
+      right_file="$PX4_SRC/$subdir/versioned/$base"
+    fi
     if [ ! -f "$left_file" ]; then
       echo "ONLY in PX4 ($PX4_TAG): $subdir/$base"
       rc=1
@@ -91,9 +106,9 @@ compare_top_level "msg" "msg"
 compare_top_level "srv" "srv"
 
 if [ "$rc" -eq 0 ]; then
-  echo "OK: src/px4_msgs top-level .msg and .srv files match PX4 $PX4_TAG."
+  echo "OK: src/px4_msgs .msg and .srv files match PX4 $PX4_TAG (msg/, msg/versioned/, srv/, srv/versioned/)."
 else
-  echo "FAILED: src/px4_msgs top-level .msg/.srv files differ from PX4 $PX4_TAG."
+  echo "FAILED: src/px4_msgs .msg/.srv files differ from PX4 $PX4_TAG."
 fi
 
 COMPAT_SCRIPT="src/px4-ros2-interface-lib/scripts/check-message-compatibility.py"

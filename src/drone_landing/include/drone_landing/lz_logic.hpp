@@ -3,7 +3,7 @@
 // (src/landing_node.cpp) feeds it PX4 state and the onboard assessments; test/test_lz_logic.cpp covers it.
 //
 // Frame: north/east in metres from PX4 Home, heights ("up") in metres above Home ground. A pad's "ground" is its
-// ground height relative to Home (rally alt_m, as PX4 RTL uses it: navigator/rtl.cpp:504-510 on v1.15.4).
+// ground height relative to Home (rally alt_m, as PX4 RTL uses it: navigator/rtl.cpp:574-583 on v1.18).
 #pragma once
 
 #include <algorithm>
@@ -18,7 +18,7 @@
 
 namespace drone_landing {
 
-// PX4 v1.15.4 vehicle_status.nav_state values used here (msg/VehicleStatus.msg).
+// PX4 v1.18 vehicle_status.nav_state values used here (msg/versioned/VehicleStatus.msg, unchanged since v1.15).
 constexpr uint8_t kNavAutoLoiter = 4;
 constexpr uint8_t kNavAutoRtl = 5;
 constexpr uint8_t kNavAutoLand = 18;
@@ -131,23 +131,6 @@ inline double wrapPi(double a)   // [-pi, pi), as PX4's matrix::wrap_pi
   return (w < 0.0 ? w + 2.0 * kPi : w) - kPi;
 }
 
-// The heading to send PX4 now so that it ends up at `target` (rad from north) from `current`.
-// PX4 v1.15 smooths a goto heading as a "velocity" limited to [-pi, pi) along the shortest turn
-// (HeadingSmoothing.cpp:38-57, VelocitySmoothing.cpp:165). A turn that would pass south (-pi) going west to east
-// stops there for good: after a look south at one pad, the drone never turned to face the next pad and the camera
-// looked away from it the whole time (SITL). Such a turn is sent the other way round, a quarter turn at a time.
-inline double px4ReachableHeading(double current, double target)
-{
-  constexpr double kSouthBandRad = 1.0 * kPi / 180.0;
-  const double t = wrapPi(target);
-  if (!std::isfinite(current)) {return t;}
-  double c = wrapPi(current);
-  if (c > kPi - kSouthBandRad) {c = -kPi;}   // PX4 holds -pi while the vehicle reports about +pi
-  const double d = wrapPi(t - c);           // PX4's shortest turn
-  if (c + d >= -kPi || std::fabs(wrapPi(t - kPi)) <= kSouthBandRad) {return t;}
-  return wrapPi(c + kPi / 2.0);
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Watcher: PX4 RTL pausing above a pad (rtl_direct.cpp LOITER_HOLD for RTL_LAND_DELAY at RTL_DESCEND_ALT above the
 // destination). Triggers on nav_state AUTO_RTL plus position, never on the failsafe flag: a datalink-loss RTL has
@@ -163,7 +146,7 @@ struct VehicleSample
   NE pos;
   double up{0.0};           // m above Home
   double vz{0.0};           // m/s, NED (down positive)
-  std::optional<bool> in_air;   // PX4 land detector (estimator_status_flags.cs_in_air) when fresh
+  std::optional<bool> in_air;   // PX4 land detector (!vehicle_land_detected.landed) when fresh
 };
 
 class Watcher

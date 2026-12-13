@@ -21,10 +21,10 @@ def test_target_in_view():
 
 
 def test_attitude_and_position_health():
-    s = {"roll_deg": 3.14159, "pitch_deg": None, "position_trusted": False, "estimator_warnings": ["gps_glitch"]}
+    s = {"roll_deg": 3.14159, "pitch_deg": None, "position_trusted": False, "estimator_warnings": ["gps_fault"]}
     v = fleetmod.summarize("d", s, True)
     assert v["attitude"] == {"roll": 3.1, "pitch": None}
-    assert v["position_health"] == {"trusted": False, "warnings": ["gps_glitch"]}
+    assert v["position_health"] == {"trusted": False, "warnings": ["gps_fault"]}
     assert fleetmod.summarize("d", {}, True)["position_health"] == {"trusted": None, "warnings": []}
 
 

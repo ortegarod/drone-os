@@ -1,4 +1,6 @@
-# PX4 parameters for the X500 v2 (Pixhawk 6C) companion links, PX4 v1.15.4.
+# PX4 parameters for the X500 v2 (Pixhawk 6C) companion links, stock PX4 v1.18.0 (release asset
+# px4_fmu-v6c_default.px4). All names and values below are unchanged from v1.15.4 (src/modules/mavlink/module.yaml,
+# src/modules/uxrce_dds_client/module.yaml, Tools/serial/generate_config.py port ids TEL1 101 / TEL2 102 / TEL3 103).
 # QGroundControl parameter file: Vehicle Setup > Parameters > Tools > Load from file,
 # then reboot the flight controller. Load it over USB on the bench; USB is not used in flight.
 #

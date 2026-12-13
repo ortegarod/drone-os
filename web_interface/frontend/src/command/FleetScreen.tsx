@@ -167,8 +167,11 @@ const FleetScreen: React.FC<FleetScreenProps> = ({
   // Health rows for F6 inspector (honoring ST1 3s stale rule + "—" placeholders)
   const healthRows = useMemo(() => {
     if (!d) return [];
-    const stale = !!fr?.isStale;
-    const staleVal = <span className="mono">{fr?.staleText || '— STALE'}</span>;
+    // stale telemetry, or the fleet API says this status is not current (offline, or no PX4 data on the drone)
+    const stale = !!fr?.isStale || !!d.stale;
+    const staleVal = (
+      <span className="mono">{fr?.isStale ? fr?.staleText || '— STALE' : d.stale ? (d.online ? '— NO PX4 DATA' : '— OFFLINE') : '— STALE'}</span>
+    );
 
     // 1. Battery
     const pct = d.battery.percent;
@@ -208,7 +211,7 @@ const FleetScreen: React.FC<FleetScreenProps> = ({
       staleVal
     ) : d.gps.valid ? (
       <>
-        <span className="mono">{d.gps.fix || '3D'}</span> fix · <span className="mono">{d.gps.satellites ?? '—'}</span> sats
+        <span className="mono">{d.gps.fix || '—'}</span> fix · <span className="mono">{d.gps.satellites ?? '—'}</span> sats
       </>
     ) : (
       'No GPS fix'

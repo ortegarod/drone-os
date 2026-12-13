@@ -25,7 +25,7 @@ class FakeFleet:
         st = {"home_valid": True, "home_x": 0.0, "home_y": 0.0, "home_z": 0.0, **self.states[name]}
         if st["home_valid"] and isinstance(st.get("local_z"), (int, float)):
             st["height_above_home"] = st["home_z"] - st["local_z"]
-        return st, True, {"valid": bool(st["home_valid"])}
+        return st, True, {"valid": bool(st["home_valid"]), "lat": st.get("home_lat"), "lon": st.get("home_lon")}
 
     def mission_status(self, name):
         return dict(self.status)

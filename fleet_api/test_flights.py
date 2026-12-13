@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import logging
 import os
 
 os.environ["FLEET_API_NO_AUTOSTART"] = "1"
@@ -141,7 +142,7 @@ def test_ros_fleet_on_caps_keeps_px4_firmware_remote_id_and_logger_health():
     rf._on_caps("drone1", {"data": json.dumps({
         "drone": "drone1",
         "drone_core_git_sha": "3e9825784c02",
-        "px4_firmware_version": "1.15.4",
+        "px4_firmware_version": "1.18.0",
         "px4_git_sha": "99c40407ff",
         "remote_id": {"status_ok": False, "error": "Open Drone ID system missing", "com_arm_odid": 0},
         "onboard_logger_ok": True,
@@ -151,7 +152,7 @@ def test_ros_fleet_on_caps_keeps_px4_firmware_remote_id_and_logger_health():
         "px4_params": {"COM_ARM_ODID": 0, "NAV_TRAFF_A_VER": 500.0},
     })})
     caps = rf.capabilities("drone1")
-    assert caps["px4_firmware_version"] == "1.15.4"
+    assert caps["px4_firmware_version"] == "1.18.0"
     assert caps["px4_git_sha"] == "99c40407ff"
     assert caps["remote_id"] == {"status_ok": False, "error": "Open Drone ID system missing", "com_arm_odid": 0}
     assert caps["onboard_logger_ok"] is True
@@ -688,7 +689,7 @@ def test_faa_bundle_is_deterministic_and_checksummed(tmp_path):
                                                     "manifest": {"hash": "0123456789ab"}, "signature": "f" * 64}}]
     rep = flights.build_report(fid, "drone1", 100.0, 130.0, s, rec, version=ver)
     (tmp_path / f"{fid}.report.json").write_text(json.dumps(rep))
-    man = {"release": "frozen-abc1234", "px4_firmware_version": "1.15.4", "_comment": "x"}
+    man = {"release": "frozen-abc1234", "px4_firmware_version": "1.18.0", "_comment": "x"}
     a, b = flights.build_bundle(store, fid, man), flights.build_bundle(store, fid, man)
     assert a == b                                            # deterministic bytes
     z = zipfile.ZipFile(io.BytesIO(a))
@@ -1229,8 +1230,8 @@ def test_bundle_uses_flight_time_manifest_and_flags_changed_manifest(tmp_path):
     # 1. Flight-time manifest snapshotted in version -> bundle uses it over export-time manifest
     fid1 = "20261125-030000_drone1"
     (tmp_path / f"{fid1}.jsonl").write_text("".join(json.dumps(x) + "\n" for x in s))
-    flight_man = {"release": "frozen-1111111", "px4_firmware_version": "1.15.4", "px4_params": {"NAV_DLL_ACT": 2}}
-    export_man = {"release": "frozen-9999999", "px4_firmware_version": "1.15.4", "px4_params": {"NAV_DLL_ACT": 0}}
+    flight_man = {"release": "frozen-1111111", "px4_firmware_version": "1.18.0", "px4_params": {"NAV_DLL_ACT": 2}}
+    export_man = {"release": "frozen-9999999", "px4_firmware_version": "1.18.0", "px4_params": {"NAV_DLL_ACT": 0}}
     ver1 = {**_VER, "manifest": flight_man}
     rep1 = flights.build_report(fid1, "drone1", 100.0, 120.0, s, [], version=ver1)
     (tmp_path / f"{fid1}.report.json").write_text(json.dumps(rep1))
@@ -1303,7 +1304,7 @@ def test_bundle_includes_readable_local_ulog_else_notes_drone_storage(tmp_path):
     ver1 = {**_VER, "px4_ulog_file": str(ulog_path), "px4_ulog_sha256": ulog_sha, "px4_ulog_status": "ok"}
     rep1 = flights.build_report(fid1, "drone1", 1.0, 5.0, s, [], version=ver1)
     (store.dir / f"{fid1}.report.json").write_text(json.dumps(rep1))
-    z1 = zipfile.ZipFile(io.BytesIO(flights.build_bundle(store, fid1, {"release": "dev", "px4_firmware_version": "1.15.4", "px4_params": {"NAV_DLL_ACT": 2}})))
+    z1 = zipfile.ZipFile(io.BytesIO(flights.build_bundle(store, fid1, {"release": "dev", "px4_firmware_version": "1.18.0", "px4_params": {"NAV_DLL_ACT": 2}})))
     assert z1.read(f"{fid1}/05_39_47.ulg") == ulog_bytes
     sums1 = z1.read(f"{fid1}/SHA256SUMS.txt").decode()
     assert f"{ulog_sha}  05_39_47.ulg" in sums1
@@ -1316,7 +1317,7 @@ def test_bundle_includes_readable_local_ulog_else_notes_drone_storage(tmp_path):
             "px4_log_id": 7, "px4_log_mtime_utc": "2026-11-25T04:00:05Z"}
     rep2 = flights.build_report(fid2, "drone1", 1.0, 5.0, s, [], version=ver2)
     (store.dir / f"{fid2}.report.json").write_text(json.dumps(rep2))
-    z2 = zipfile.ZipFile(io.BytesIO(flights.build_bundle(store, fid2, {"release": "dev", "px4_firmware_version": "1.15.4", "px4_params": {"NAV_DLL_ACT": 2}})))
+    z2 = zipfile.ZipFile(io.BytesIO(flights.build_bundle(store, fid2, {"release": "dev", "px4_firmware_version": "1.18.0", "px4_params": {"NAV_DLL_ACT": 2}})))
     names2 = [n.split("/", 1)[1] for n in z2.namelist()]
     assert not any(n.endswith(".ulg") for n in names2)
     assert "PX4_ULOG.sha256" in names2
@@ -1397,7 +1398,7 @@ def test_pending_ulog_never_reports_ok_and_transitions_cleanly_to_ok(tmp_path):
     assert "65536" in warn_f["title"]
 
     # SUMMARY.md in bundle while pending clearly says log hash pending
-    z_p = zipfile.ZipFile(io.BytesIO(flights.build_bundle(store, fid, {"release": "dev", "px4_firmware_version": "1.15.4", "px4_params": {"NAV_DLL_ACT": 2}})))
+    z_p = zipfile.ZipFile(io.BytesIO(flights.build_bundle(store, fid, {"release": "dev", "px4_firmware_version": "1.18.0", "px4_params": {"NAV_DLL_ACT": 2}})))
     assert "log hash pending on the drone" in z_p.read(f"{fid}/SUMMARY.md").decode()
 
     # Metadata-only progress update triggers sync and updates px4_ulog_bytes
@@ -1485,7 +1486,7 @@ def test_latlon_rally_distance_and_mismatched_local_ulog_excluded(tmp_path):
     (store.dir / f"{fid}.jsonl").write_text("".join(json.dumps(x) + "\n" for x in s_gps))
     ver_tampered = {**_VER, "rally_points": ver_gps_rp["rally_points"], "px4_ulog_file": str(tampered_ulog), "px4_ulog_sha256": "ef" * 32, "px4_ulog_status": "ok"}
     (store.dir / f"{fid}.report.json").write_text(json.dumps(flights.build_report(fid, "drone1", 0.0, 40.0, s_gps, [], version=ver_tampered)))
-    z = zipfile.ZipFile(io.BytesIO(flights.build_bundle(store, fid, {"release": "dev", "px4_firmware_version": "1.15.4", "px4_params": {"NAV_DLL_ACT": 2}})))
+    z = zipfile.ZipFile(io.BytesIO(flights.build_bundle(store, fid, {"release": "dev", "px4_firmware_version": "1.18.0", "px4_params": {"NAV_DLL_ACT": 2}})))
     assert not any(n.endswith(".ulg") for n in z.namelist())
     brep = json.loads(z.read(f"{fid}/{fid}.report.json").decode())
     assert brep["verdict"] == "ANOMALY"
@@ -1637,7 +1638,7 @@ def test_px4_link_ok_follows_companion_mavlink_freshness(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(fleetmod.time, "monotonic", lambda: clock[0])
     rf = fleetmod.RosFleet("127.0.0.1", 9090)
-    rf._on_caps("drone1", {"data": json.dumps({"px4_firmware_version": "1.15.4", "px4_link_ok": True,
+    rf._on_caps("drone1", {"data": json.dumps({"px4_firmware_version": "1.18.0", "px4_link_ok": True,
                                                 "px4_link_age_s": None})})
     assert rf.capabilities("drone1")["px4_link_ok"] is True  # no companion status yet: drone_core's value
 
@@ -1788,10 +1789,10 @@ def test_estop_disarm_in_air_time_is_the_disarm_edge_even_when_the_latch_lags():
 
 
 def test_normal_landing_has_no_disarmed_in_air_finding():
-    s = [{**_row(0.0, 0.0, "AUTO_TAKEOFF", land="ON_GROUND"), "last_disarm_reason": "AUTO_DISARM_LAND"},
+    s = [{**_row(0.0, 0.0, "AUTO_TAKEOFF", land="ON_GROUND"), "last_disarm_reason": "LANDING"},
          _row(10.0, 10.0, "AUTO_LOITER"),
          {**_row(30.0, 0.0, "AUTO_LAND", land="LANDED", armed="DISARMED"), "disarmed_in_air": False,
-          "last_disarm_reason": "AUTO_DISARM_LAND"}]
+          "last_disarm_reason": "LANDING"}]
     rep = flights.build_report("dia_none_drone1", "drone1", 0.0, 30.0, s, [], version=_VER)
     assert not any(f.get("code") == "disarmed_in_air" for f in rep["findings"])
 
@@ -1808,7 +1809,7 @@ def _drift_rows(drift, vacc=1.78, cmd_peak=40.0):
 
 
 def test_amsl_drift_inside_gnss_height_noise_is_not_an_anomaly():
-    # sitl2 I 'below' drill: -1.80 m between arm and disarm with PX4 SITL's GNSS vacc 1.78 m (SensorGpsSim.cpp:138).
+    # sitl2 I 'below' drill: -1.80 m between arm and disarm with PX4 SITL's GNSS vacc 1.78 m (v1.18 GZBridge.cpp:714).
     evs = [{"command": "takeoff", "operator": "pilot1", "args": {"altitude": 40.0}}]
     rep = flights.build_report("drift_below_drone2", "drone2", 0.0, 120.0, _drift_rows(-1.80), evs, version=_VER)
     assert rep["altitude"]["amsl_drift_m"] == -1.8
@@ -1836,3 +1837,155 @@ def test_amsl_drift_beyond_gnss_height_noise_still_flagged():
         "drift_rtk_ok", "drone2", 0.0, 120.0, _drift_rows(-1.8, vacc=0.3), evs, version=_VER)["findings"])
     assert any("AMSL" in f["title"] for f in flights.build_report(
         "drift_rtk_bad", "drone2", 0.0, 120.0, _drift_rows(-2.5, vacc=0.3), evs, version=_VER)["findings"])
+
+
+def test_back_to_back_onboard_flights_settle_instead_of_restamping_each_other(tmp_path):
+    # Two flights 0.4 s apart: the second has no local record of its own, so its time match (5 s slack) found the
+    # first one's. Each sync pass then stamped the second flight's ulog digest over the first's report and the next
+    # pass stamped it back, every 5 s, for good (seen: ~100 re-stamps per flight in 10 min, one CPU core busy).
+    import threading
+    import fleet as fleetmod
+
+    store = flights.FlightStore(tmp_path)
+    t_a = 1797053368.7
+    rows_a = [_mk_stamped_row(t_a + i, 5.0 if 0 < i < 20 else 0.0) for i in range(21)]
+    rows_b = [_mk_stamped_row(t_a + 20.4 + i, 5.0 if 0 < i < 20 else 0.0) for i in range(21)]
+    fid_a, fid_b = "20261212-052928_drone3", "20261212-053048_drone3"
+
+    def entry(fid, rows, sha):
+        return {"id": fid, "start_time": rows[0]["t"], "end_time": rows[-1]["t"], "samples_count": len(rows),
+                "complete": True, "px4_ulog_file": None, "px4_ulog_sha256": sha, "px4_ulog_status": "ok"}
+
+    e_a, e_b = entry(fid_a, rows_a, "aa" * 32), entry(fid_b, rows_b, "bb" * 32)
+    store.sync_onboard_flight("drone3", e_a, onboard_samples=rows_a)     # the first flight, already synced
+
+    rf = fleetmod.RosFleet.__new__(fleetmod.RosFleet)
+    rf._lock = threading.Lock()
+    rf._stop = threading.Event()
+    rf._flight_store = store
+    rf._events_fn = lambda d, t0, t1: []
+    rf._flight_logs = {}
+    rf._caps = {"drone3": {}}
+    rf._fence_status = {}
+    rf._fence_pushed_hash = {}
+    rf._onboard_flights_index = {"drone3": [e_b, e_a]}
+    rf._needs_index_refresh = set()
+
+    class _DummyRos:
+        is_connected = True
+
+    rf._ros = _DummyRos()
+    fetched = []
+
+    def _fake_call(name, service, service_type, args=None):
+        fid = args["flight_id"]
+        fetched.append(fid)
+        rows, e = (rows_a, e_a) if fid == fid_a else (rows_b, e_b)
+        chunk = rows[int(args["offset"]):int(args["offset"]) + int(args["limit"])]
+        return {"success": True, "message": "ok", "metadata_json": json.dumps(e),
+                "samples_jsonl": [json.dumps(r) for r in chunk],
+                "has_more": int(args["offset"]) + len(chunk) < len(rows)}
+
+    rf.call = _fake_call
+    rf._sync_onboard_flights_once()
+    assert fetched == [fid_b]                                   # the second flight gets its own report
+    reports = {fid: (tmp_path / f"{fid}.report.json").read_text() for fid in (fid_a, fid_b)}
+    assert json.loads(reports[fid_a])["recording"]["px4_ulog_sha256"] == "aa" * 32
+    assert json.loads(reports[fid_b])["recording"]["px4_ulog_sha256"] == "bb" * 32
+    for _ in range(3):                                          # settled: later passes change nothing
+        rf._sync_onboard_flights_once()
+        assert fetched == [fid_b]
+        assert {fid: (tmp_path / f"{fid}.report.json").read_text() for fid in (fid_a, fid_b)} == reports
+
+
+def test_needs_onboard_sync_reuses_its_answer_until_the_flight_or_entry_changes(tmp_path, monkeypatch):
+    store = flights.FlightStore(tmp_path)
+    t0 = 1797053368.7
+    rows = [_mk_stamped_row(t0 + i, 5.0 if 0 < i < 20 else 0.0) for i in range(21)]
+    fid = "20261212-052928_drone3"
+    entry = {"id": fid, "start_time": rows[0]["t"], "end_time": rows[-1]["t"], "samples_count": len(rows),
+             "complete": True, "px4_ulog_file": None, "px4_ulog_sha256": "aa" * 32, "px4_ulog_status": "ok"}
+    store.sync_onboard_flight("drone3", entry, onboard_samples=rows)
+    reads = []
+    real = store.read_samples
+    monkeypatch.setattr(store, "read_samples", lambda f: reads.append(f) or real(f))
+    assert store.needs_onboard_sync("drone3", entry) == (False, False, fid)
+    assert store.needs_onboard_sync("drone3", dict(entry)) == (False, False, fid)
+    assert len(reads) == 1                                      # the second ask parsed nothing
+    assert store.needs_onboard_sync("drone3", {**entry, "px4_ulog_sha256": "bb" * 32}) == (False, True, fid)
+    with (tmp_path / f"{fid}.jsonl").open("a") as fp:          # the flight's own samples changed
+        fp.write(json.dumps(_mk_stamped_row(t0 + 21, 0.0)) + "\n")
+    n = len(reads)
+    store.needs_onboard_sync("drone3", entry)
+    assert len(reads) == n + 1
+    (tmp_path / f"{fid}.report.json").unlink()                 # the report is gone: asks again, needs a sync
+    assert store.needs_onboard_sync("drone3", entry) == (True, False, fid)
+
+
+def test_needs_onboard_sync_time_match_is_asked_again_when_a_flight_is_added(tmp_path):
+    store = flights.FlightStore(tmp_path)
+    t0 = 1797053368.7
+    rows = [_mk_stamped_row(t0 + i, 5.0 if 0 < i < 20 else 0.0) for i in range(21)]
+    entry = {"id": "20261212-052929_drone3", "start_time": rows[0]["t"], "end_time": rows[-1]["t"],
+             "samples_count": len(rows), "complete": True, "px4_ulog_status": "ok"}
+    assert store.needs_onboard_sync("drone3", entry) == (True, False, "20261212-052929_drone3")   # nothing local
+    ground = {**entry, "id": "20261212-052928_drone3"}            # the ground's record, 1 s off, arrives
+    store.sync_onboard_flight("drone3", ground, onboard_samples=rows)
+    assert store.needs_onboard_sync("drone3", entry) == (False, False, "20261212-052928_drone3")
+
+
+def test_ulog_download_progress_updates_the_report_in_place_and_is_not_logged_as_stamped(tmp_path, caplog):
+    # While PX4's log downloads, the spooler moves px4_ulog_bytes about once a second. Each move used to re-read
+    # every sample, rebuild the report and log "ulog digest stamped: <id> (None)" though nothing was stamped.
+    import threading
+    import fleet as fleetmod
+
+    store = flights.FlightStore(tmp_path / "progress_flights")
+    fid = "20261210-090000_drone1"
+    base_t = 1795703600.0
+    rows = [
+        _mk_stamped_row(base_t, 0.0, nav="AUTO_TAKEOFF"),
+        _mk_stamped_row(base_t + 10.0, 20.0, nav="AUTO_LOITER"),
+        _mk_stamped_row(base_t + 20.0, 0.0, nav="AUTO_LAND", armed="DISARMED"),
+    ]
+    (store.dir / f"{fid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    entry = {"id": fid, "start_time": base_t, "end_time": base_t + 20.0, "samples_count": len(rows), "complete": True,
+             "px4_ulog_file": None, "px4_ulog_sha256": None, "px4_ulog_bytes": 65536, "px4_ulog_status": "pending",
+             "px4_log_id": 4, "px4_log_mtime_utc": "2026-12-10T09:00:21Z"}
+    store.sync_onboard_flight("drone1", entry, onboard_samples=rows, version=dict(_VER))
+    store.needs_onboard_sync("drone1", entry)                             # the sample count is cached from here on
+
+    rf = fleetmod.RosFleet.__new__(fleetmod.RosFleet)
+    rf._lock, rf._stop, rf._flight_store = threading.Lock(), threading.Event(), store
+    rf._events_fn, rf._flight_logs, rf._needs_index_refresh = (lambda d, t0, t1: []), {}, set()
+    rf._ros = type("R", (), {"is_connected": True})()
+    rf.call = lambda *a, **k: (_ for _ in ()).throw(AssertionError("no sample fetch for a progress update"))
+
+    reads = []
+    real_read = store.read_samples
+    store.read_samples = lambda i: reads.append(i) or real_read(i)
+    caplog.set_level(logging.DEBUG, logger=fleetmod.log.name)
+    prog = {**entry, "px4_ulog_bytes": 131072, "px4_ulog_download_s": 2.5, "px4_ulog_rate_Bps": 26214.4}
+    rf._onboard_flights_index = {"drone1": [prog]}
+    rf._sync_onboard_flights_once()
+    assert reads == []                                                    # the samples weren't read again
+    assert not [r for r in caplog.records if "stamped" in r.getMessage()]
+    assert [r.levelno for r in caplog.records if "ulog download" in r.getMessage()] == [logging.DEBUG]
+    rep = store.get_report(fid)
+    store.read_samples = real_read
+    full = flights.build_report(fid, "drone1", rep["start_time"], rep["end_time"], rows, rep.get("events") or [],
+                                version=rep["version"], recording=rep["recording"])
+    assert rep["recording"]["px4_ulog_bytes"] == 131072 and rep["recording"]["px4_ulog_rate_Bps"] == 26214.4
+    assert rep["findings"] == full["findings"] and rep["headline"] == full["headline"]
+    assert "131072 B downloaded" in next(f["title"] for f in rep["findings"] if f["code"] == "px4_ulog_status_warning")
+    assert rep["recording"] == full["recording"] and rep["verdict"] == full["verdict"]
+
+    # The finished log is stamped and logged as stamped, through the full rebuild.
+    caplog.clear()
+    done = {**prog, "px4_ulog_bytes": 262144, "px4_ulog_size": 262144, "px4_ulog_status": "ok",
+            "px4_ulog_sha256": "ab" * 32}
+    rf._onboard_flights_index = {"drone1": [done]}
+    rf._sync_onboard_flights_once()
+    assert [r.getMessage() for r in caplog.records if "stamped" in r.getMessage()] == \
+        [f"onboard flight ulog digest stamped: {fid} ({'ab' * 32})"]
+    assert not any(f["code"] == "px4_ulog_status_warning" for f in store.get_report(fid)["findings"])

@@ -3,6 +3,7 @@
 # TARGETS lines: spawn NAME FUEL_URI N E YAW_ENU   (N/E metres from drone1 home; gz x = HOME_GZ_X + E, y = HOME_GZ_Y + N)
 . "$HOME/.config/droneos-sim/state/${1:-main}.env" || exit 1
 [ -n "$SIM_GZ_PARTITION" ] && export GZ_PARTITION=$SIM_GZ_PARTITION
+export GZ_IP=${SIM_GZ_IP:-127.0.0.1}
 export GZ_SIM_RESOURCE_PATH=$GZ_RES
 [ -z "$TARGETS" ] && { echo "world $SIM_WORLD: no targets"; exit 0; }
 F=https://fuel.gazebosim.org/1.0/OpenRobotics/models

@@ -468,7 +468,7 @@ void DroneController::get_state_callback(
         response->gcs_connection_lost = failsafe_data.gcs_connection_lost;
         response->geofence_breached = failsafe_data.geofence_breached;
 
-        // rc_signal_*, telemetry_link_quality, packet_loss_rate, wind_*: not bridged on PX4 v1.15.4; left 0 (deprecated)
+        // rc_signal_*, telemetry_link_quality, packet_loss_rate, wind_*: not used by drone_core; left 0 (deprecated)
 
         // Get flight performance data
         response->altitude_rate = velocity_z; // Use velocity_z as altitude rate
@@ -651,7 +651,7 @@ void DroneController::get_mission_status_callback(const std::shared_ptr<rmw_requ
 }
 
 // =====================================================================================================================
-// PATROL external mode link (drone_patrol, px4-ros2-interface-lib 1.4.0)
+// PATROL external mode link (drone_patrol, px4-ros2-interface-lib release/1.18)
 // =====================================================================================================================
 void DroneController::setup_patrol_link() {
     patrol_plan_pub_ = node_->create_publisher<drone_interfaces::msg::PatrolPlan>(
@@ -695,6 +695,16 @@ double DroneController::patrol_age_s() const {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
 }
 
+bool DroneController::landing_fresh(bool* seen) const {
+    std::lock_guard<std::mutex> lock(patrol_mutex_);
+    const bool rx = lz_rx_ != std::chrono::steady_clock::time_point{};
+    if (seen) {
+        *seen = rx;
+    }
+    return rx && std::chrono::duration<double>(std::chrono::steady_clock::now() - lz_rx_).count() <
+                     PATROL_HEARTBEAT_TIMEOUT_S;
+}
+
 double DroneController::landing_age_s() const {
     std::lock_guard<std::mutex> lock(patrol_mutex_);
     const auto since = lz_rx_ == std::chrono::steady_clock::time_point{} ? onboard_watch_since_ : lz_rx_;
@@ -735,7 +745,12 @@ void DroneController::onboard_node_watch() {
         RCLCPP_WARN(node_->get_logger(), "[%s][Controller] %s %s", name_.c_str(), n.c_str(),
                     armed ? "reporting again" : "no longer watched (disarmed)");
     }
-    if (!gone.empty() || !back.empty()) {
+    // The capabilities carry both nodes' freshness: send a change now rather than at the next 1 s check, so the
+    // pre-flight check names a stalled node as soon as drone_core judges it.
+    // Compared with what was last published, not last seen here: the 1 s check can publish a stall between two of
+    // these ticks, and the recovery must then go out at the next tick too.
+    const bool fresh_edge = patrol_fresh() != patrol_fresh_last_ || landing_fresh() != landing_fresh_last_;
+    if (!gone.empty() || !back.empty() || fresh_edge) {
         publish_capabilities(true);
     }
 }
@@ -913,6 +928,18 @@ std::string DroneController::traffic_lockout_reason(const std::string& what) con
            drone_core::safety::format_icao_hex(traffic_episode_icao_) + ")";
 }
 
+std::string DroneController::landed_state_unknown(LandingState landing) const {
+    if (landing != LandingState::UNKNOWN) {
+        return "";
+    }
+    const std::string why = drone_state_->landed_state_problem();
+    return why.empty() ? std::string("PX4 landed state unknown") : why;
+}
+
+std::string DroneController::episode_end_on_ground(bool armed, LandingState landing) {
+    return armed ? "landed: PX4 land detector " + landing_state_enum_to_string(landing) : std::string("disarmed");
+}
+
 void DroneController::clear_traffic_episode(const char* why) {
     bool was_active = false;
     {
@@ -971,6 +998,72 @@ void DroneController::publish_traffic_avoidance(
     traffic_avoidance_pub_->publish(m);
 }
 
+void DroneController::fail_or_escalate_traffic_manoeuvre(
+    uint64_t gen,
+    uint8_t phase,
+    uint8_t action,
+    float report_target,
+    const TrafficCommandContext& ctx,
+    const std::string& reason,
+    uint8_t fail_res,
+    const std::string& fail_desc) {
+    using TA = drone_interfaces::msg::TrafficAvoidance;
+    {
+        std::lock_guard<std::mutex> lock(traffic_mutex_);
+        if (gen != traffic_episode_gen_) return;
+    }
+
+    const std::string step_reason = reason.empty() ? fail_desc : (reason + ": " + fail_desc);
+    publish_traffic_avoidance(phase, action, fail_res, report_target, step_reason, ctx);
+
+    if (phase == TA::PHASE_CLEARED) {
+        {
+            std::lock_guard<std::mutex> lock(traffic_mutex_);
+            if (gen == traffic_episode_gen_) {
+                traffic_command_in_progress_ = false;
+                traffic_episode_active_ = false;
+                traffic_episode_recovering_ = false;
+                traffic_manoeuvre_accepted_ = false;
+                traffic_episode_action_ = TA::ACTION_NONE;
+                traffic_episode_icao_ = 0;
+                traffic_episode_callsign_.clear();
+            }
+        }
+        drone_state_->set_traffic_state("");
+        RCLCPP_WARN(node_->get_logger(),
+                    "[%s][Controller] Traffic recovery %s not accepted: %s",
+                    name_.c_str(), drone_core::safety::traffic_action_name(action), fail_desc.c_str());
+        return;
+    }
+
+    const uint8_t next_act = drone_core::safety::next_traffic_escalation_action(action);
+    if (next_act != TA::ACTION_NONE) {
+        const std::string esc_reason = std::string(drone_core::safety::traffic_action_name(action)) +
+                                       " failed (" + fail_desc + "); escalating to " +
+                                       drone_core::safety::traffic_action_name(next_act);
+        RCLCPP_WARN(node_->get_logger(), "[%s][Controller] TRAFFIC AVOIDANCE: %s",
+                    name_.c_str(), esc_reason.c_str());
+        send_traffic_manoeuvre(gen, TA::PHASE_ESCALATED, next_act, NAN, ctx, esc_reason);
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(traffic_mutex_);
+        if (gen == traffic_episode_gen_) {
+            traffic_command_in_progress_ = false;
+            traffic_episode_active_ = false;
+            traffic_episode_recovering_ = false;
+            traffic_manoeuvre_accepted_ = false;
+            traffic_episode_action_ = TA::ACTION_NONE;
+        }
+    }
+    drone_state_->set_traffic_state("ALERT");
+    RCLCPP_ERROR(node_->get_logger(),
+                 "[%s][Controller] TRAFFIC AVOIDANCE FAILED for %s in %s: %s",
+                 name_.c_str(), drone_core::safety::format_icao_hex(ctx.icao_address).c_str(),
+                 ctx.prev_nav_state.c_str(), fail_desc.c_str());
+}
+
 void DroneController::send_traffic_manoeuvre(
     uint64_t gen,
     uint8_t phase,
@@ -997,6 +1090,69 @@ void DroneController::send_traffic_manoeuvre(
         return;
     }
 
+    // PX4 v1.18 rejects VEHICLE_CMD_DO_CHANGE_ALTITUDE unless nav_state is already AUTO_LOITER or GUIDED_COURSE
+    // (Commander.cpp:909-922, navigator_main.cpp:439-445). Switch to Hold first (Loiter::on_activation brakes at the
+    // preprojected stop point rather than keeping a mission/RTL waypoint, loiter.cpp:54-66, :131-132), wait until
+    // vehicle_status shows AUTO_LOITER, and then send VEHICLE_CMD_DO_CHANGE_ALTITUDE.
+    if (action == TA::ACTION_DESCEND_HOLD &&
+        drone_state_->get_raw_nav_state() != px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER) {
+        drone_agent_->sendCommand(
+            VehicleCommand::VEHICLE_CMD_DO_SET_MODE, 1.0f, 4.0f, 3.0f, NAN, NAN, NAN, NAN,
+            [this, gen, phase, action, target_alt_amsl_m, ctx, reason](const DroneAgent::Ack& hold_ack) {
+                using TA = drone_interfaces::msg::TrafficAvoidance;
+                {
+                    std::lock_guard<std::mutex> lock(traffic_mutex_);
+                    if (gen != traffic_episode_gen_) return;
+                }
+                if (!hold_ack.accepted()) {
+                    const uint8_t fail_res = hold_ack.replied ? TA::RESULT_REJECTED : TA::RESULT_NO_ACK;
+                    fail_or_escalate_traffic_manoeuvre(
+                        gen, phase, action, target_alt_amsl_m, ctx, reason, fail_res, DroneAgent::describe(hold_ack));
+                    return;
+                }
+                if (drone_state_->get_raw_nav_state() == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER) {
+                    send_traffic_manoeuvre(gen, phase, action, target_alt_amsl_m, ctx, reason);
+                    return;
+                }
+                auto holder = std::make_shared<rclcpp::TimerBase::SharedPtr>();
+                const auto start = std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lock(timers_mutex_);
+                *holder = node_->create_wall_timer(
+                    std::chrono::milliseconds(25),
+                    [this, holder, start, gen, phase, action, target_alt_amsl_m, ctx, reason]() {
+                        using TA = drone_interfaces::msg::TrafficAvoidance;
+                        bool same_gen = false;
+                        {
+                            std::lock_guard<std::mutex> tflock(traffic_mutex_);
+                            same_gen = (gen == traffic_episode_gen_);
+                        }
+                        const bool in_hold =
+                            drone_state_->get_raw_nav_state() == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+                        const bool expired = std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(1500);
+                        if (same_gen && !in_hold && !expired) return;
+                        {
+                            std::lock_guard<std::mutex> tlock(timers_mutex_);
+                            if (!*holder) return;
+                            (*holder)->cancel();
+                            oneshot_timers_.erase(std::remove(oneshot_timers_.begin(), oneshot_timers_.end(), *holder),
+                                                  oneshot_timers_.end());
+                            holder->reset();
+                        }
+                        if (!same_gen) return;
+                        if (!in_hold) {
+                            fail_or_escalate_traffic_manoeuvre(
+                                gen, phase, action, target_alt_amsl_m, ctx, reason, TA::RESULT_REJECTED,
+                                "PX4 accepted Hold before altitude descent, still in " +
+                                    drone_state_->nav_state_name(drone_state_->get_raw_nav_state()) + " after 1.5 s");
+                            return;
+                        }
+                        send_traffic_manoeuvre(gen, phase, action, target_alt_amsl_m, ctx, reason);
+                    });
+                oneshot_timers_.push_back(*holder);
+            });
+        return;
+    }
+
     uint32_t cmd = 0;
     float p1 = NAN, p2 = NAN, p3 = NAN;
     float report_target = NAN;
@@ -1004,7 +1160,7 @@ void DroneController::send_traffic_manoeuvre(
         case TA::ACTION_DESCEND_HOLD:
             cmd = VehicleCommand::VEHICLE_CMD_DO_CHANGE_ALTITUDE;
             p1 = target_alt_amsl_m;
-            p2 = 0.0f;  // MAV_FRAME_GLOBAL (navigator_main.cpp:420)
+            p2 = 0.0f;  // MAV_FRAME_GLOBAL (navigator_main.cpp:471)
             report_target = target_alt_amsl_m;
             break;
         case TA::ACTION_HOLD:
@@ -1064,56 +1220,8 @@ void DroneController::send_traffic_manoeuvre(
             }
 
             const uint8_t fail_res = ack.replied ? TA::RESULT_REJECTED : TA::RESULT_NO_ACK;
-            const std::string fail_desc = DroneAgent::describe(ack);
-            const std::string step_reason = reason.empty() ? fail_desc : (reason + ": " + fail_desc);
-            publish_traffic_avoidance(phase, action, fail_res, report_target, step_reason, ctx);
-
-            if (phase == TA::PHASE_CLEARED) {
-                {
-                    std::lock_guard<std::mutex> lock(traffic_mutex_);
-                    if (gen == traffic_episode_gen_) {
-                        traffic_command_in_progress_ = false;
-                        traffic_episode_active_ = false;
-                        traffic_episode_recovering_ = false;
-                        traffic_manoeuvre_accepted_ = false;
-                        traffic_episode_action_ = TA::ACTION_NONE;
-                        traffic_episode_icao_ = 0;
-                        traffic_episode_callsign_.clear();
-                    }
-                }
-                drone_state_->set_traffic_state("");
-                RCLCPP_WARN(node_->get_logger(),
-                            "[%s][Controller] Traffic recovery %s not accepted: %s",
-                            name_.c_str(), drone_core::safety::traffic_action_name(action), fail_desc.c_str());
-                return;
-            }
-
-            const uint8_t next_act = drone_core::safety::next_traffic_escalation_action(action);
-            if (next_act != TA::ACTION_NONE) {
-                const std::string esc_reason = std::string(drone_core::safety::traffic_action_name(action)) +
-                                               " failed (" + fail_desc + "); escalating to " +
-                                               drone_core::safety::traffic_action_name(next_act);
-                RCLCPP_WARN(node_->get_logger(), "[%s][Controller] TRAFFIC AVOIDANCE: %s",
-                            name_.c_str(), esc_reason.c_str());
-                send_traffic_manoeuvre(gen, TA::PHASE_ESCALATED, next_act, NAN, ctx, esc_reason);
-                return;
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(traffic_mutex_);
-                if (gen == traffic_episode_gen_) {
-                    traffic_command_in_progress_ = false;
-                    traffic_episode_active_ = false;
-                    traffic_episode_recovering_ = false;
-                    traffic_manoeuvre_accepted_ = false;
-                    traffic_episode_action_ = TA::ACTION_NONE;
-                }
-            }
-            drone_state_->set_traffic_state("ALERT");
-            RCLCPP_ERROR(node_->get_logger(),
-                         "[%s][Controller] TRAFFIC AVOIDANCE FAILED for %s in %s: %s",
-                         name_.c_str(), drone_core::safety::format_icao_hex(ctx.icao_address).c_str(),
-                         ctx.prev_nav_state.c_str(), fail_desc.c_str());
+            fail_or_escalate_traffic_manoeuvre(
+                gen, phase, action, report_target, ctx, reason, fail_res, DroneAgent::describe(ack));
         });
 }
 
@@ -1124,7 +1232,9 @@ void DroneController::on_traffic_status(const drone_interfaces::msg::TrafficStat
     const auto now = std::chrono::steady_clock::now();
     const uint8_t raw_nav = drone_state_->get_raw_nav_state();
     const bool armed = get_arming_state() == ArmingState::ARMED;
-    const bool airborne = armed && drone_state_->get_landing_state() == LandingState::AIRBORNE;
+    const LandingState landing = drone_state_->get_landing_state();
+    const bool airborne = armed && landing == LandingState::AIRBORNE;
+    const std::string landed_unknown = landed_state_unknown(landing);
     const DroneState::HealthData health = drone_state_->get_health();
     const DroneState::HomeData home = drone_state_->get_home();
     const float h_above_home = drone_state_->height_above_home(home);
@@ -1203,7 +1313,10 @@ void DroneController::on_traffic_status(const drone_interfaces::msg::TrafficStat
     }
 
     // If an episode is active and PX4 entered a failsafe, pilot took manual control, or the drone landed, yield.
-    if (episode_was_active && (!airborne || drone_core::safety::is_manual_pilot_mode(raw_nav) || health.failsafe)) {
+    // An unknown landed state (PX4 data stale) is not "landed": the episode stays (traffic_periodic_check).
+    const bool known_not_airborne = !airborne && landed_unknown.empty();
+    if (episode_was_active &&
+        (known_not_airborne || drone_core::safety::is_manual_pilot_mode(raw_nav) || health.failsafe)) {
         if (health.failsafe) {
             drone_core::safety::TrafficDecisionInput fs_in;
             fs_in.armed = armed;
@@ -1226,13 +1339,14 @@ void DroneController::on_traffic_status(const drone_interfaces::msg::TrafficStat
                                       NAN, fs_dec.reason, ctx);
             return;
         }
-        clear_traffic_episode(!airborne ? "not airborne" : "manual pilot mode");
+        clear_traffic_episode(known_not_airborne ? episode_end_on_ground(armed, landing).c_str() : "manual pilot mode");
     }
 
     if (worst != nullptr) {
         drone_core::safety::TrafficDecisionInput in;
         in.armed = armed;
         in.airborne = airborne;
+        in.landed_state_unknown = landed_unknown;
         in.raw_nav_state = raw_nav;
         in.px4_failsafe = health.failsafe;
         in.failsafe_reasons = health.failsafe_reasons;
@@ -1362,7 +1476,8 @@ void DroneController::traffic_periodic_check() {
     const auto now = std::chrono::steady_clock::now();
     const uint8_t raw_nav = drone_state_->get_raw_nav_state();
     const bool armed = get_arming_state() == ArmingState::ARMED;
-    const bool airborne = armed && drone_state_->get_landing_state() == LandingState::AIRBORNE;
+    const LandingState landing = drone_state_->get_landing_state();
+    const bool airborne = armed && landing == LandingState::AIRBORNE;
     const DroneState::HealthData health = drone_state_->get_health();
     const std::string nav_name = raw_nav == 255
         ? nav_state_enum_to_string(drone_state_->get_nav_state())
@@ -1379,6 +1494,31 @@ void DroneController::traffic_periodic_check() {
     node_->get_parameter("traffic.recovery", recovery_mode);
     node_->get_parameter("traffic.bvlos_mode", bvlos_param);
 
+    if (landing == LandingState::UNKNOWN) {
+        // PX4 data stale (or the land detector silent): whether the drone landed, disarmed or is still flying the
+        // manoeuvre PX4 was given is unknown, and a command may not reach PX4. Keep the episode with its
+        // START/RESUME/goto lockout and the surveillance-loss state as they are, command nothing, and carry on
+        // from there when PX4 data returns.
+        bool log_kept = false;
+        {
+            std::lock_guard<std::mutex> lock(traffic_mutex_);
+            log_kept = traffic_episode_active_ && !traffic_px4_unknown_logged_;
+            if (log_kept) {
+                traffic_px4_unknown_logged_ = true;
+            }
+        }
+        if (log_kept) {
+            RCLCPP_WARN(node_->get_logger(),
+                        "[%s][Controller] Traffic episode kept: %s; no traffic command until PX4 data returns.",
+                        name_.c_str(), landed_state_unknown(landing).c_str());
+        }
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(traffic_mutex_);
+        traffic_px4_unknown_logged_ = false;
+    }
+
     if (!airborne) {
         bool had_ep = false;
         bool no_warns = false;
@@ -1392,7 +1532,7 @@ void DroneController::traffic_periodic_check() {
             no_warns = traffic_latest_warning_icaos_.empty();
         }
         if (had_ep) {
-            clear_traffic_episode("landed or disarmed");
+            clear_traffic_episode(episode_end_on_ground(armed, landing).c_str());
         } else if (no_warns) {
             drone_state_->set_traffic_state("");
         }
@@ -1599,7 +1739,8 @@ bool DroneController::px4_param(const std::string& name, double& value) const {
     return true;
 }
 
-std::string DroneController::capabilities_json(bool with_stamp, bool fingerprint_mode) const {
+std::string DroneController::capabilities_json(const OnboardFreshness& fresh_now, bool with_stamp,
+                                               bool fingerprint_mode) const {
     const auto now_steady = std::chrono::steady_clock::now();
     CompanionStatus cs;
     {
@@ -1625,7 +1766,7 @@ std::string DroneController::capabilities_json(bool with_stamp, bool fingerprint
          (cv.px4_git_sha.empty() ? std::string("null") : ("\"" + json_escape(cv.px4_git_sha) + "\""));
     j += ",\"px4_link_ok\":" + std::string(cv.px4_link_ok ? "true" : "false");
 
-    // Remote ID: PX4 v1.15.4 VehicleStatus open_drone_id_system_{present,healthy}
+    // Remote ID: PX4 v1.18 VehicleStatus open_drone_id_system_{present,healthy} (msg/versioned/VehicleStatus.msg:114-115)
     // (openDroneIDCheck.cpp:51-82, Commander.cpp:2759-2773,2827-2833) + optional MAVLink #12915 OPEN_DRONE_ID_ARM_STATUS.
     const DroneState::HealthData h = drone_state_->get_health();
     const auto rid = drone_core::safety::evaluate_remote_id(
@@ -1660,7 +1801,8 @@ std::string DroneController::capabilities_json(bool with_stamp, bool fingerprint
 
     j += ",\"modes\":[";
     drone_interfaces::msg::PatrolStatus s;
-    const bool fresh = patrol_fresh(&s);
+    patrol_fresh(&s);
+    const bool fresh = fresh_now.patrol;
     bool seen;
     {
         std::lock_guard<std::mutex> lock(patrol_mutex_);
@@ -1679,6 +1821,11 @@ std::string DroneController::capabilities_json(bool with_stamp, bool fingerprint
         j += ",\"version\":null}";   // drone_patrol does not report a version (PatrolStatus has no field)
     }
     j += "]";
+    // drone_landing (LZ_CHECK + DAA_LANDING): its freshness judged here like drone_patrol's; the fleet API reads the
+    // rest from its lz_status. null until it has reported once.
+    j += ",\"landing\":" + (fresh_now.landing_seen ? std::string("{\"heartbeat_fresh\":") +
+                                                         (fresh_now.landing ? "true" : "false") + "}"
+                                         : std::string("null"));
     // Onboard nodes silent in flight (onboard_node_watch): the fleet API's critical onboard_check_lost alert.
     j += ",\"onboard_nodes_lost\":[";
     {
@@ -1699,19 +1846,25 @@ std::string DroneController::capabilities_json(bool with_stamp, bool fingerprint
 
 void DroneController::publish_capabilities(bool force) {
     refresh_px4_params();
-    const std::string fingerprint = capabilities_json(false, true);
+    // Judged once, so the fingerprint, the log and the message agree, and onboard_node_watch knows what went out.
+    OnboardFreshness fresh;
+    fresh.patrol = patrol_fresh();
+    fresh.landing = landing_fresh(&fresh.landing_seen);
+    const std::string fingerprint = capabilities_json(fresh, false, true);
     const auto now = std::chrono::steady_clock::now();
     if (!force && fingerprint == capabilities_last_ && now - capabilities_sent_ < std::chrono::seconds(5)) {
         return;
     }
     if (fingerprint != capabilities_last_) {
-        const std::string content = capabilities_json(false, false);
+        const std::string content = capabilities_json(fresh, false, false);
         RCLCPP_INFO(node_->get_logger(), "[%s][Controller] capabilities: %s", name_.c_str(), content.c_str());
     }
     capabilities_last_ = fingerprint;
     capabilities_sent_ = now;
+    patrol_fresh_last_ = fresh.patrol;
+    landing_fresh_last_ = fresh.landing;
     std_msgs::msg::String m;
-    m.data = capabilities_json(true, false);
+    m.data = capabilities_json(fresh, true, false);
     capabilities_pub_->publish(m);
 }
 
@@ -1867,7 +2020,9 @@ bool DroneController::patrol_start(bool is_start, std::string& message) {
 // switch to Hold after 3 consecutive 1 Hz ticks so the vehicle can arm again.
 void DroneController::external_mode_recovery() {
     const uint8_t ui = drone_state_->get_raw_user_intention();
-    const bool candidate = DroneState::is_external_nav_state(ui) && get_arming_state() == ArmingState::DISARMED &&
+    // only on current PX4 data: a stale vehicle_status says nothing about the mode or arming now
+    const bool candidate = drone_state_->get_health().status_valid &&
+                           DroneState::is_external_nav_state(ui) && get_arming_state() == ArmingState::DISARMED &&
                            drone_state_->get_landing_state() != LandingState::AIRBORNE;
     if (!candidate) {
         external_stuck_ticks_ = 0;
@@ -1893,7 +2048,7 @@ void DroneController::external_mode_recovery() {
 }
 
 // what vehicle_status should show after a command PX4 did not ack. nav_state numbers:
-// px4_msgs release/1.15 VehicleStatus.msg:34-55; custom modes: commander/px4_custom_mode.h:44-69.
+// px4_msgs 1.18.0 msg/VehicleStatus.msg:32-62; custom modes: commander/px4_custom_mode.h:44-69.
 int DroneController::command_effect_seen(const px4_msgs::msg::VehicleCommand& cmd) const {
     using VC = px4_msgs::msg::VehicleCommand;
     const uint8_t nav = drone_state_->get_raw_nav_state();

@@ -1,7 +1,9 @@
+#include "drone_core/utils/px4_topic.hpp"
 #include <gtest/gtest.h>
 #include <rclcpp/rclcpp.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -10,6 +12,7 @@
 #include "drone_core/drone_state.hpp"
 #include "drone_core/utils/state_enums.hpp"
 #include <drone_interfaces/msg/drone_state.hpp>
+#include <px4_msgs/msg/battery_status.hpp>
 #include <px4_msgs/msg/estimator_status_flags.hpp>
 #include <px4_msgs/msg/failsafe_flags.hpp>
 #include <px4_msgs/msg/sensor_gps.hpp>
@@ -17,6 +20,10 @@
 #include <px4_msgs/msg/vehicle_global_position.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
+#include <px4_msgs/msg/arming_check_reply.hpp>
+#include <px4_msgs/msg/arming_check_request.hpp>
+#include <px4_msgs/msg/register_ext_component_reply.hpp>
+#include <px4_msgs/msg/unregister_ext_component.hpp>
 
 using namespace std::chrono_literals;
 
@@ -57,11 +64,11 @@ TEST(DroneStateBridgeTest, BridgesSensorGpsHealthAndAutoDescendMode) {
     DroneState state(node.get(), "/test_px4/fmu/", "test_drone");
 
     auto gps_pub = node->create_publisher<px4_msgs::msg::SensorGps>(
-        "/test_px4/fmu/out/vehicle_gps_position", rclcpp::QoS(1).best_effort());
+        "/test_px4/fmu/out/vehicle_gps_position" + drone_core::px4_topic_suffix<px4_msgs::msg::SensorGps>(), rclcpp::QoS(1).best_effort());
     auto status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/test_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/test_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto lpos_pub = node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-        "/test_px4/fmu/out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+        "/test_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(1).best_effort());
 
     drone_interfaces::msg::DroneState latest;
     bool got_state = false;
@@ -84,8 +91,8 @@ TEST(DroneStateBridgeTest, BridgesSensorGpsHealthAndAutoDescendMode) {
     gps.epv = 1.65f;
     gps.hdop = 0.68f;
     gps.vdop = 1.05f;
-    gps.jamming_state = px4_msgs::msg::SensorGps::JAMMING_STATE_WARNING;
-    gps.spoofing_state = px4_msgs::msg::SensorGps::SPOOFING_STATE_INDICATED;
+    gps.jamming_state = px4_msgs::msg::SensorGps::JAMMING_STATE_MITIGATED;
+    gps.spoofing_state = px4_msgs::msg::SensorGps::SPOOFING_STATE_MITIGATED;
     gps_pub->publish(gps);
 
     ASSERT_TRUE(spin_until(node, [&]() { return latest.gps_fix_type == "3D"; }));
@@ -97,7 +104,7 @@ TEST(DroneStateBridgeTest, BridgesSensorGpsHealthAndAutoDescendMode) {
     EXPECT_TRUE(latest.gps_jamming_detected);
     EXPECT_TRUE(latest.gps_spoofing_detected);
 
-    // Simulate GPS loss + PX4 v1.15.4 NAVIGATION_STATE_DESCEND (12) with barometer z_valid=true, xy_valid=false.
+    // Simulate GPS loss + PX4 NAVIGATION_STATE_DESCEND (12) with barometer z_valid=true, xy_valid=false.
     gps.fix_type = px4_msgs::msg::SensorGps::FIX_TYPE_NONE;
     gps.satellites_used = 0;
     gps.eph = NAN;
@@ -105,7 +112,7 @@ TEST(DroneStateBridgeTest, BridgesSensorGpsHealthAndAutoDescendMode) {
     gps.hdop = 100.0f;
     gps.vdop = 100.0f;
     gps.jamming_state = px4_msgs::msg::SensorGps::JAMMING_STATE_OK;
-    gps.spoofing_state = px4_msgs::msg::SensorGps::SPOOFING_STATE_NONE;
+    gps.spoofing_state = px4_msgs::msg::SensorGps::SPOOFING_STATE_OK;
     gps_pub->publish(gps);
 
     px4_msgs::msg::VehicleLocalPosition lpos{};
@@ -145,12 +152,262 @@ TEST(DroneStateBridgeTest, BridgesSensorGpsHealthAndAutoDescendMode) {
     EXPECT_NEAR(latest.compass_heading, 90.0f, 0.5f);
 }
 
+// PX4 refuses arming while a just-registered external check hasn't answered, and when a check answers "no"; neither
+// shows in vehicle_status or failsafe_flags. drone_state must name it, so can_arm=false never comes without a reason.
+TEST(DroneStateBridgeTest, NamesExternalArmingCheckRefusals) {
+    auto node = std::make_shared<rclcpp::Node>("test_drone_state_extcheck");
+    DroneState state(node.get(), "/test_px4x/fmu/", "test_dronex");
+    auto status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>(
+        "/test_px4x/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
+    auto reg_pub = node->create_publisher<px4_msgs::msg::RegisterExtComponentReply>(
+        "/test_px4x/fmu/out/register_ext_component_reply" + drone_core::px4_topic_suffix<px4_msgs::msg::RegisterExtComponentReply>(), rclcpp::QoS(1).best_effort());
+    auto reply_pub = node->create_publisher<px4_msgs::msg::ArmingCheckReply>(
+        "/test_px4x/fmu/in/arming_check_reply" + drone_core::px4_topic_suffix<px4_msgs::msg::ArmingCheckReply>(), rclcpp::QoS(1).best_effort());
+    auto unreg_pub = node->create_publisher<px4_msgs::msg::UnregisterExtComponent>(
+        "/test_px4x/fmu/in/unregister_ext_component" + drone_core::px4_topic_suffix<px4_msgs::msg::UnregisterExtComponent>(), rclcpp::QoS(1).best_effort());
+    drone_interfaces::msg::DroneState latest;
+    auto sub = node->create_subscription<drone_interfaces::msg::DroneState>(
+        "/test_dronex/drone_state", rclcpp::QoS(10).best_effort(),
+        [&](const drone_interfaces::msg::DroneState::SharedPtr m) { latest = *m; });
+    auto has = [&](const std::string& s) {
+        return std::find(latest.critical_failures.begin(), latest.critical_failures.end(), s) !=
+               latest.critical_failures.end();
+    };
+    const std::string waiting = "External arming check DAA_PATROL just registered: PX4 refuses arming until its first reply";
+    const std::string refuses = "External arming check DAA_PATROL refuses arming";
+    auto status = [&](bool pass) {
+        px4_msgs::msg::VehicleStatus st{};
+        st.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+        st.pre_flight_checks_pass = pass;
+        status_pub->publish(st);
+    };
+    auto reply = [&](bool can_arm) {
+        px4_msgs::msg::ArmingCheckReply r{};
+        r.registration_id = 4;
+        r.can_arm_and_run = can_arm;
+        reply_pub->publish(r);
+    };
+    ASSERT_TRUE(spin_until(node, [&]() { status(true); return latest.can_arm; }, 3000ms));
+
+    px4_msgs::msg::RegisterExtComponentReply reg{};
+    std::strncpy(reinterpret_cast<char*>(reg.name.data()), "DAA_PATROL", reg.name.size() - 1);
+    reg.success = true;
+    reg.arming_check_id = 4;
+    reg.mode_id = -1;
+    EXPECT_TRUE(spin_until(node, [&]() { reg_pub->publish(reg); status(false); return !latest.can_arm && has(waiting); },
+                           3000ms));
+    EXPECT_TRUE(spin_until(node, [&]() { reply(true); status(true); return latest.can_arm && !has(waiting); }, 3000ms));
+    EXPECT_TRUE(spin_until(node, [&]() { reply(false); status(false); return !latest.can_arm && has(refuses); }, 3000ms));
+    EXPECT_FALSE(has(waiting));
+    px4_msgs::msg::UnregisterExtComponent u{};
+    std::strncpy(reinterpret_cast<char*>(u.name.data()), "DAA_PATROL", u.name.size() - 1);
+    u.arming_check_id = 4;
+    EXPECT_TRUE(spin_until(node, [&]() { unreg_pub->publish(u); status(false); return !latest.can_arm && !has(refuses); },
+                           3000ms));
+}
+
+// 1. When drone_core starts concurrently with or after drone_patrol/drone_landing, it misses the one-shot
+//    RegisterExtComponentReply; a refusing ArmingCheckReply must still be named rather than falling back to the generic
+//    "PX4 pre-flight checks failing..." message.
+// 2. When PX4 silently drops a stalled plain check (valid_registrations_mask clears its bit with no UnregisterExtComponent,
+//    externalChecks.cpp:279-283), drone_state must prune that registration so a later unrelated pre-arm failure does not
+//    falsely blame the dead check.
+TEST(DroneStateBridgeTest, TracksPreExistingExternalChecksAndPrunesDroppedMaskBits) {
+    auto node = std::make_shared<rclcpp::Node>("test_drone_state_extmask");
+    DroneState state(node.get(), "/test_px4m/fmu/", "test_dronem");
+    auto status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>(
+        "/test_px4m/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
+    auto req_pub = node->create_publisher<px4_msgs::msg::ArmingCheckRequest>(
+        "/test_px4m/fmu/out/arming_check_request" + drone_core::px4_topic_suffix<px4_msgs::msg::ArmingCheckRequest>(), rclcpp::QoS(1).best_effort());
+    auto reg_pub = node->create_publisher<px4_msgs::msg::RegisterExtComponentReply>(
+        "/test_px4m/fmu/out/register_ext_component_reply" + drone_core::px4_topic_suffix<px4_msgs::msg::RegisterExtComponentReply>(), rclcpp::QoS(1).best_effort());
+    auto reply_pub = node->create_publisher<px4_msgs::msg::ArmingCheckReply>(
+        "/test_px4m/fmu/in/arming_check_reply" + drone_core::px4_topic_suffix<px4_msgs::msg::ArmingCheckReply>(), rclcpp::QoS(1).best_effort());
+    drone_interfaces::msg::DroneState latest;
+    auto sub = node->create_subscription<drone_interfaces::msg::DroneState>(
+        "/test_dronem/drone_state", rclcpp::QoS(10).best_effort(),
+        [&](const drone_interfaces::msg::DroneState::SharedPtr m) { latest = *m; });
+    auto has = [&](const std::string& s) {
+        return std::find(latest.critical_failures.begin(), latest.critical_failures.end(), s) !=
+               latest.critical_failures.end();
+    };
+    auto status = [&](bool pass) {
+        px4_msgs::msg::VehicleStatus st{};
+        st.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+        st.pre_flight_checks_pass = pass;
+        status_pub->publish(st);
+    };
+    auto mask = [&](uint32_t m) {
+        px4_msgs::msg::ArmingCheckRequest req{};
+        req.valid_registrations_mask = m;
+        req_pub->publish(req);
+    };
+    auto reply = [&](uint8_t id, bool can_arm) {
+        px4_msgs::msg::ArmingCheckReply r{};
+        r.registration_id = id;
+        r.can_arm_and_run = can_arm;
+        reply_pub->publish(r);
+    };
+
+    // Part 1: Check id 2 registered before DroneState started -> ArmingCheckReply(id=2, false) is still named.
+    const std::string refuses_unseen = "External arming check #2 refuses arming";
+    EXPECT_TRUE(spin_until(node, [&]() {
+        mask(1u << 2);
+        reply(2, false);
+        status(false);
+        return !latest.can_arm && has(refuses_unseen);
+    }, 3000ms));
+
+    // Part 2: Registered check DAA_PATROL (id=4) refuses arming, then PX4 drops id=4 (mask clears bit 4, bit 5 replaces it).
+    px4_msgs::msg::RegisterExtComponentReply reg{};
+    std::strncpy(reinterpret_cast<char*>(reg.name.data()), "DAA_PATROL", reg.name.size() - 1);
+    reg.success = true;
+    reg.arming_check_id = 4;
+    reg.mode_id = -1;
+    const std::string refuses_named = "External arming check DAA_PATROL refuses arming";
+    EXPECT_TRUE(spin_until(node, [&]() {
+        reg_pub->publish(reg);
+        mask(1u << 4);
+        reply(4, false);
+        status(false);
+        return !latest.can_arm && has(refuses_named) && !has(refuses_unseen);
+    }, 3000ms));
+
+    // PX4 drops slot 4 silently (no UnregisterExtComponent); slot 5 answers true, while an unrelated PX4 check fails.
+    EXPECT_TRUE(spin_until(node, [&]() {
+        mask(1u << 5);
+        reply(5, true);
+        status(false);
+        return !latest.can_arm && !has(refuses_named);
+    }, 3000ms));
+}
+
+// PX4 refuses arming after EKF2's emergency yaw reset (cs_mag_fault: "Compass needs calibration - Land now!", seen in
+// SITL) and for its sensor checks, all reported to drone_core only as pre_flight_checks_pass=false. can_arm=false must
+// still come with a reason: the estimator fault by name, else a generic one.
+TEST(DroneStateBridgeTest, NamesEstimatorFaultRefusalAndNeverRefusesWithoutAReason) {
+    auto node = std::make_shared<rclcpp::Node>("test_drone_state_estfault");
+    DroneState state(node.get(), "/test_px4e/fmu/", "test_dronee");
+    auto status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>(
+        "/test_px4e/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
+    auto flags_pub = node->create_publisher<px4_msgs::msg::EstimatorStatusFlags>(
+        "/test_px4e/fmu/out/estimator_status_flags" + drone_core::px4_topic_suffix<px4_msgs::msg::EstimatorStatusFlags>(), rclcpp::QoS(1).best_effort());
+    drone_interfaces::msg::DroneState latest;
+    auto sub = node->create_subscription<drone_interfaces::msg::DroneState>(
+        "/test_dronee/drone_state", rclcpp::QoS(10).best_effort(),
+        [&](const drone_interfaces::msg::DroneState::SharedPtr m) { latest = *m; });
+    auto has = [&](const std::string& prefix) {
+        return std::any_of(latest.critical_failures.begin(), latest.critical_failures.end(),
+                           [&](const std::string& f) { return f.rfind(prefix, 0) == 0; });
+    };
+    const std::string compass = "EKF2 compass fault: PX4 stopped using the compass and refuses arming";
+    const std::string generic = "PX4 pre-flight checks failing";
+    auto status = [&](bool pass) {
+        px4_msgs::msg::VehicleStatus st{};
+        st.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+        st.pre_flight_checks_pass = pass;
+        status_pub->publish(st);
+    };
+    auto flags = [&](bool mag_fault) {
+        px4_msgs::msg::EstimatorStatusFlags f{};
+        f.cs_tilt_align = f.cs_yaw_align = f.cs_gnss_pos = true;
+        f.cs_mag_fault = mag_fault;
+        flags_pub->publish(f);
+    };
+    ASSERT_TRUE(spin_until(node, [&]() { status(true); flags(false); return latest.can_arm; }, 3000ms));
+    EXPECT_FALSE(has(generic));
+
+    // a refusal drone_core can't attribute: never without a reason
+    EXPECT_TRUE(spin_until(node, [&]() { status(false); flags(false); return !latest.can_arm && has(generic); },
+                           3000ms));
+    // EKF2's compass fault: named, and the generic reason goes
+    EXPECT_TRUE(spin_until(node, [&]() { status(false); flags(true); return has(compass) && !has(generic); }, 3000ms));
+    EXPECT_FALSE(latest.can_arm);
+    // PX4 passes again: no reason left over
+    EXPECT_TRUE(spin_until(node, [&]() { status(true); flags(false); return latest.can_arm; }, 3000ms));
+    EXPECT_FALSE(has(compass));
+    EXPECT_FALSE(has(generic));
+}
+
+// PX4 data stops (uXRCE-DDS link down): drone_core keeps publishing at 10 Hz, so every field it took from PX4 must
+// stop looking current within PX4_DATA_STALE_NS, say why, and never leave can_arm true.
+TEST(DroneStateBridgeTest, Px4DataStopsMarksStatusStaleAndCanArmFalse) {
+    auto node = std::make_shared<rclcpp::Node>("test_drone_state_px4_stale");
+    DroneState state(node.get(), "/test_px4s/fmu/", "test_drones");
+    auto status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>(
+        "/test_px4s/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
+    auto flags_pub = node->create_publisher<px4_msgs::msg::FailsafeFlags>(
+        "/test_px4s/fmu/out/failsafe_flags" + drone_core::px4_topic_suffix<px4_msgs::msg::FailsafeFlags>(), rclcpp::QoS(1).best_effort());
+    auto battery_pub = node->create_publisher<px4_msgs::msg::BatteryStatus>(
+        "/test_px4s/fmu/out/battery_status" + drone_core::px4_topic_suffix<px4_msgs::msg::BatteryStatus>(), rclcpp::QoS(1).best_effort());
+    drone_interfaces::msg::DroneState latest;
+    auto sub = node->create_subscription<drone_interfaces::msg::DroneState>(
+        "/test_drones/drone_state", rclcpp::QoS(10).best_effort(),
+        [&](const drone_interfaces::msg::DroneState::SharedPtr m) { latest = *m; });
+    auto px4_sends = [&]() {
+        px4_msgs::msg::VehicleStatus st{};
+        st.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+        st.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+        st.pre_flight_checks_pass = true;
+        status_pub->publish(st);
+        flags_pub->publish(px4_msgs::msg::FailsafeFlags{});
+        px4_msgs::msg::BatteryStatus b{};
+        b.voltage_v = 16.0f;
+        b.remaining = 0.9f;
+        battery_pub->publish(b);
+    };
+    auto stale_named = [&]() {
+        return std::any_of(latest.critical_failures.begin(), latest.critical_failures.end(),
+                           [](const std::string& f) { return f.find("PX4 data stale: vehicle_status") == 0; });
+    };
+    ASSERT_TRUE(spin_until(node, [&]() {
+        px4_sends();
+        return latest.can_arm && latest.nav_state == "AUTO_LOITER" && latest.battery_valid;
+    }, 3000ms));
+    EXPECT_EQ(latest.arming_state, "DISARMED");
+    EXPECT_EQ(latest.landing_state, "LANDED");
+    EXPECT_FALSE(stale_named());
+    EXPECT_TRUE(state.get_health().status_valid);
+
+    // PX4 stops: within 1.5 s (+ one 100 ms publish period) the status says so
+    const auto stopped = std::chrono::steady_clock::now();
+    ASSERT_TRUE(spin_until(node, [&]() { return !latest.can_arm; }, 4000ms));
+    const double took_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - stopped).count();
+    EXPECT_GE(took_s, 1.3);
+    EXPECT_LE(took_s, 1.8);
+    ASSERT_TRUE(spin_until(node, [&]() { return stale_named(); }, 500ms));
+    EXPECT_EQ(latest.arming_state, "DISARMED");   // last reported, marked not current by px4_data_problem
+    EXPECT_EQ(latest.landing_state, "UNKNOWN");
+    EXPECT_FALSE(latest.landed_state_valid);
+    EXPECT_EQ(latest.geofence_status, "UNKNOWN");
+    EXPECT_FALSE(latest.home_position_valid);
+    EXPECT_FALSE(state.get_health().status_valid);
+    EXPECT_FALSE(state.get_health().flags_valid);
+    EXPECT_NE(latest.px4_data_problem.find("vehicle_status"), std::string::npos);
+    EXPECT_NE(latest.px4_data_problem.find("failsafe_flags"), std::string::npos);
+    EXPECT_GT(latest.px4_data_age_s, 1.5f);
+    // battery_status is bridged at 1 Hz on PX4 v1.18 (dds_topics.yaml:21-23): stale after 3 s
+    ASSERT_TRUE(spin_until(node, [&]() {
+        return latest.px4_data_problem.find("battery_status") != std::string::npos;
+    }, 2500ms));
+    EXPECT_FALSE(latest.battery_valid);
+    EXPECT_EQ(latest.battery_warning, "UNKNOWN");
+
+    // PX4 data back: current again
+    ASSERT_TRUE(spin_until(node, [&]() { px4_sends(); return latest.can_arm && latest.px4_data_problem.empty(); },
+                           3000ms));
+    EXPECT_FALSE(stale_named());
+    EXPECT_EQ(latest.nav_state, "AUTO_LOITER");
+    EXPECT_GE(latest.px4_data_age_s, 0.0f);
+    EXPECT_LT(latest.px4_data_age_s, 0.5f);
+}
+
 TEST(DroneStateBridgeTest, CompassHeadingInvalidWhenNotGoodOrStale) {
     auto node = std::make_shared<rclcpp::Node>("test_compass_validity_node");
     DroneState state(node.get(), "/test_cmp_px4/fmu/", "test_cmp_drone");
 
     auto lpos_pub = node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-        "/test_cmp_px4/fmu/out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+        "/test_cmp_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(1).best_effort());
     drone_interfaces::msg::DroneState latest_msg;
     bool got_msg = false;
     auto state_sub = node->create_subscription<drone_interfaces::msg::DroneState>(
@@ -196,9 +453,9 @@ TEST(DroneStatePositionPathTest, GlobalPositionValidityGateAndStorage) {
     DroneState state(node.get(), "/test_gpos_px4/fmu/", "test_gpos_drone");
 
     auto gpos_pub = node->create_publisher<px4_msgs::msg::VehicleGlobalPosition>(
-        "/test_gpos_px4/fmu/out/vehicle_global_position", rclcpp::QoS(1).best_effort());
+        "/test_gpos_px4/fmu/out/vehicle_global_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleGlobalPosition>(), rclcpp::QoS(1).best_effort());
     auto status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/test_gpos_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/test_gpos_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
 
     px4_msgs::msg::VehicleStatus vs{};
     vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
@@ -210,6 +467,7 @@ TEST(DroneStatePositionPathTest, GlobalPositionValidityGateAndStorage) {
 
     // 1. eph above threshold (5.0 m): values are stored, but global position is invalid.
     px4_msgs::msg::VehicleGlobalPosition gpos{};
+    gpos.lat_lon_valid = gpos.alt_valid = true;   // PX4 v1.18 publishes invalid ones too
     gpos.lat = 47.397742;
     gpos.lon = 8.545594;
     gpos.alt = 488.5f;
@@ -257,6 +515,23 @@ TEST(DroneStatePositionPathTest, GlobalPositionValidityGateAndStorage) {
     EXPECT_DOUBLE_EQ(lat, 47.401234);
     EXPECT_DOUBLE_EQ(lon, 8.551234);
     EXPECT_FLOAT_EQ(alt, 512.75f);
+
+    // 4. PX4 v1.18 says invalid (lat_lon_valid / alt_valid false, EKF2.cpp:1326-1341) despite good eph/epv: invalid.
+    gpos.lat_lon_valid = false;
+    gpos_pub->publish(gpos);
+    ASSERT_TRUE(spin_until(node, [&]() {
+        return state.get_position_fix_state() == PositionFixState::ALT_VALID;
+    }));
+    EXPECT_FALSE(state.get_latest_global_position(lat, lon, alt));
+    gpos.lat_lon_valid = true;
+    gpos.alt_valid = false;
+    gpos_pub->publish(gpos);
+    ASSERT_TRUE(spin_until(node, [&]() {
+        return state.get_position_fix_state() == PositionFixState::LAT_LON_VALID;
+    }));
+    gpos.alt_valid = true;
+    gpos_pub->publish(gpos);
+    ASSERT_TRUE(spin_until(node, [&]() { return state.get_latest_global_position(lat, lon, alt); }));
     EXPECT_FALSE(state.get_home().valid);
 
     // 4. Armed: global position updates.
@@ -282,7 +557,7 @@ TEST(DroneStatePositionPathTest, LocalPositionVelocityAndYawValidity) {
     DroneState state(node.get(), "/test_lpos_px4/fmu/", "test_lpos_drone");
 
     auto lpos_pub = node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-        "/test_lpos_px4/fmu/out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+        "/test_lpos_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(1).best_effort());
 
     float x = 0.0f, y = 0.0f, z = 0.0f;
     float vx = 0.0f, vy = 0.0f, vz = 0.0f;
@@ -371,7 +646,7 @@ TEST(DroneStatePositionPathTest, LocalPositionSnapshotConsistency) {
     DroneState state(state_node.get(), "/test_snap_px4/fmu/", "test_snap_drone");
 
     auto lpos_pub = pub_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-        "/test_snap_px4/fmu/out/vehicle_local_position", rclcpp::QoS(10).best_effort());
+        "/test_snap_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(10).best_effort());
 
     rclcpp::executors::MultiThreadedExecutor exec(rclcpp::ExecutorOptions(), 2);
     exec.add_node(state_node);
@@ -440,7 +715,7 @@ TEST(DroneStatePositionPathTest, LocalPositionSnapshotConsistency) {
                               << " (total mismatches=" << mismatches << " / " << successful_reads << ")";
 }
 
-// Landed state from PX4's land detector (estimator_status_flags.cs_in_air on PX4 v1.15.4) + vehicle_status.
+// Landed state from PX4's land detector (vehicle_land_detected, bridged by PX4 v1.18) + vehicle_status.
 class LandedStateTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -449,10 +724,11 @@ protected:
         node = std::make_shared<rclcpp::Node>("test_landed_" + id);
         ns = "/t_land" + id + "_px4/fmu/";
         state = std::make_unique<DroneState>(node.get(), ns, "t_land" + id);
-        status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>(ns + "out/vehicle_status",
-                                                                          rclcpp::QoS(1).best_effort());
-        flags_pub = node->create_publisher<px4_msgs::msg::EstimatorStatusFlags>(ns + "out/estimator_status_flags",
-                                                                                rclcpp::QoS(1).best_effort());
+        status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>(
+            drone_core::px4_topic<px4_msgs::msg::VehicleStatus>(ns, "out/vehicle_status"), rclcpp::QoS(1).best_effort());
+        flags_pub = node->create_publisher<px4_msgs::msg::VehicleLandDetected>(
+            drone_core::px4_topic<px4_msgs::msg::VehicleLandDetected>(ns, "out/vehicle_land_detected"),
+            rclcpp::QoS(1).best_effort());
         state_sub = node->create_subscription<drone_interfaces::msg::DroneState>(
             "/t_land" + id + "/drone_state", rclcpp::QoS(10).best_effort(),
             [this](const drone_interfaces::msg::DroneState::SharedPtr m) { latest = *m; got = true; });
@@ -466,9 +742,9 @@ protected:
         status_pub->publish(vs);
     }
     void flags(bool in_air) {
-        px4_msgs::msg::EstimatorStatusFlags f{};
-        f.cs_in_air = in_air;
-        flags_pub->publish(f);
+        px4_msgs::msg::VehicleLandDetected m{};
+        m.landed = !in_air;
+        flags_pub->publish(m);
     }
     bool wait_for(LandingState want) {
         return spin_until(node, [&]() { return state->get_landing_state() == want; });
@@ -477,7 +753,7 @@ protected:
     std::string ns;
     std::unique_ptr<DroneState> state;
     rclcpp::Publisher<px4_msgs::msg::VehicleStatus>::SharedPtr status_pub;
-    rclcpp::Publisher<px4_msgs::msg::EstimatorStatusFlags>::SharedPtr flags_pub;
+    rclcpp::Publisher<px4_msgs::msg::VehicleLandDetected>::SharedPtr flags_pub;
     rclcpp::Subscription<drone_interfaces::msg::DroneState>::SharedPtr state_sub;
     drone_interfaces::msg::DroneState latest;
     bool got = false;
@@ -489,7 +765,7 @@ TEST_F(LandedStateTest, NoStatusIsUnknown) {
     ASSERT_TRUE(spin_until(node, [&]() { return got; }));
     EXPECT_EQ(latest.landing_state, "UNKNOWN");
     EXPECT_FALSE(latest.landed_state_valid);
-    EXPECT_EQ(latest.landed_source, "estimator_status_flags");
+    EXPECT_EQ(latest.landed_source, "vehicle_land_detected");
 }
 
 TEST_F(LandedStateTest, DisarmedIsLanded) {
@@ -523,11 +799,11 @@ TEST_F(LandedStateTest, InAirIsAirborneEvenIfTakeoffTimeZero) {
     ASSERT_TRUE(wait_for(LandingState::AIRBORNE));
 }
 
-TEST_F(LandedStateTest, ArmedWithoutEstimatorFlagsIsUnknown) {
+TEST_F(LandedStateTest, ArmedWithoutLandDetectedIsUnknown) {
     status(true, 1000);
     spin_until(node, [&]() { return false; }, 200ms);
     EXPECT_EQ(state->get_landing_state(), LandingState::UNKNOWN);
-    EXPECT_NE(state->landed_state_problem().find("PX4 landed state unknown: no estimator_status_flags received"),
+    EXPECT_NE(state->landed_state_problem().find("PX4 landed state unknown: no vehicle_land_detected received"),
               std::string::npos) << state->landed_state_problem();
 }
 
@@ -535,10 +811,14 @@ TEST_F(LandedStateTest, StaleFlagsAfter3sIsUnknown) {
     flags(true);
     status(true, 1000);
     ASSERT_TRUE(wait_for(LandingState::AIRBORNE));
-    ASSERT_TRUE(spin_until(node, [&]() { return state->get_landing_state() == LandingState::UNKNOWN; }, 3500ms));
-    EXPECT_NE(state->landed_state_problem().find("estimator_status_flags stale"), std::string::npos)
+    // vehicle_status keeps coming (it has its own 1.5 s staleness): only the land detector input goes stale
+    ASSERT_TRUE(spin_until(node, [&]() {
+        status(true, 1000);
+        return state->get_landing_state() == LandingState::UNKNOWN;
+    }, 3500ms));
+    EXPECT_NE(state->landed_state_problem().find("vehicle_land_detected stale"), std::string::npos)
         << state->landed_state_problem();
-    ASSERT_TRUE(spin_until(node, [&]() { return got && latest.landing_state == "UNKNOWN"; }));
+    ASSERT_TRUE(spin_until(node, [&]() { status(true, 1000); return got && latest.landing_state == "UNKNOWN"; }));
     EXPECT_FALSE(latest.landed_state_valid);
     flags(true);   // input back: known again at once
     ASSERT_TRUE(wait_for(LandingState::AIRBORNE));
@@ -549,14 +829,14 @@ TEST_F(LandedStateTest, DisarmedInAirLatchesOnDisarmWhileInAirAndClearsOnArm) {
     status(true, 1000);
     ASSERT_TRUE(wait_for(LandingState::AIRBORNE));
     EXPECT_FALSE(state->disarmed_in_air());
-    status(false, 0, DroneState::DISARM_KILL_SWITCH);
+    status(false, 0, px4_msgs::msg::VehicleStatus::ARM_DISARM_REASON_KILL_SWITCH);
     ASSERT_TRUE(spin_until(node, [&]() { return state->disarmed_in_air(); }));
     EXPECT_EQ(state->last_disarm_reason(), "KILL_SWITCH");
     EXPECT_EQ(state->get_landing_state(), LandingState::LANDED);   // PX4's view: disarmed = landed
     ASSERT_TRUE(spin_until(node, [&]() { return got && latest.disarmed_in_air; }));
     EXPECT_EQ(latest.last_disarm_reason, "KILL_SWITCH");
     flags(false);   // land detector reports landed once disarmed; the latch stays
-    status(false, 0, DroneState::DISARM_KILL_SWITCH);
+    status(false, 0, px4_msgs::msg::VehicleStatus::ARM_DISARM_REASON_KILL_SWITCH);
     spin_until(node, [&]() { return false; }, 200ms);
     EXPECT_TRUE(state->disarmed_in_air());
     status(true, 0);   // re-arm clears it
@@ -569,21 +849,20 @@ TEST_F(LandedStateTest, DisarmedInAirNotLatchedAfterNormalLanding) {
     ASSERT_TRUE(wait_for(LandingState::AIRBORNE));
     flags(false);
     ASSERT_TRUE(wait_for(LandingState::LANDED));
-    status(false, 0, DroneState::DISARM_AUTO_DISARM_LAND);
-    ASSERT_TRUE(spin_until(node, [&]() { return state->last_disarm_reason() == "AUTO_DISARM_LAND"; }));
+    status(false, 0, px4_msgs::msg::VehicleStatus::ARM_DISARM_REASON_LANDING);
+    ASSERT_TRUE(spin_until(node, [&]() { return state->last_disarm_reason() == "LANDING"; }));
     EXPECT_FALSE(state->disarmed_in_air());
 }
 
 TEST(DroneStateEnumsTest, DisarmReasonNamesFollowPx4CommanderValues) {
-    // PX4 v1.15.4 Commander.cpp:655 writes arm_disarm_reason_t; its auto-disarm after landing is 6, which
-    // VehicleStatus.msg calls SAFETY_BUTTON
-    EXPECT_EQ(DroneState::disarm_reason_name(6), "AUTO_DISARM_LAND");
-    EXPECT_EQ(DroneState::disarm_reason_name(7), "AUTO_DISARM_PREFLIGHT");
+    // PX4 v1.18 Commander writes arm_disarm_reason_t, asserted equal to VehicleStatus ARM_DISARM_REASON_*
+    // (Commander.cpp:617-637); v1.15.4's 0 and 9-12 (standby, lockdown, failure detector, shutdown, unit test) are gone
+    EXPECT_EQ(DroneState::disarm_reason_name(6), "LANDING");
+    EXPECT_EQ(DroneState::disarm_reason_name(7), "PREFLIGHT_INACTION");
     EXPECT_EQ(DroneState::disarm_reason_name(8), "KILL_SWITCH");
-    EXPECT_EQ(DroneState::disarm_reason_name(9), "LOCKDOWN");
-    EXPECT_EQ(DroneState::disarm_reason_name(10), "FAILURE_DETECTOR");
+    EXPECT_EQ(DroneState::disarm_reason_name(9), "REASON_9");
     EXPECT_EQ(DroneState::disarm_reason_name(13), "RC_BUTTON");
-    EXPECT_EQ(DroneState::disarm_reason_name(14), "REASON_14");
+    EXPECT_EQ(DroneState::disarm_reason_name(14), "FAILSAFE");
 }
 
 TEST_F(LandedStateTest, DisarmedInAirNotLatchedForAutoDisarmJustAfterTouchdown) {
@@ -592,8 +871,8 @@ TEST_F(LandedStateTest, DisarmedInAirNotLatchedForAutoDisarmJustAfterTouchdown) 
     ASSERT_TRUE(wait_for(LandingState::AIRBORNE));
     flags(false);
     ASSERT_TRUE(wait_for(LandingState::LANDED));
-    status(false, 0, 6);   // the raw value PX4 v1.15.4 sends for its auto-disarm after landing
-    ASSERT_TRUE(spin_until(node, [&]() { return state->last_disarm_reason() == "AUTO_DISARM_LAND"; }));
+    status(false, 0, 6);   // the raw value PX4 sends for its auto-disarm after landing (ARM_DISARM_REASON_LANDING)
+    ASSERT_TRUE(spin_until(node, [&]() { return state->last_disarm_reason() == "LANDING"; }));
     EXPECT_FALSE(state->disarmed_in_air());
 }
 
@@ -603,7 +882,7 @@ TEST_F(LandedStateTest, DisarmedInAirLatchesWhenPx4LandedFlipArrivesBeforeTheDis
     ASSERT_TRUE(wait_for(LandingState::AIRBORNE));
     flags(false);   // PX4: landed = !armed, published by EKF2 before the disarm reached us
     ASSERT_TRUE(wait_for(LandingState::LANDED));
-    status(false, 0, DroneState::DISARM_COMMAND_EXTERNAL);
+    status(false, 0, px4_msgs::msg::VehicleStatus::ARM_DISARM_REASON_COMMAND_EXTERNAL);
     ASSERT_TRUE(spin_until(node, [&]() { return state->last_disarm_reason() == "COMMAND_EXTERNAL"; }));
     EXPECT_TRUE(state->disarmed_in_air());
 }
@@ -615,7 +894,7 @@ TEST_F(LandedStateTest, DisarmedInAirNotLatchedForCommandedDisarmAfterLanding) {
     flags(false);
     ASSERT_TRUE(wait_for(LandingState::LANDED));
     spin_until(node, [&]() { flags(false); return false; }, 800ms);   // on the ground past the window
-    status(false, 0, DroneState::DISARM_COMMAND_EXTERNAL);
+    status(false, 0, px4_msgs::msg::VehicleStatus::ARM_DISARM_REASON_COMMAND_EXTERNAL);
     ASSERT_TRUE(spin_until(node, [&]() { return state->last_disarm_reason() == "COMMAND_EXTERNAL"; }));
     EXPECT_FALSE(state->disarmed_in_air());
 }
@@ -624,34 +903,35 @@ TEST_F(LandedStateTest, DisarmedInAirLatchesOnForcedStopWhileLandedStateUnknown)
     status(true, 1000);   // armed, no land detector input: UNKNOWN
     spin_until(node, [&]() { return false; }, 100ms);
     ASSERT_EQ(state->get_landing_state(), LandingState::UNKNOWN);
-    status(false, 0, DroneState::DISARM_FAILURE_DETECTOR);
+    status(false, 0, px4_msgs::msg::VehicleStatus::ARM_DISARM_REASON_FAILSAFE);
     ASSERT_TRUE(spin_until(node, [&]() { return state->disarmed_in_air(); }));
-    EXPECT_EQ(state->last_disarm_reason(), "FAILURE_DETECTOR");
+    EXPECT_EQ(state->last_disarm_reason(), "FAILSAFE");
     // A commanded disarm while unknown is not latched: it is usually a normal one on the ground
     status(true, 1000);
     spin_until(node, [&]() { return false; }, 100ms);
-    status(false, 0, DroneState::DISARM_COMMAND_EXTERNAL);
+    status(false, 0, px4_msgs::msg::VehicleStatus::ARM_DISARM_REASON_COMMAND_EXTERNAL);
     ASSERT_TRUE(spin_until(node, [&]() { return state->last_disarm_reason() == "COMMAND_EXTERNAL"; }));
     EXPECT_FALSE(state->disarmed_in_air());
 }
 
-TEST(LandedStateSourceTest, VehicleLandDetectedSourceUsesLandedBit) {
-    auto node = std::make_shared<rclcpp::Node>("test_landed_vld", rclcpp::NodeOptions().parameter_overrides(
-        {rclcpp::Parameter("landed_source", "vehicle_land_detected")}));
+// EKF2's copy of the landed bit (estimator_status_flags.cs_in_air, the source on PX4 v1.15.4, which didn't bridge
+// vehicle_land_detected) is not a landed state source any more.
+TEST(LandedStateSourceTest, VehicleLandDetectedIsTheSource) {
+    auto node = std::make_shared<rclcpp::Node>("test_landed_vld");
     DroneState state(node.get(), "/t_vld_px4/fmu/", "t_vld");
     EXPECT_EQ(state.landed_source(), "vehicle_land_detected");
-    auto status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>("/t_vld_px4/fmu/out/vehicle_status",
+    auto status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>("/t_vld_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(),
                                                                            rclcpp::QoS(1).best_effort());
     auto flags_pub = node->create_publisher<px4_msgs::msg::EstimatorStatusFlags>(
-        "/t_vld_px4/fmu/out/estimator_status_flags", rclcpp::QoS(1).best_effort());
+        "/t_vld_px4/fmu/out/estimator_status_flags" + drone_core::px4_topic_suffix<px4_msgs::msg::EstimatorStatusFlags>(), rclcpp::QoS(1).best_effort());
     auto ld_pub = node->create_publisher<px4_msgs::msg::VehicleLandDetected>(
-        "/t_vld_px4/fmu/out/vehicle_land_detected", rclcpp::QoS(1).best_effort());
+        "/t_vld_px4/fmu/out/vehicle_land_detected" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLandDetected>(), rclcpp::QoS(1).best_effort());
     px4_msgs::msg::VehicleStatus vs{};
     vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
     vs.takeoff_time = 1000;
     status_pub->publish(vs);
     px4_msgs::msg::EstimatorStatusFlags f{};
-    f.cs_in_air = true;   // ignored with this source
+    f.cs_in_air = true;   // ignored
     flags_pub->publish(f);
     spin_until(node, [&]() { return false; }, 200ms);
     EXPECT_EQ(state.get_landing_state(), LandingState::UNKNOWN);
@@ -679,9 +959,9 @@ protected:
             value = it->second;
             return true;
         });
-        failsafe_pub = node->create_publisher<px4_msgs::msg::FailsafeFlags>(ns + "out/failsafe_flags",
+        failsafe_pub = node->create_publisher<px4_msgs::msg::FailsafeFlags>(drone_core::px4_topic<px4_msgs::msg::FailsafeFlags>(ns, "out/failsafe_flags"),
                                                                           rclcpp::QoS(1).best_effort());
-        status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>(ns + "out/vehicle_status",
+        status_pub = node->create_publisher<px4_msgs::msg::VehicleStatus>(drone_core::px4_topic<px4_msgs::msg::VehicleStatus>(ns, "out/vehicle_status"),
                                                                           rclcpp::QoS(1).best_effort());
     }
     // PX4 reports manual_control_signal_lost; returns DroneState's failsafe_reasons once it has the message.
@@ -764,7 +1044,7 @@ TEST(DroneStateTrafficFieldsTest, PublishesAltitudeEllipsoidAndTrafficState) {
     DroneState state(node.get(), "/test_tf_px4/fmu/", "test_tf_drone");
 
     auto gpos_pub = node->create_publisher<px4_msgs::msg::VehicleGlobalPosition>(
-        "/test_tf_px4/fmu/out/vehicle_global_position", rclcpp::QoS(1).best_effort());
+        "/test_tf_px4/fmu/out/vehicle_global_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleGlobalPosition>(), rclcpp::QoS(1).best_effort());
 
     drone_interfaces::msg::DroneState latest{};
     bool got = false;
@@ -781,6 +1061,7 @@ TEST(DroneStateTrafficFieldsTest, PublishesAltitudeEllipsoidAndTrafficState) {
 
     state.set_traffic_state("AVOIDING");
     px4_msgs::msg::VehicleGlobalPosition gpos{};
+    gpos.lat_lon_valid = gpos.alt_valid = true;   // PX4 v1.18 publishes invalid ones too
     gpos.lat = 0.01;
     gpos.lon = 0.02;
     gpos.alt = 430.0f;
@@ -796,6 +1077,55 @@ TEST(DroneStateTrafficFieldsTest, PublishesAltitudeEllipsoidAndTrafficState) {
     EXPECT_FLOAT_EQ(latest.altitude_ellipsoid, 400.0f);
     EXPECT_FLOAT_EQ(state.get_latest_altitude_ellipsoid(), 400.0f);
     EXPECT_EQ(latest.traffic_state, "AVOIDING");
+}
+
+TEST(DroneStateBatteryTest, FailedOrUnhealthyBatteryIsNamedNotUnknownOrNone) {
+    using px4_msgs::msg::BatteryStatus;
+    auto node = std::make_shared<rclcpp::Node>("test_battery_fault_node");
+    DroneState state(node.get(), "/test_bat/fmu/", "test_bat_drone");
+    auto bat_pub = node->create_publisher<BatteryStatus>("/test_bat/fmu/out/battery_status" + drone_core::px4_topic_suffix<px4_msgs::msg::BatteryStatus>(), rclcpp::QoS(1).best_effort());
+    auto fs_pub = node->create_publisher<px4_msgs::msg::FailsafeFlags>(
+        "/test_bat/fmu/out/failsafe_flags" + drone_core::px4_topic_suffix<px4_msgs::msg::FailsafeFlags>(), rclcpp::QoS(1).best_effort());
+    DroneState::BatteryData bd;
+    auto warning_is = [&](const char* want) {
+        return spin_until(node, [&]() { return state.get_battery_data(bd) && bd.warning == want; });
+    };
+
+    // battery_status.warning FAILED / STATE_UNHEALTHY with a healthy charge: named, never "UNKNOWN".
+    BatteryStatus bat{};
+    bat.voltage_v = 15.8f;
+    bat.remaining = 0.9f;
+    bat.warning = BatteryStatus::WARNING_FAILED;
+    bat_pub->publish(bat);
+    EXPECT_TRUE(warning_is("FAILED")) << bd.warning;
+    bat.warning = BatteryStatus::STATE_UNHEALTHY;
+    bat_pub->publish(bat);
+    EXPECT_TRUE(warning_is("UNHEALTHY")) << bd.warning;
+
+    // A fault bit makes PX4 call the battery unhealthy even with warning NONE.
+    bat.warning = BatteryStatus::WARNING_NONE;
+    bat.faults = 1;
+    bat_pub->publish(bat);
+    EXPECT_TRUE(warning_is("UNHEALTHY")) << bd.warning;
+    bat.faults = 0;
+    bat_pub->publish(bat);
+    EXPECT_TRUE(warning_is("NONE")) << bd.warning;
+
+    // battery_status says NONE but PX4's failsafe flags say unhealthy / FAILED: the worse one wins.
+    px4_msgs::msg::FailsafeFlags fs{};
+    fs.battery_unhealthy = true;
+    fs_pub->publish(fs);
+    EXPECT_TRUE(warning_is("UNHEALTHY")) << bd.warning;
+    fs.battery_warning = BatteryStatus::WARNING_FAILED;
+    fs_pub->publish(fs);
+    EXPECT_TRUE(warning_is("FAILED")) << bd.warning;
+
+    // Cleared by PX4: back to NONE (charging is not a warning in PX4's battery check).
+    fs = px4_msgs::msg::FailsafeFlags{};
+    fs_pub->publish(fs);
+    bat.warning = BatteryStatus::STATE_CHARGING;
+    bat_pub->publish(bat);
+    EXPECT_TRUE(warning_is("NONE")) << bd.warning;
 }
 
 int main(int argc, char** argv) {

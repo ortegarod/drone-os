@@ -3,7 +3,7 @@
  * @brief PX4-native actions: takeoff (NAV_TAKEOFF), hold (Hold mode), go-to (DO_REPOSITION), orbit (DO_ORBIT).
  *
  * drone_core only sends the command; PX4's own flight modes fly it, so the vehicle keeps flying safely if
- * drone_core dies. Sources: PX4 v1.15.4 (~/ref/PX4-Autopilot-v1.15.4/src/modules/...).
+ * drone_core dies. Sources: PX4 v1.18.0 (src/modules/...).
  * All commands go over the bridged in/vehicle_command (uxrce_dds_client/dds_topics.yaml:139).
  */
 

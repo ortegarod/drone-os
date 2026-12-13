@@ -14,18 +14,21 @@ Interfaces:
   Pub : /<drone>/onboard_flights      (std_msgs/msg/String JSON, RELIABLE + TRANSIENT_LOCAL)
   Srv : /<drone>/get_onboard_flight   (drone_interfaces/srv/GetOnboardFlight, chunked JSONL)
 
-PX4 v1.15.4 & ROS 2 Humble references:
+PX4 v1.18.0 & ROS 2 Humble references (PX4 paths relative to the v1.18.0 tree):
   - ULog file header (16 B): 7 B magic "ULog\\x01\\x12\\x35" + 1 B version (0x01) + uint64_t start_us
-    (docs/en/dev_log/ulog_file_format.md:45-56).
+    (docs/en/dev_log/ulog_file_format.md:56-66).
   - PX4 logger lifecycle: in arming-based modes (while_armed / boot_until_disarm), disarm triggers
     initialize_load_output(PrintLoadReason::Postflight) with a 1 s delay (_next_load_print = now + 1_s)
     before stop_log_file(LogType::Full) flushes postflight perf counters and closes the .ulg file
-    (src/modules/logger/logger.cpp:654-656, 731-735, 1128-1156, 1453-1466, 1611-1628).
-    Timestamped logs live under <LOG_ROOT>/<YYYY-MM-DD>/<HH_MM_SS>.ulg (:1271, 1323).
-  - MAVLink log download/hash fallback on companion hardware: LOG_REQUEST_LIST (start=0 forces fresh
-    directory scan of kLogRoot, src/modules/mavlink/mavlink_log_handler.cpp:136-176, 462-516) ->
-    LOG_ENTRY (id, num_logs, last_log_num, time_utc, size; :263-294) -> LOG_REQUEST_DATA / LOG_DATA
-    (90 B payload chunks; :179-236, 297-321) -> LOG_REQUEST_END (:253-260).
+    (src/modules/logger/logger.cpp:664-667, 738-746, 1172-1182, 1430-1467, 1519-1545, 1673-1694).
+    Timestamped logs live under <LOG_ROOT>/<YYYY-MM-DD>/<HH_MM_SS>.ulg (:1261, 1347).
+  - MAVLink log download/hash fallback on companion hardware (src/modules/mavlink/mavlink_log_handler.cpp):
+    every LOG_REQUEST_LIST rebuilds the log list from a directory scan, whatever its start (:269-288,
+    create_log_list_file :385-456); ids follow directory-read order and time_utc is the file mtime (:458-499).
+    LOG_ENTRY carries num_logs = the number of logs and last_log_num = num_logs when end = 0xFFFF (else the
+    requested end) (:283, :501-510) — not count-1. LOG_REQUEST_DATA reopens the file only when its id differs
+    from the open one (:312-331); 90 B LOG_DATA chunks (:213-267); LOG_REQUEST_END only idles (:352-362); the
+    open file is closed once it has been sent to its end (:124-129).
   - ROS 2 QoS compatibility: /<drone>/drone_state is published BEST_EFFORT (drone_state.cpp:175-177),
     requiring a BEST_EFFORT subscription; /<drone>/onboard_flights uses RELIABLE + TRANSIENT_LOCAL
     durability plus periodic 5 s republication for late-joining and rosbridge subscribers
@@ -90,6 +93,81 @@ class UlogAbortedError(RuntimeError):
         self.bytes_downloaded = int(bytes_downloaded or 0)
         self.log_id = log_id
         self.time_utc = time_utc
+
+
+class UlogPartial:
+    """One flight's partial MAVLink .ulg download, kept on disk so the next attempt continues where the last one
+    stopped, also after a spooler restart: <path> holds the bytes received in order from offset 0, <path>.json the
+    PX4 log they belong to ((time_utc, size); PX4 renumbers log ids per listing) and the offset last fsync'd.
+    A sha256 state can't be saved, so open() hashes the kept bytes again (local disk, ~1 s per 200 MB)."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.state_path = self.path.with_name(self.path.name + ".json")
+        self.offset = 0
+        self._fp = None
+
+    def open(self, key):
+        """Return (hasher, offset, header_buf) for the PX4 log `key`; anything kept for another log is dropped."""
+        key = [int(key[0]), int(key[1])]
+        offset = 0
+        try:
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if state.get("key") == key and 0 <= int(state.get("offset", 0)) <= self.path.stat().st_size:
+                offset = int(state["offset"])
+        except (OSError, ValueError, TypeError, AttributeError):
+            offset = 0
+        self.close()
+        self._fp = open(self.path, "r+b" if offset else "w+b")
+        self._fp.truncate(offset)  # bytes written after the last checkpoint may not have reached the disk
+        hasher = hashlib.sha256()
+        self._fp.seek(0)
+        remaining = offset
+        while remaining:
+            buf = self._fp.read(min(remaining, 1 << 20))
+            if not buf:
+                raise OSError(f"{self.path} shorter than its checkpoint {offset}")
+            hasher.update(buf)
+            remaining -= len(buf)
+        self._fp.seek(0)
+        header_buf = bytearray(self._fp.read(min(offset, 16)))
+        self._fp.seek(offset)
+        self.offset = offset
+        self._write_state(key)
+        self._key = key
+        return hasher, offset, header_buf
+
+    def append(self, raw):
+        self._fp.write(raw)
+        self.offset += len(raw)
+
+    def checkpoint(self):
+        if self._fp is None:
+            return
+        self._fp.flush()
+        os.fsync(self._fp.fileno())
+        self._write_state(self._key)
+
+    def _write_state(self, key):
+        tmp = self.state_path.with_name(self.state_path.name + ".tmp")
+        tmp.write_text(json.dumps({"key": key, "offset": self.offset}), encoding="utf-8")
+        os.replace(tmp, self.state_path)
+
+    def close(self):
+        if self._fp is not None:
+            try:
+                self._fp.close()
+            finally:
+                self._fp = None
+
+    def discard(self):
+        self.close()
+        for p in (self.path, self.state_path):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
 
 _PY_LOG = logging.getLogger("flight_spooler")
 _SAFE_FLIGHT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -219,7 +297,7 @@ def resolve_sitl_ulog(
     """Locate, wait for postflight flush/close, and hash the completed flight's PX4 .ulg file.
 
     PX4 logger delays stop_log_file(LogType::Full) by 1 s after disarm to record Postflight CPU load
-    (logger.cpp:1150-1153, 1624, 731-735). Discovery and stability check each get their own monotonic
+    (v1.18 logger.cpp:1177-1179, 1690-1693, 738-746). Discovery and stability check each get their own monotonic
     deadline; if the file is still changing when the settle deadline expires, returns (None, None, None)
     with px4_ulog_status='not_stable' rather than hashing a partial log.
     """
@@ -349,9 +427,9 @@ def _is_target_px4_heartbeat(msg, sysid):
 
 def matching_log_entries(entries, min_mtime, max_mtime, exclude_ids=None, exclude_mtimes=None):
     """LOG_ENTRY (id, time_utc, size) tuples that can be this flight's log: mtime in [min_mtime, max_mtime], not
-    empty, and not a log another flight already claimed. Claims are matched by mtime: PX4 v1.15 numbers its logs in
-    directory-scan order on every LOG_REQUEST_LIST (MavlinkLogHandler::_init_list_helper), so a new log can take an
-    id a past flight's log had, and excluding by id dropped the new flight's own log ("not_found")."""
+    empty, and not a log another flight already claimed. Claims are matched by mtime: PX4 numbers its logs in
+    directory-scan order on every LOG_REQUEST_LIST (v1.18 mavlink_log_handler.cpp:269-288, 385-499), so a new log can
+    take an id a past flight's log had, and excluding by id dropped the new flight's own log ("not_found")."""
     ids, mtimes = set(exclude_ids or ()), {int(t) for t in (exclude_mtimes or ())}
     return [
         e for e in entries
@@ -377,6 +455,7 @@ def resolve_mavlink_ulog(
     max_bytes=DEFAULT_ULOG_MAX_BYTES,
     abort_event=None,
     progress_cb=None,
+    resume=None,
     conn_factory=None,
     clock=None,
     sleep=None,
@@ -448,11 +527,15 @@ def resolve_mavlink_ulog(
         if not got_hb:
             raise UlogStallError(f"Timed out waiting {hb_wait:.1f}s for PX4 HEARTBEAT from sysid={sysid} compid=1")
 
-        # start=0 forces PX4 MavlinkLogHandler::_log_request_list to rescan kLogRoot (mavlink_log_handler.cpp:143-159).
+        # PX4 rescans its log directory and renumbers the logs on every LOG_REQUEST_LIST, whatever its start
+        # (v1.18 mavlink_log_handler.cpp:269-288), so entries of two lists must never be mixed: on a gap, discard
+        # what we have and ask for the whole list again. The list is complete when ids 0..num_logs-1 have all
+        # arrived; last_log_num is not used (v1.18 sends num_logs there for end=0xFFFF, :283, :508; v1.15 sent
+        # num_logs-1).
         sent_request = True
         conn.mav.log_request_list_send(sysid, 1, 0, 0xFFFF)
         entries = {}
-        expected_last = None
+        num_logs = None
         list_deadline = _clock() + 6.0
         if explicit_deadline is not None:
             list_deadline = min(explicit_deadline, list_deadline)
@@ -465,39 +548,40 @@ def resolve_mavlink_ulog(
                 timeout=max(0.05, min(0.5, list_deadline - t_before)),
             )
             if msg is None:
-                if expected_last is not None and len(entries) >= expected_last + 1:
+                if num_logs is not None and len(entries) >= num_logs:
                     break
                 if (_clock() - t_before) < 1e-3 and _clock() < list_deadline:
                     _sleep(min(0.2, max(0.001, list_deadline - _clock())))
                     if _clock() >= list_deadline:
                         break
-                missing_start = (
-                    next((i for i in range(expected_last + 1) if i not in entries), 0)
-                    if expected_last is not None and entries
-                    else 0
-                )
-                req_end = expected_last if expected_last is not None and entries else 0xFFFF
-                conn.mav.log_request_list_send(sysid, 1, missing_start, req_end)
+                entries = {}
+                num_logs = None
+                conn.mav.log_request_list_send(sysid, 1, 0, 0xFFFF)
                 continue
             if hasattr(msg, "get_srcSystem") and msg.get_srcSystem() != sysid:
                 continue
-            if int(msg.num_logs) == 0:
+            n = int(msg.num_logs)
+            if n == 0:
                 if isinstance(status_out, dict):
                     status_out["px4_ulog_status"] = "not_found"
                 _warn_log(logger, f"MAVLink LOG_ENTRY reported 0 logs on sysid={sysid}")
                 return None, None, None
-            entries[int(msg.id)] = (int(msg.id), int(msg.time_utc), int(msg.size))
-            expected_last = int(msg.last_log_num)
-            if expected_last is not None and expected_last in entries and len(entries) >= expected_last + 1:
+            if num_logs is not None and n != num_logs:
+                entries = {}  # a newer scan: its ids need not match the old ones
+            num_logs = n
+            lid = int(msg.id)
+            if 0 <= lid < n:
+                entries[lid] = (lid, int(msg.time_utc), int(msg.size))
+            if len(entries) >= num_logs:
                 break
 
-        if not entries or (expected_last is not None and len(entries) < expected_last + 1):
+        if not entries or num_logs is None or len(entries) < num_logs:
             if isinstance(status_out, dict):
                 status_out["px4_ulog_status"] = "not_found"
             _warn_log(
                 logger,
                 f"incomplete or empty MAVLink LOG_ENTRY list from sysid={sysid} "
-                f"(got {len(entries)}/{(expected_last + 1) if expected_last is not None else '?'}); failing closed",
+                f"(got {len(entries)}/{num_logs if num_logs is not None else '?'}); failing closed",
             )
             return None, None, None
 
@@ -556,6 +640,30 @@ def resolve_mavlink_ulog(
         if progress_cb is not None:
             progress_cb(0, int(total_size), int(log_id), mtime_iso)
 
+        # Resume a previous attempt of the same PX4 file (ids are renumbered per list; match on mtime + size).
+        hasher = hashlib.sha256()
+        offset = 0
+        header_buf = bytearray()
+        if resume is not None:
+            hasher, offset, header_buf = resume.open((time_utc, total_size))
+            if offset:
+                _warn_log(logger, f"resuming MAVLink log id={log_id} at {offset}/{total_size} B")
+
+        def _save_resume():
+            if resume is not None:
+                resume.checkpoint()
+
+        # PX4 keeps the file of the last LOG_REQUEST_DATA open and reuses it while the requested id is the same
+        # (v1.18 mavlink_log_handler.cpp:312-331); it closes it only once sent to its end (:124-129). The list we
+        # just took renumbered the logs, so after an interrupted download the open file can be another log under
+        # this id. Asking for one byte of another log first makes PX4 reopen this id from the new list. With a
+        # single log on the card there is no other id to ask for; a stale file is then a log deleted since an
+        # interrupted download: if it is shorter, PX4 stops at its size (:238-241) and the download stalls (fails
+        # closed); a longer one is not detected.
+        if num_logs >= 2:
+            conn.mav.log_request_data_send(sysid, 1, 1 if log_id == 0 else 0, 0, 1)
+
+        start_offset = offset
         dl_start = _clock()
         if explicit_deadline is not None:
             deadline = explicit_deadline
@@ -563,122 +671,133 @@ def resolve_mavlink_ulog(
         else:
             eff_min_rate = max(1.0, float(min_rate_bps))
             eff_max_s = max(5.0, float(max_s))
-            budget_s = min(eff_max_s, max(60.0, float(total_size) / eff_min_rate + 30.0))
+            budget_s = min(eff_max_s, max(60.0, float(total_size - offset) / eff_min_rate + 30.0))
             deadline = dl_start + budget_s
 
         eff_stall_s = max(0.2, float(stall_s))
         if timeout_s is not None:
             eff_stall_s = min(eff_stall_s, max(0.2, float(timeout_s)))
 
-        hasher = hashlib.sha256()
-        offset = 0
-        header_buf = bytearray()
         window = 64 * 1024
         last_progress_mono = dl_start
         last_cb_mono = dl_start
-        last_cb_ofs = 0
+        last_cb_ofs = offset
 
-        while offset < total_size and _clock() < deadline:
-            _check_abort(offset, int(log_id), mtime_iso)
-            req_cnt = min(window, total_size - offset)
-            conn.mav.log_request_data_send(sysid, 1, log_id, offset, req_cnt)
-            win_end = offset + req_cnt
-            gap_req_offset = None
-            gap_req_mono = None
-            while offset < win_end and _clock() < deadline:
+        try:
+            while offset < total_size and _clock() < deadline:
                 _check_abort(offset, int(log_id), mtime_iso)
-                t_before = _clock()
-                stall_deadline = last_progress_mono + eff_stall_s
-                wait_t = max(0.05, min(0.5, deadline - t_before, stall_deadline - t_before))
-                pkt = conn.recv_match(
-                    type=["LOG_DATA"],
-                    blocking=True,
-                    timeout=wait_t,
-                )
-                if pkt is None:
-                    if (_clock() - t_before) < 1e-3 and _clock() < min(deadline, stall_deadline):
-                        _sleep(min(0.2, max(0.001, min(deadline, stall_deadline) - _clock())))
-                    now_m = _clock()
+                req_cnt = min(window, total_size - offset)
+                conn.mav.log_request_data_send(sysid, 1, log_id, offset, req_cnt)
+                win_end = offset + req_cnt
+                gap_req_offset = None
+                gap_req_mono = None
+                while offset < win_end and _clock() < deadline:
                     _check_abort(offset, int(log_id), mtime_iso)
-                    if (now_m - last_progress_mono) >= eff_stall_s:
-                        if isinstance(status_out, dict):
-                            status_out["px4_ulog_bytes"] = int(offset)
-                        raise UlogStallError(
-                            f"MAVLink LOG_DATA stalled for {now_m - last_progress_mono:.1f}s at {offset}/{total_size} B (id={log_id})",
-                            bytes_downloaded=offset,
-                            log_id=int(log_id),
-                            time_utc=mtime_iso,
-                        )
-                    if now_m < deadline:
-                        conn.mav.log_request_data_send(sysid, 1, log_id, offset, win_end - offset)
-                        gap_req_offset = offset
-                        gap_req_mono = now_m
-                    continue
-                if hasattr(pkt, "get_srcSystem") and pkt.get_srcSystem() != sysid:
-                    continue
-                if int(pkt.id) != log_id:
-                    continue
-                pkt_ofs = int(pkt.ofs)
-                pkt_cnt = int(pkt.count)
-                if pkt_cnt <= 0:
-                    break
-                raw = bytes(pkt.data[:pkt_cnt])
-                if pkt_ofs == offset:
-                    if len(header_buf) < 16:
-                        need = 16 - len(header_buf)
-                        header_buf.extend(raw[:need])
-                        if len(header_buf) >= 16 and parse_ulog_header(header_buf) is None:
-                            raise ValueError(f"Invalid ULog v1 magic in MAVLink log id={log_id}")
-                    hasher.update(raw)
-                    offset += pkt_cnt
-                    now_p = _clock()
-                    last_progress_mono = now_p
-                    if gap_req_offset is not None and offset > gap_req_offset:
-                        gap_req_offset = None
-                        gap_req_mono = None
-                    if progress_cb is not None and (
-                        offset == total_size or (now_p - last_cb_mono) >= 1.0 or (offset - last_cb_ofs) >= window
-                    ):
-                        last_cb_mono = now_p
-                        last_cb_ofs = offset
-                        progress_cb(int(offset), int(total_size), int(log_id), mtime_iso)
-                elif pkt_ofs > offset:
-                    # Dropped frame: re-request once per gap and ignore further out-of-order packets
-                    # until the gap fills or GAP_REREQUEST_COOLDOWN_S passes.
-                    now_m = _clock()
-                    if (now_m - last_progress_mono) >= eff_stall_s:
-                        if isinstance(status_out, dict):
-                            status_out["px4_ulog_bytes"] = int(offset)
-                        raise UlogStallError(
-                            f"MAVLink LOG_DATA stalled for {now_m - last_progress_mono:.1f}s at {offset}/{total_size} B (id={log_id})",
-                            bytes_downloaded=offset,
-                            log_id=int(log_id),
-                            time_utc=mtime_iso,
-                        )
-                    if gap_req_offset != offset or gap_req_mono is None or (now_m - gap_req_mono) >= GAP_REREQUEST_COOLDOWN_S:
-                        conn.mav.log_request_data_send(sysid, 1, log_id, offset, win_end - offset)
-                        gap_req_offset = offset
-                        gap_req_mono = now_m
+                    t_before = _clock()
+                    stall_deadline = last_progress_mono + eff_stall_s
+                    wait_t = max(0.05, min(0.5, deadline - t_before, stall_deadline - t_before))
+                    pkt = conn.recv_match(
+                        type=["LOG_DATA"],
+                        blocking=True,
+                        timeout=wait_t,
+                    )
+                    if pkt is None:
+                        if (_clock() - t_before) < 1e-3 and _clock() < min(deadline, stall_deadline):
+                            _sleep(min(0.2, max(0.001, min(deadline, stall_deadline) - _clock())))
+                        now_m = _clock()
+                        _check_abort(offset, int(log_id), mtime_iso)
+                        if (now_m - last_progress_mono) >= eff_stall_s:
+                            if isinstance(status_out, dict):
+                                status_out["px4_ulog_bytes"] = int(offset)
+                            raise UlogStallError(
+                                f"MAVLink LOG_DATA stalled for {now_m - last_progress_mono:.1f}s at {offset}/{total_size} B (id={log_id})",
+                                bytes_downloaded=offset,
+                                log_id=int(log_id),
+                                time_utc=mtime_iso,
+                            )
+                        if now_m < deadline:
+                            conn.mav.log_request_data_send(sysid, 1, log_id, offset, win_end - offset)
+                            gap_req_offset = offset
+                            gap_req_mono = now_m
+                        continue
+                    if hasattr(pkt, "get_srcSystem") and pkt.get_srcSystem() != sysid:
+                        continue
+                    if int(pkt.id) != log_id:
+                        continue
+                    pkt_ofs = int(pkt.ofs)
+                    pkt_cnt = int(pkt.count)
+                    if pkt_cnt <= 0:
+                        break
+                    raw = bytes(pkt.data[:pkt_cnt])
+                    if pkt_ofs == offset:
+                        if len(header_buf) < 16:
+                            need = 16 - len(header_buf)
+                            header_buf.extend(raw[:need])
+                            if len(header_buf) >= 16 and parse_ulog_header(header_buf) is None:
+                                raise ValueError(f"Invalid ULog v1 magic in MAVLink log id={log_id}")
+                        hasher.update(raw)
+                        if resume is not None:
+                            resume.append(raw)
+                        offset += pkt_cnt
+                        now_p = _clock()
+                        last_progress_mono = now_p
+                        if gap_req_offset is not None and offset > gap_req_offset:
+                            gap_req_offset = None
+                            gap_req_mono = None
+                        if offset == total_size or (now_p - last_cb_mono) >= 1.0 or (offset - last_cb_ofs) >= window:
+                            last_cb_mono = now_p
+                            last_cb_ofs = offset
+                            _save_resume()
+                            if progress_cb is not None:
+                                progress_cb(int(offset), int(total_size), int(log_id), mtime_iso)
+                    elif pkt_ofs > offset:
+                        # Dropped frame: re-request once per gap and ignore further out-of-order packets
+                        # until the gap fills or GAP_REREQUEST_COOLDOWN_S passes.
+                        now_m = _clock()
+                        if (now_m - last_progress_mono) >= eff_stall_s:
+                            if isinstance(status_out, dict):
+                                status_out["px4_ulog_bytes"] = int(offset)
+                            raise UlogStallError(
+                                f"MAVLink LOG_DATA stalled for {now_m - last_progress_mono:.1f}s at {offset}/{total_size} B (id={log_id})",
+                                bytes_downloaded=offset,
+                                log_id=int(log_id),
+                                time_utc=mtime_iso,
+                            )
+                        if gap_req_offset != offset or gap_req_mono is None or (now_m - gap_req_mono) >= GAP_REREQUEST_COOLDOWN_S:
+                            conn.mav.log_request_data_send(sysid, 1, log_id, offset, win_end - offset)
+                            gap_req_offset = offset
+                            gap_req_mono = now_m
 
-        _check_abort(offset, int(log_id), mtime_iso)
+            _check_abort(offset, int(log_id), mtime_iso)
+        except (UlogStallError, UlogAbortedError):
+            _save_resume()
+            raise
         if offset != total_size:
             if isinstance(status_out, dict):
                 status_out["px4_ulog_bytes"] = int(offset)
             now_end = _clock()
             if (now_end - last_progress_mono) >= eff_stall_s:
+                _save_resume()
                 raise UlogStallError(
                     f"MAVLink LOG_DATA stalled for {now_end - last_progress_mono:.1f}s at {offset}/{total_size} B (id={log_id})",
                     bytes_downloaded=offset,
                     log_id=int(log_id),
                     time_utc=mtime_iso,
                 )
-            raise TimeoutError(
-                f"Incomplete MAVLink log {log_id}: got {offset}/{total_size} B before {budget_s:.1f}s ceiling"
+            _save_resume()
+            raise UlogStallError(
+                f"Incomplete MAVLink log {log_id}: got {offset}/{total_size} B before {budget_s:.1f}s ceiling "
+                f"(resumes at {offset})",
+                bytes_downloaded=offset,
+                log_id=int(log_id),
+                time_utc=mtime_iso,
             )
 
+        if resume is not None:
+            resume.discard()
         dl_elapsed = max(0.0, _clock() - dl_start)
         dl_s = round(dl_elapsed, 2)
-        rate_bps = round(float(total_size) / max(1e-3, dl_elapsed), 1)
+        rate_bps = round(float(total_size - start_offset) / max(1e-3, dl_elapsed), 1)
         if isinstance(status_out, dict):
             status_out["px4_log_id"] = int(log_id)
             status_out["px4_log_mtime_utc"] = mtime_iso
@@ -689,6 +808,8 @@ def resolve_mavlink_ulog(
             status_out["px4_ulog_rate_Bps"] = rate_bps
         return None, hasher.hexdigest(), total_size
     finally:
+        if resume is not None:
+            resume.close()
         if sent_request:
             try:
                 conn.mav.log_request_end_send(sysid, 1)
@@ -936,6 +1057,10 @@ class FlightSpoolerEngine:
 
     def _jsonl_path(self, flight_id):
         return self.dir / f"{flight_id}.jsonl"
+
+    def _ulog_partial(self, flight_id):
+        # Partial MAVLink .ulg download (bytes + resume offset), kept across attempts and spooler restarts.
+        return UlogPartial(self.dir / f".{flight_id}.ulg.part")
 
     def _write_meta_atomic(self, flight_id, meta):
         mp = self._meta_path(flight_id)
@@ -1213,6 +1338,7 @@ class FlightSpoolerEngine:
                         p.unlink(missing_ok=True)
                     except OSError:
                         pass
+                self._ulog_partial(fid).discard()
                 self._info(f"{self.drone}: pruned old onboard flight {fid}")
 
     def _notify_index_changed(self):
@@ -1819,9 +1945,10 @@ class FlightSpoolerEngine:
         st = m.get("px4_ulog_status")
         if st == "pending":
             return True
-        if st == "error" and (
-            bool(m.get("px4_ulog_retryable")) or "stall" in str(m.get("px4_ulog_error") or "").lower()
-        ):
+        # Before resumable downloads, a stall and the per-attempt time ceiling ("... before 1800.0s ceiling") were
+        # recorded as non-retryable errors; both are retried (pending) since.
+        err = str(m.get("px4_ulog_error") or "").lower()
+        if st == "error" and (bool(m.get("px4_ulog_retryable")) or "stall" in err or "ceiling" in err):
             return True
         return False
 
@@ -1954,6 +2081,7 @@ class FlightSpoolerEngine:
                     max_bytes=self.ulog_max_bytes,
                     abort_event=self._ulog_abort,
                     progress_cb=lambda b, sz, lid, mt: self._update_ulog_progress(flight_id, b, sz, lid, mt),
+                    resume=self._ulog_partial(flight_id),
                     logger=self._log,
                     status_out=status_out,
                 )
@@ -2022,6 +2150,8 @@ class FlightSpoolerEngine:
         ulog_status = status_out.get("px4_ulog_status")
         if not ulog_status:
             ulog_status = "ok" if ulog_sha else "not_found"
+        if ulog_status != "pending":
+            self._ulog_partial(flight_id).discard()
 
         if not ulog_sha and ulog_status != "pending":
             self._warn(f"{self.drone}: no PX4 .ulg hashed for {flight_id} (status={ulog_status})")

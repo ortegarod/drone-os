@@ -10,6 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import daa_geometry as dg
 import traffic_bridge as tb
 
+STD_100M_HPA = dg.pressure_from_pressure_alt(100.0)  # SCALED_PRESSURE.press_abs at 100 m standard pressure altitude
+
 # Synthetic ocean coordinates only (privacy red line).
 OWN = {
     "lat": 0.0,
@@ -165,12 +167,15 @@ def test_drone_state_to_own_reads_ellipsoid_never_amsl():
     assert own["own_hae_valid"] is True and own["own_alt_hae_m"] == pytest.approx(412.5)
 
 
-def test_altitude_monotonic_qnh_conversion_and_surveillance_fallback():
+def test_scaled_pressure_conversion_and_surveillance_fallback():
     b = tb.TrafficBridge("drone1")
+    # SENS_BARO_QNH no longer enters: own pressure altitude comes from the raw static pressure (SCALED_PRESSURE),
+    # which PX4 v1.18's baro auto-calibration (SENS_BAR_AUTOCAL) does not shift.
     b.on_capabilities({"px4_params": {"SENS_BARO_QNH": 1030.0, "NAV_TRAFF_A_HOR": 610.0,
                                       "NAV_TRAFF_A_VER": 76.0, "NAV_TRAFF_COLL_T": 45.0}})
     b.on_own_state(OWN, now=100.0)
-    b.on_px4_altitude(100.0, now=100.0)
+    # 100 m above a 1030 hPa sea level = 1018.03 hPa static = -38.2 m standard pressure altitude
+    b.on_px4_pressure(1030.0 * (1.0 - 2.25577e-5 * 100.0) ** 5.25588, now=100.0)
     b.on_feed_msg(
         {
             "source": "adsb.lol",
@@ -189,9 +194,11 @@ def test_altitude_monotonic_qnh_conversion_and_surveillance_fallback():
     assert st["conflicts"][0]["rel_alt_m"] == pytest.approx(60.0, abs=0.2)
     assert st["conflicts"][0]["tier"] == "warning"
 
-    # After > 2 s without MAVLink ALTITUDE, own pressure becomes invalid, surveillance_problem notes it,
+    # After > 3 s without MAVLink SCALED_PRESSURE, own pressure becomes invalid, surveillance_problem notes it,
     # and detection falls back to HAE cleanly while keeping surveillance_ok=True.
-    b.on_own_state(OWN, now=102.5)
+    st_fresh = b.evaluate_status(now=102.9)
+    assert st_fresh["own_pressure_valid"] is True  # 1 Hz stream: one lost sample is tolerated
+    b.on_own_state(OWN, now=103.5)
     b.on_feed_msg(
         {
             "source": "adsb.lol",
@@ -199,9 +206,9 @@ def test_altitude_monotonic_qnh_conversion_and_surveillance_fallback():
             "feed_age_s": 1.0,
             "aircraft": [ac_at(1500.0, 0.0, 180.0, alt_pressure_m=21.8, alt_hae_m=157.2)],
         },
-        now=102.5,
+        now=103.5,
     )
-    st_fallback = b.evaluate_status(now=102.6)
+    st_fallback = b.evaluate_status(now=103.6)
     assert st_fallback["own_pressure_valid"] is False
     assert st_fallback["own_hae_valid"] is True
     assert st_fallback["surveillance_ok"] is True
@@ -223,14 +230,14 @@ def test_surveillance_health_failure_reasons():
 
     # 3. Own HAE valid, no feed received yet
     b.on_own_state(OWN, now=10.2)
-    b.on_px4_altitude(100.0, now=10.2)
+    b.on_px4_pressure(STD_100M_HPA, now=10.2)
     st2 = b.evaluate_status(now=10.3)
     assert st2["surveillance_ok"] is False and st2["surveillance_problem"] == "no traffic feed received"
 
     # 4. Feed rx > 5 s old -> reports "traffic feed 7.2 s old"
     b.on_feed_msg({"source": "adsb.lol", "feed_ok": True, "aircraft": []}, now=10.0)
     b.on_own_state(OWN, now=17.0)
-    b.on_px4_altitude(100.0, now=17.0)
+    b.on_px4_pressure(STD_100M_HPA, now=17.0)
     st3 = b.evaluate_status(now=17.2)
     assert st3["surveillance_ok"] is False and st3["surveillance_problem"] == "traffic feed 7.2 s old"
 
@@ -238,7 +245,7 @@ def test_surveillance_health_failure_reasons():
 def test_empty_cloud_feed_does_not_wipe_injected_track_and_echo_suppressed():
     b = tb.TrafficBridge("drone1")
     b.on_own_state(OWN, now=10.0)
-    b.on_px4_altitude(100.0, now=10.0)
+    b.on_px4_pressure(STD_100M_HPA, now=10.0)
     b.on_feed_msg(
         {"source": "inject", "feed_ok": False, "aircraft": [ac_at(2000.0, 0.0, 180.0, icao="~00f022", source=tb.SOURCE_INJECTED, feed_name="inject")]},
         now=10.0,
@@ -276,7 +283,7 @@ def test_px4_feed_ok_false_after_3s_silence():
     assert b.onboard_feed_snapshot(now=12.9)["px4_feed_ok"] is True
     assert b.onboard_feed_snapshot(now=13.1)["px4_feed_ok"] is False
 
-    b.on_px4_altitude(100.0, now=15.0)
+    b.on_px4_pressure(STD_100M_HPA, now=15.0)
     assert b.onboard_feed_snapshot(now=17.5)["px4_feed_ok"] is True
     assert b.onboard_feed_snapshot(now=18.2)["px4_feed_ok"] is False
 
@@ -302,7 +309,7 @@ def test_golden_vectors_through_traffic_bridge():
         }
         b.on_own_state(own_state, now=50.0)
         if own_in.get("own_pressure_valid", True) and own_in.get("own_alt_pressure_m") is not None:
-            b.on_px4_altitude(own_in["own_alt_pressure_m"], now=50.0)
+            b.on_px4_pressure(dg.pressure_from_pressure_alt(own_in["own_alt_pressure_m"]), now=50.0)
 
         ac_in = dict(vec["aircraft"])
         lat, lon = dg.latlon_offset(own_in["lat"], own_in["lon"], ac_in.pop("north_m"), ac_in.pop("east_m"))

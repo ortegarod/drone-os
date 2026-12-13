@@ -1,3 +1,4 @@
+#include "drone_core/utils/px4_topic.hpp"
 #include <gtest/gtest.h>
 #include <rclcpp/rclcpp.hpp>
 
@@ -11,6 +12,9 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+#include <drone_interfaces/msg/lz_status.hpp>
+#include <std_msgs/msg/string.hpp>
 
 #include "drone_core/drone_controller.hpp"
 
@@ -77,8 +81,8 @@ TEST(ControllerSurfaceTest, Px4TelemetryTopicsSubscribedOnce) {
     SurfaceHarness h("subs");
 
     const std::string failsafe_topic = h.px4_ns + "out/failsafe_flags";
-    const std::string battery_topic = h.px4_ns + "out/battery_status";
-    const std::string status_topic = h.px4_ns + "out/vehicle_status";
+    const std::string battery_topic = drone_core::px4_topic<px4_msgs::msg::BatteryStatus>(h.px4_ns, "out/battery_status");
+    const std::string status_topic = drone_core::px4_topic<px4_msgs::msg::VehicleStatus>(h.px4_ns, "out/vehicle_status");
 
     rclcpp::executors::SingleThreadedExecutor exec;
     exec.add_node(h.ctrl_node);
@@ -174,6 +178,58 @@ TEST(ControllerSurfaceTest, OfferedServicesMatchExpectedInterface) {
     }
 
     EXPECT_EQ(actual, expected);
+}
+
+// drone_landing's lz_status is judged onboard like drone_patrol's heartbeat: 1 s after it stops, the capabilities
+// say so, published on the change (not at the next periodic check), so the pre-flight check names it promptly.
+TEST(ControllerSurfaceTest, StalledDroneLandingIsReportedInTheCapabilitiesWithinASecond) {
+    SurfaceHarness h("lzfresh");
+    rclcpp::executors::SingleThreadedExecutor exec;
+    exec.add_node(h.ctrl_node);
+    exec.add_node(h.probe_node);
+
+    auto lz_pub = h.probe_node->create_publisher<drone_interfaces::msg::LzStatus>(
+        "/" + h.drone_name + "/lz_status", rclcpp::QoS(10).reliable());
+    std::string caps;
+    std::chrono::steady_clock::time_point caps_at;
+    auto caps_sub = h.probe_node->create_subscription<std_msgs::msg::String>(
+        "/" + h.drone_name + "/capabilities", rclcpp::QoS(1).reliable().transient_local(),
+        [&](const std_msgs::msg::String::SharedPtr m) {
+            caps = m->data;
+            caps_at = std::chrono::steady_clock::now();
+        });
+    auto spin_for = [&](std::chrono::milliseconds d, bool publish_lz) {
+        const auto end = std::chrono::steady_clock::now() + d;
+        auto next_lz = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() < end) {
+            if (publish_lz && std::chrono::steady_clock::now() >= next_lz) {   // drone_landing's 2 Hz
+                lz_pub->publish(drone_interfaces::msg::LzStatus{});
+                next_lz += 500ms;
+            }
+            exec.spin_some();
+            std::this_thread::sleep_for(5ms);
+        }
+    };
+
+    spin_for(2500ms, true);
+    EXPECT_NE(caps.find("\"landing\":{\"heartbeat_fresh\":true}"), std::string::npos) << caps;
+
+    const auto stalled_at = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point stale_seen{};
+    const auto end = stalled_at + 3s;
+    while (std::chrono::steady_clock::now() < end && stale_seen == std::chrono::steady_clock::time_point{}) {
+        spin_for(20ms, false);
+        if (caps.find("\"landing\":{\"heartbeat_fresh\":false}") != std::string::npos) {
+            stale_seen = caps_at;
+        }
+    }
+    ASSERT_NE(stale_seen, std::chrono::steady_clock::time_point{}) << "never reported stale: " << caps;
+    const double after_s = std::chrono::duration<double>(stale_seen - stalled_at).count();
+    EXPECT_LT(after_s, 1.3) << "stale reported " << after_s << " s after drone_landing's last status";
+    EXPECT_GT(after_s, 0.4) << "reported stale before 1 s of silence (last status up to 0.5 s before the stall)";
+
+    spin_for(800ms, true);
+    EXPECT_NE(caps.find("\"landing\":{\"heartbeat_fresh\":true}"), std::string::npos) << caps;
 }
 
 int main(int argc, char** argv) {

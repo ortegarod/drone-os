@@ -152,6 +152,11 @@ class PatrolRecorder:
         with self._lock:
             return next((self._public(r) for r in self._active.values() if r["drone"] == drone), None)
 
+    def active(self):
+        """Every running patrol (drone still flying it, holding or landing)."""
+        with self._lock:
+            return [self._public(r) for r in self._active.values()]
+
     def tick(self):
         with self._lock:
             active = list(self._active.values())
@@ -187,7 +192,7 @@ class PatrolRecorder:
         armed = state.get("arming_state") == "ARMED"
         if mode != rep["_mode"]:
             # On disarm PX4 restores the last user-chosen mode (PATROL after a patrol), which isn't
-            # a flight event [commander/UserModeIntention.cpp:88-91 on v1.15.4].
+            # a flight event [PX4 v1.18 commander/UserModeIntention.cpp:92-100, ModeManagement.cpp:494-515].
             if rep["_mode"] is not None and armed:
                 rep["events"].append(self._event(f"mode {rep['_mode']} -> {mode}", state))
             rep["_mode"] = mode

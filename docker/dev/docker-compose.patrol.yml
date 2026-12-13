@@ -1,4 +1,4 @@
-# PX4 external mode "PATROL" (drone_patrol, px4-ros2-interface-lib 1.4.0), one process per drone.
+# PX4 external mode "PATROL" (drone_patrol, px4-ros2-interface-lib release/1.18), one process per drone.
 # Runs the binary already built into ../../install (build: colcon build --packages-select drone_interfaces
 # px4_ros2_cpp drone_patrol). No colcon here so the three containers never build the shared workspace concurrently.
 # Stop order: patrol/landing (and drone_core) depend on micro_agent, so `docker compose -p dev stop` stops them first

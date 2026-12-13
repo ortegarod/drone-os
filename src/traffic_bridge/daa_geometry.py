@@ -5,7 +5,8 @@ one datum conversion, one relative-velocity well-clear interval test, and one go
 
 Altitude datums (never compare AMSL with ADS-B baro or geometric altitude):
   1. DATUM_PRESSURE: aircraft `alt_pressure_m` (ADS-B `alt_baro`, ISA 1013.25 hPa) minus ownship
-     standard pressure altitude recovered from PX4 `ALTITUDE.altitude_monotonic` and live `SENS_BARO_QNH`.
+     standard pressure altitude from PX4's raw static pressure (MAVLink `SCALED_PRESSURE.press_abs`,
+     `pressure_alt_from_pressure`).
   2. DATUM_HAE: aircraft `alt_hae_m` (ADS-B `alt_geom`, height above WGS84 ellipsoid) minus ownship
      `vehicle_global_position.alt_ellipsoid`.
   3. DATUM_UNKNOWN: no common datum valid -> fail closed as co-altitude (`rel_alt_m` None / NaN).
@@ -55,13 +56,38 @@ def clean_float(val):
     return f if math.isfinite(f) else None
 
 
+_ISA_K = 2.25577e-5
+_ISA_EXP = 5.25588
+
+
+def pressure_alt_from_pressure(pressure_hpa):
+    """Standard pressure altitude (m, ISA, referenced to 1013.25 hPa) of a static pressure in hPa:
+      h_std = (1 - (p / 1013.25) ** (1 / 5.25588)) / 2.25577e-5
+    None for a missing or non-positive pressure."""
+    p = clean_float(pressure_hpa)
+    if p is None or p <= 0.0:
+        return None
+    return (1.0 - ((p / STD_PRESSURE_HPA) ** (1.0 / _ISA_EXP))) / _ISA_K
+
+
+def pressure_from_pressure_alt(pressure_alt_m):
+    """Inverse of pressure_alt_from_pressure: ISA static pressure (hPa) at a standard pressure altitude."""
+    h = clean_float(pressure_alt_m)
+    if h is None or 1.0 - _ISA_K * h <= 0.0:
+        return None
+    return STD_PRESSURE_HPA * (1.0 - _ISA_K * h) ** _ISA_EXP
+
+
 def pressure_alt_from_baro_alt(baro_alt_m, qnh_hpa=STD_PRESSURE_HPA):
-    """Recover standard pressure altitude (referenced to 1013.25 hPa) from PX4 baro_alt_meter and SENS_BARO_QNH.
+    """Recover standard pressure altitude (referenced to 1013.25 hPa) from a PX4 baro_alt_meter and SENS_BARO_QNH.
 
     PX4 computes `baro_alt_meter` (`ALTITUDE.altitude_monotonic`) against `SENS_BARO_QNH` with the ISA
     troposphere relation (VehicleAirData.cpp):
       p = QNH * (1 - 2.25577e-5 * h) ** 5.25588
       h_std = (1 - (p / 1013.25) ** (1 / 5.25588)) / 2.25577e-5
+    Only valid while PX4's baro calibration offset is zero: PX4 v1.17+ with SENS_BAR_AUTOCAL=1 (default) shifts
+    that offset so baro_alt_meter matches GNSS altitude (v1.18 VehicleAirData.cpp:263-264, 484-569), so
+    traffic_bridge no longer uses this for the ownship (it reads SCALED_PRESSURE instead).
     """
     h = clean_float(baro_alt_m)
     qnh = clean_float(qnh_hpa)

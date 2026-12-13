@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """PX4 Home (MAVLink HOME_POSITION) -> ROS 2 <px4_namespace>out/home_position (px4_msgs/HomePosition).
 
-PX4 v1.15.4 does not bridge home_position over uXRCE-DDS; v1.18 does, as /fmu/out/home_position
-(PX4-Autopilot-1.18 src/modules/uxrce_dds_client/dds_topics.yaml:103). This node publishes the same topic and type
-from the HOME_POSITION stream so drone_core reads PX4's Home the same way on both versions.
+Written for PX4 v1.15.4, which did not bridge home_position over uXRCE-DDS. PX4 v1.18 bridges it itself as
+<ns>out/home_position_v1 (px4_msgs/HomePosition v1; src/modules/uxrce_dds_client/dds_topics.yaml:103-105, versioned
+name from utilities.hpp:26-45, rate-limited to 5 Hz), published only when Home changes (commander/HomePosition.cpp:
+136-137, 208, 227, 247, 288, 325, 400) with no history for late joiners (utilities.hpp:78-83), so a restarted
+drone_core / drone_landing has no Home from PX4 until Home next changes. This node keeps publishing the unversioned
+<ns>out/home_position from the periodic MAVLink stream: drone_core and drone_landing read it until PX4's own
+home_position_v1 speaks, then only PX4's. Renaming it to _v1 would double-publish next to PX4's own bridge.
 
-PX4 v1.15.4 references (PX4-Autopilot tag v1.15.4):
-  - streams/HOME_POSITION.hpp:60-96: sent only while home.valid_hpos; latitude/longitude = deg*1e7, altitude = m*1e3
-    (mm AMSL), x/y/z = home.x/y/z (local NED at the time Home was set), q = Eulerf(0, 0, home.yaw).
-  - mavlink_main.cpp:1494 HOME_POSITION streams at 0.5 Hz in MAVLINK_MODE_ONBOARD (the SITL/companion link).
+PX4 v1.18.0 references (src/modules/mavlink/):
+  - streams/HOME_POSITION.hpp:60-91: sent only while home.valid_hpos; latitude/longitude = deg*1e7, altitude = m*1e3
+    (mm AMSL), x/y/z = home.x/y/z (local NED at the time Home was set), q = Eulerf(roll, pitch, yaw) (:78).
+  - mavlink_main.cpp:1785 HOME_POSITION streams at 0.5 Hz in MAVLINK_MODE_ONBOARD (the SITL/companion link).
   - commander/HomePosition.cpp: Home is set on arming / while landed and disarmed, so it moves with the vehicle.
 
   MAV: HOME_POSITION (#242) from <sysid>/1 only; MAV_CMD_REQUEST_MESSAGE(242) at start and every REQUEST_PERIOD_S

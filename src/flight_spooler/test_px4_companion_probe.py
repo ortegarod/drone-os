@@ -36,14 +36,14 @@ class Clock:
 
 def test_decode_flight_sw_version_v1_15_4():
     # px4_firmware_version(): major<<24 | minor<<16 | patch<<8 | type (0xFF = FIRMWARE_VERSION_TYPE_OFFICIAL)
-    assert pcp.decode_flight_sw_version((1 << 24) | (15 << 16) | (4 << 8) | 0xFF) == "1.15.4"
+    assert pcp.decode_flight_sw_version((1 << 24) | (18 << 16) | (0 << 8) | 0xFF) == "1.18.0"
     assert pcp.decode_flight_sw_version(0) is None
     assert pcp.decode_flight_sw_version("x") is None
 
 
 def test_decode_git_sha_full_and_vendor_zeroed():
     sha = 0x99C40407FFD7AC18
-    # mavlink_main.cpp:1083-1087: top 5 bytes are the git hash, low 3 bytes are vendor version
+    # v1.18 mavlink_main.cpp:1342-1347: top 5 bytes are the git hash, low 3 bytes are vendor version
     assert pcp.decode_git_sha(list(struct.pack("<Q", sha))) == "99c40407ff"
     assert pcp.decode_git_sha(struct.pack("<Q", sha & 0xFFFFFFFFFF000000)) == "99c40407ff"
     assert pcp.decode_git_sha([0] * 8) is None
@@ -59,8 +59,8 @@ def test_decode_param_bytewise_int_and_float():
     assert pcp.decode_param_value(float("nan"), 9) is None
 
 
-def _feed_full(state, odid_param=0, sdlog=0):
-    v = (1 << 24) | (15 << 16) | (4 << 8) | 0xFF
+def _feed_full(state, odid_param=0, sdlog=0, sdlog_backend=3):
+    v = (1 << 24) | (18 << 16) | (0 << 8) | 0xFF
     state.handle(Msg("AUTOPILOT_VERSION", flight_sw_version=v, flight_custom_version=list(struct.pack("<Q", 0x99C40407FFD7AC18))))
     for name in pcp.CONTRACT_PARAMS:
         if name == "COM_ARM_ODID":
@@ -68,6 +68,7 @@ def _feed_full(state, odid_param=0, sdlog=0):
         else:
             state.handle(Msg("PARAM_VALUE", param_id=name, param_value=1.5, param_type=9))
     state.handle(Msg("PARAM_VALUE", param_id="SDLOG_MODE", param_value=_int_as_float(sdlog), param_type=6))
+    state.handle(Msg("PARAM_VALUE", param_id="SDLOG_BACKEND", param_value=_int_as_float(sdlog_backend), param_type=6))
 
 
 def test_payload_full_contract(tmp_path):
@@ -76,13 +77,14 @@ def test_payload_full_contract(tmp_path):
     _feed_full(st, odid_param=1)
     st.handle(Msg("PARAM_VALUE", param_id="UNRELATED", param_value=1.0, param_type=9))
     p = st.payload(wall_now=1.0)
-    assert p["px4_firmware_version"] == "1.15.4"
+    assert p["px4_firmware_version"] == "1.18.0"
     assert p["px4_git_sha"] == "99c40407ff"
     assert p["px4_link_ok"] is True
     assert list(p["px4_params"].keys()) == list(pcp.CONTRACT_PARAMS)
     assert len(p["px4_params"]) == len(pcp.CONTRACT_PARAMS)
     assert "UXRCE_DDS_PTCFG" in p["px4_params"] and "CBRK_USB_CHK" in p["px4_params"]
     assert "UNRELATED" not in p["px4_params"] and "SDLOG_MODE" not in p["px4_params"]
+    assert "SDLOG_BACKEND" not in p["px4_params"] and p["px4_sdlog_backend"] == 3
     assert p["com_arm_odid"] == 1
     assert p["onboard_logger_ok"] is True
     assert p["onboard_disk_free_mb"] > 0
@@ -92,9 +94,28 @@ def test_payload_full_contract(tmp_path):
 
 def test_logger_not_ok_when_px4_logging_disabled_or_unknown(tmp_path):
     st = pcp.CompanionState(str(tmp_path), clock=Clock())
-    assert st.payload()["onboard_logger_ok"] is False  # SDLOG_MODE unknown -> fail closed
-    _feed_full(st, sdlog=-1)
-    assert st.payload()["onboard_logger_ok"] is False
+    assert st.payload()["onboard_logger_ok"] is False  # SDLOG_BACKEND unknown -> fail closed
+    # PX4 v1.18 disables logging with SDLOG_BACKEND=0 (SDLOG_MODE=-1 no longer exists); MAVLink-only (2) writes no
+    # .ulg to the SD card, so there is nothing to download.
+    for backend in (0, 2):
+        _feed_full(st, sdlog_backend=backend)
+        p = st.payload()
+        assert p["onboard_logger_ok"] is False and "SDLOG_BACKEND" in p["onboard_logger_reason"]
+    for backend in (1, 3):
+        _feed_full(st, sdlog_backend=backend)
+        assert st.payload()["onboard_logger_ok"] is True
+    # SDLOG_MODE alone no longer decides: any logging mode with the SD backend on is a running logger.
+    _feed_full(st, sdlog=2, sdlog_backend=1)
+    assert st.payload()["onboard_logger_ok"] is True
+
+
+def test_logger_unknown_without_sdlog_backend(tmp_path):
+    st = pcp.CompanionState(str(tmp_path), clock=Clock())
+    _feed_full(st)
+    st.health_params.pop("SDLOG_BACKEND")
+    p = st.payload()
+    assert p["onboard_logger_ok"] is False and p["onboard_logger_reason"] == "PX4 SDLOG_BACKEND unknown"
+    assert "SDLOG_BACKEND" in st.missing_params()
 
 
 def test_logger_not_ok_when_dir_missing_or_disk_low(tmp_path, monkeypatch):
@@ -159,7 +180,7 @@ class FakeConn:
 def test_probe_requests_ignores_other_sysid_and_emits(tmp_path):
     out = []
     probe = pcp.Px4CompanionProbe("udpout:x", 2, str(tmp_path), out.append)
-    v = (1 << 24) | (15 << 16) | (4 << 8) | 0xFF
+    v = (1 << 24) | (18 << 16) | (0 << 8) | 0xFF
     probe._conn = FakeConn([
         Msg("AUTOPILOT_VERSION", src=3, flight_sw_version=(9 << 24), flight_custom_version=[1] * 8),
         Msg("AUTOPILOT_VERSION", src=2, flight_sw_version=v, flight_custom_version=list(struct.pack("<Q", 0xABCDEF0123000000))),
@@ -173,7 +194,7 @@ def test_probe_requests_ignores_other_sysid_and_emits(tmp_path):
     assert all(r[0] == 2 and r[3] == -1 for r in probe._conn.mav.reads)
     assert nr == 12.0  # incomplete -> fast retry
     assert len(out) == 1  # emitted on change before publish period
-    assert out[0]["px4_firmware_version"] == "1.15.4"
+    assert out[0]["px4_firmware_version"] == "1.18.0"
     assert out[0]["px4_git_sha"] == "abcdef0123"
     assert out[0]["px4_params"] == {"RTL_RETURN_ALT": 30.0}
     # No change, before next_pub -> no emit; no request before next_req
@@ -226,14 +247,14 @@ def test_stale_link_nulls_params_and_logger_and_reconnect_rereads_params(tmp_pat
     assert isinstance(stale.get("onboard_logger_reason"), str) and stale["onboard_logger_reason"]
 
     # Reconnect after PX4 reboot: cached params from previous boot must be cleared and re-requested
-    v = (1 << 24) | (15 << 16) | (4 << 8) | 0xFF
+    v = (1 << 24) | (18 << 16) | (0 << 8) | 0xFF
     probe._conn = FakeConn([
         Msg("AUTOPILOT_VERSION", src=1, flight_sw_version=v, flight_custom_version=list(struct.pack("<Q", 0x99C40407FF000000))),
         Msg("PARAM_VALUE", src=1, param_id="RTL_RETURN_ALT", param_value=45.0, param_type=9),
     ])
     nr, _ = probe.poll_once(now=clk.t, next_req=0.0, next_pub=999.0, timeout=0)
     assert len(probe._conn.mav.reads) == len(pcp.CONTRACT_PARAMS) + len(pcp.HEALTH_PARAMS)
-    assert nr == clk.t + 2.0  # still missing 23 contract params + SDLOG_MODE -> fast retry
+    assert nr == clk.t + 2.0  # still missing contract params + SDLOG_MODE/SDLOG_BACKEND -> fast retry
     reconnected = out[-1]
     assert reconnected["px4_link_ok"] is True
     assert reconnected["px4_params"] == {"RTL_RETURN_ALT": 45.0}
@@ -243,7 +264,7 @@ def test_stale_link_nulls_params_and_logger_and_reconnect_rereads_params(tmp_pat
 
 
 def test_decode_git_sha_strips_nonzero_vendor_version():
-    # mavlink_main.cpp:1083-1087: top 5 bytes = git hash, low 3 bytes = vendor version
+    # v1.18 mavlink_main.cpp:1342-1347: top 5 bytes = git hash, low 3 bytes = vendor version
     custom = struct.pack("<Q", (0x99C40407FF << 24) | 0x010203)
     assert pcp.decode_git_sha(custom) == "99c40407ff"
     assert pcp.decode_git_sha(list(custom)) == "99c40407ff"
@@ -268,7 +289,6 @@ def test_contract_params_includes_fence_margin_motion_limits(tmp_path):
         "MPC_JERK_AUTO",
         "MPC_Z_VEL_MAX_UP",
         "MPC_ACC_DOWN_MAX",
-        "GF_PREDICT",
         "NAV_TRAFF_AVOID",
         "NAV_TRAFF_A_HOR",
         "NAV_TRAFF_A_VER",
@@ -279,13 +299,20 @@ def test_contract_params_includes_fence_margin_motion_limits(tmp_path):
         "RTL_DESCEND_ALT",
         "RTL_LAND_DELAY",
     )
-    assert len(pcp.CONTRACT_PARAMS) == 47
+    assert len(pcp.CONTRACT_PARAMS) == 44
     for name in expected:
         assert name in pcp.CONTRACT_PARAMS
     st = pcp.CompanionState(str(tmp_path), clock=Clock())
-    st.handle(Msg("PARAM_VALUE", param_id="GF_PREDICT", param_value=_int_as_float(0), param_type=6))
+    st.handle(Msg("PARAM_VALUE", param_id="RTL_TYPE", param_value=_int_as_float(0), param_type=6))
     st.handle(Msg("PARAM_VALUE", param_id="MPC_XY_VEL_MAX", param_value=8.0, param_type=9))
-    assert st.payload()["px4_params"] == {"MPC_XY_VEL_MAX": 8.0, "GF_PREDICT": 0}
+    assert st.payload()["px4_params"] == {"MPC_XY_VEL_MAX": 8.0, "RTL_TYPE": 0}
+
+
+def test_contract_params_has_no_param_removed_in_px4_v1_18():
+    # PX4 v1.18 never answers a PARAM_REQUEST_READ for these, so the contract would never complete.
+    for name in ("GF_PREDICT", "COM_POSCTL_NAVL", "COM_POS_FS_DELAY", "COM_FLTT_LOW_ACT"):
+        assert name not in pcp.CONTRACT_PARAMS and name not in pcp.HEALTH_PARAMS, name
+    assert "COM_DLL_EXCEPT" in pcp.CONTRACT_PARAMS
 
 
 def test_cmake_git_version_tracks_commits_and_dirty_tree(tmp_path):
@@ -423,7 +450,7 @@ def test_cmake_git_version_container_mount_boundary(tmp_path):
 
 def test_contract_params_include_rc_battery_flight_time():
     for name in ("COM_RC_IN_MODE", "NAV_RCL_ACT", "COM_RCL_EXCEPT", "COM_DISARM_LAND", "BAT_LOW_THR", "BAT_CRIT_THR",
-                 "BAT_EMERGEN_THR", "COM_FLT_TIME_MAX", "COM_FLTT_LOW_ACT", "MPC_XY_CRUISE"):
+                 "BAT_EMERGEN_THR", "COM_FLT_TIME_MAX", "MPC_XY_CRUISE"):
         assert name in pcp.CONTRACT_PARAMS, name
     assert len(set(pcp.CONTRACT_PARAMS)) == len(pcp.CONTRACT_PARAMS)
 

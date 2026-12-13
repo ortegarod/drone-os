@@ -218,7 +218,7 @@ MissionStatus MissionManager::get_mission_status() const {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// delegation to the PX4 external mode PATROL (drone_patrol, px4-ros2-interface-lib 1.4.0)
+// delegation to the PX4 external mode PATROL (drone_patrol, px4-ros2-interface-lib release/1.18)
 // ---------------------------------------------------------------------------------------------------------------
 bool MissionManager::start_delegated(bool resume, float origin_alt_amsl, float mpc_xy_cruise,
                                      drone_interfaces::msg::PatrolPlan& plan, std::string& why) {

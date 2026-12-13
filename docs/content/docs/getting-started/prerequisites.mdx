@@ -20,7 +20,7 @@ Everything runs on a single machine — the simulator, the SDK, and the control 
 ### Software
 
 1. **Docker and Docker Compose** — [Install Docker](https://docs.docker.com/engine/install/) for your OS
-2. **PX4 Autopilot** — [Install PX4](https://docs.px4.io/main/en/dev_setup/dev_env.html) and its dependencies. On Ubuntu, run the `ubuntu.sh` script from the PX4-Autopilot repo — this installs Gazebo and all simulation tools
+2. **PX4 Autopilot v1.18.0** — DroneOS is tested with stock PX4 v1.18.0. Clone it with `git clone --recursive -b v1.18.0 https://github.com/PX4/PX4-Autopilot.git ~/PX4-Autopilot-1.18` (the sim scripts look there; set `PX4_DIR` to use another path), then [install PX4's dependencies](https://docs.px4.io/main/en/dev_setup/dev_env.html). On Ubuntu, run `Tools/setup/ubuntu.sh` from that checkout — this installs Gazebo and all simulation tools
 3. **Gazebo** — Installed automatically with PX4's build system (`make px4_sitl gz_x500`). No separate install needed
 
 ### Supported OS

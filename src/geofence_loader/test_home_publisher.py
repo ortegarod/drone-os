@@ -9,7 +9,7 @@ import home_publisher as hp
 
 
 def _yaw_quat(yaw):
-    """matrix::Quatf(matrix::Eulerf(0, 0, yaw)) as PX4 HOME_POSITION.hpp:83 sends it."""
+    """matrix::Quatf(matrix::Eulerf(0, 0, yaw)) as PX4 HOME_POSITION.hpp:78 sends it (roll = pitch = 0 on a level pad)."""
     return [math.cos(yaw / 2.0), 0.0, 0.0, math.sin(yaw / 2.0)]
 
 

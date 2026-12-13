@@ -16,7 +16,7 @@ or the runtime copy written by POST /api/v1/bvlos/freeze):
   logger     onboard flight logger running
   remote_id  PX4 Open Drone ID healthy with COM_ARM_ODID >= min, or an operator attestation of a
              standalone FAA DoC-listed broadcast module made within remote_id_attestation_max_age_h
-  onboard_checks  PATROL, the DAA arming check and LZ_CHECK in force in PX4
+  onboard_checks  PATROL, LZ_CHECK and both DAA arming checks (DAA_PATROL, DAA_LANDING) in force in PX4
   landing_check   drone_landing has the landing pads; a silent detector only warns ("warn": true), because
              landing "not checked" is the designed fallback
 A check may carry "warn": true while ok: it doesn't block, the pilot should know.
@@ -56,7 +56,7 @@ _OPT_NUM_MANIFEST_KEYS = ("min_cruise_floor_m", "max_ceiling_m", "remote_id_atte
 _FENCE_MARGIN_KEYS = geomod.FENCE_MARGIN_KEYS
 _MARGIN_LIVE_PARAMS = ("MPC_XY_VEL_MAX", "MPC_ACC_HOR", "MPC_JERK_AUTO", "MPC_Z_VEL_MAX_UP", "MPC_ACC_DOWN_MAX")
 RALLY_MIN_FROM_HOME_M = 10.0   # PX4 RTL ignores rally points closer than this to Home (rtl.cpp findRtlDestination)
-PX4_DEFAULT_MAX_SPEED_MPS = 12.0   # PX4 v1.15.4 MPC_XY_VEL_MAX default (multicopter_position_control_limits_params.c)
+PX4_DEFAULT_MAX_SPEED_MPS = 12.0   # PX4 v1.18 MPC_XY_VEL_MAX default (mc_pos_control/multicopter_position_control_limits_params.yaml:5-12)
 _speed_warn_lock = threading.Lock()
 _speed_warned = set()
 _speed_cache = {}   # str(path) -> (mtime_ns, size, val)
@@ -241,9 +241,11 @@ def _attestation_fresh(att, max_age_h, now=None):
 
 
 def onboard_check_problems(caps, landing):
-    """Why the onboard PX4 registrations are not in force: PATROL + the DAA arming check (drone_patrol, through
-    drone_core's capabilities) and LZ_CHECK (drone_landing's lz_status). PX4 v1.15.4 drops one silently when its node
-    stops answering for ~1 s; the nodes report that and register again once disarmed. [] = all in force."""
+    """Why the onboard PX4 registrations are not in force: PATROL + DAA_PATROL (drone_patrol, through drone_core's
+    capabilities) and LZ_CHECK + DAA_LANDING (drone_landing's lz_status). PX4 v1.18 drops a plain arming check silently
+    after 4 unanswered 300 ms requests (~1.2 s; 11 before its first reply; src/modules/commander/
+    HealthAndArmingChecks/checks/externalChecks.cpp:275-283, externalChecks.hpp:72-75) and arming is then not blocked;
+    the nodes report that and register again once disarmed. [] = all in force."""
     problems = []
     patrol = next((x for x in (caps or {}).get("modes") or [] if isinstance(x, dict) and x.get("name") == "PATROL"), None)
     if not patrol:
@@ -255,10 +257,18 @@ def onboard_check_problems(caps, landing):
                                ("DAA arming check", patrol.get("daa_check_registered") is True)) if not ok]
         if out:
             problems.append(patrol.get("problem") or f"{' and '.join(out)} not in force in PX4")
+    # drone_core judges drone_landing's lz_status onboard, as it does drone_patrol's heartbeat (1 s); the lz_status
+    # copy here crosses the radio link and only counts as missing after LZ_STATUS_STALE_S.
+    onboard_landing = (caps or {}).get("landing")
     if not isinstance(landing, dict):
-        problems.append("drone_landing not reporting: no onboard landing-spot check")
-    elif not landing.get("registered"):
-        problems.append(landing.get("registration_problem") or "LZ_CHECK mode not in force in PX4")
+        problems.append("drone_landing not reporting: no onboard landing-spot check or second DAA arming check")
+    elif isinstance(onboard_landing, dict) and onboard_landing.get("heartbeat_fresh") is False:
+        problems.append("drone_landing heartbeat stale: onboard landing-spot check and DAA_LANDING arming check unknown")
+    else:
+        if not landing.get("registered"):
+            problems.append(landing.get("registration_problem") or "LZ_CHECK mode not in force in PX4")
+        if landing.get("daa_check_registered") is not True:
+            problems.append(landing.get("daa_check_problem") or "DAA_LANDING DAA arming check not in force in PX4")
     return problems
 
 
@@ -279,7 +289,7 @@ def landing_check_problems(landing):
 def battery_reserve(view, caps, min_percent):
     """-> (ok, detail). The launch minimum plus RESERVE_PAUSES x RTL_LAND_DELAY of hover. The draw is PX4's own
     estimate: battery_status.time_remaining_s = state_of_charge x BAT1_CAPACITY / average current, where the average
-    starts at BAT_AVRG_CURRENT and is learnt in flight (PX4 v1.15.4 src/lib/battery/battery.cpp:320-338), so
+    starts at BAT_AVRG_CURRENT and is learnt in flight (PX4 v1.18 src/lib/battery/battery.cpp:383-419), so
     remaining / time_remaining is the fraction PX4 expects to use per second of flight."""
     bat = (view or {}).get("battery") or {}
     pct, t_rem = bat.get("percent"), bat.get("time_remaining_s")
@@ -559,7 +569,7 @@ def evaluate(drone, view, caps, fence_drone, fence, traffic, manifest, attestati
     # 11 onboard_checks
     problems = onboard_check_problems(caps, landing)
     add("onboard_checks", not problems, "; ".join(problems) or
-        "PATROL mode, DAA arming check and LZ_CHECK mode in force in PX4")
+        "PATROL mode, LZ_CHECK mode and both DAA arming checks in force in PX4")
 
     # 12 landing_check
     problems, warnings = landing_check_problems(landing)

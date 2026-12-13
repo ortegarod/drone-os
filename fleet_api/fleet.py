@@ -18,7 +18,9 @@ import preflight as preflightmod
 
 log = logging.getLogger("fleet")
 
-STALE_AFTER = 3.0        # seconds without a state message before a drone counts as offline
+# Seconds without a drone_state message before a drone counts as offline. drone_core publishes it at 10 Hz and the
+# rosbridge subscription is throttled to 4 Hz (250 ms), over the drone's 4G link in the field.
+STALE_AFTER = 3.0
 DISCOVERY_INTERVAL = 5.0  # seconds between topic scans
 SERVICE_TIMEOUT = 10.0
 LZ_STATUS_STALE_S = 5.0   # /<name>/lz_status comes at 2 Hz: older than this, the onboard landing check is unknown
@@ -382,8 +384,10 @@ class RosFleet:
         log.info("tracking %s", name)
 
     def _subscribe_events(self, name):
-        # PX4 publishes mode_completed when Takeoff, Land, RTL or Mission finish on their own; not on
-        # a user mode switch or a failsafe (px4_msgs ModeCompleted.msg, v1.15.4).
+        # PX4 publishes mode_completed when Takeoff, Land, RTL or Mission finish on their own; not on a user mode
+        # switch or a failsafe (px4_msgs ModeCompleted.msg). On PX4 v1.18 an RTL that lands also reports it
+        # (AUTO_RTL, SUCCESS) once landed, every navigator cycle until disarm (src/modules/navigator/rtl_direct.cpp:
+        # 199-201, 119-121; navigator_main.cpp:926-929), like Land; v1.15.4 sent nothing for it.
         topic = roslibpy.Topic(self._ros, f"/{name}/mode_completed", "drone_interfaces/msg/ModeCompleted", queue_length=10)
         topic.subscribe(lambda msg, n=name: self._on_mode_completed(n, msg))
         with self._lock:
@@ -727,6 +731,8 @@ class RosFleet:
             "px4_link_age_s": c.get("px4_link_age_s"),
             # drone_patrol / drone_landing silent in flight (drone_core onboard_node_watch)
             "onboard_nodes_lost": [str(x) for x in c.get("onboard_nodes_lost") or [] if x],
+            # drone_landing's freshness judged onboard ({"heartbeat_fresh"}; null until it reported once)
+            "landing": c.get("landing") if isinstance(c.get("landing"), dict) else None,
             "received": time.time(),
         }
         if "mavlink_rx_age_s" in c:
@@ -862,11 +868,13 @@ class RosFleet:
         with self._lock:
             snapshot = {k: list(v) for k, v in self._onboard_flights_index.items()}
         for name, entries in snapshot.items():
+            ids = {e.get("id") for e in entries}
             for entry in reversed(entries):
                 if self._stop.is_set() or not self.connected:
                     return
+                claimed = ids - {entry.get("id")}   # the drone's other flights (FlightStore.find_matching_flight_id)
                 try:
-                    needs_samples, needs_ulog_only, target_id = store.needs_onboard_sync(name, entry)
+                    needs_samples, needs_ulog_only, target_id = store.needs_onboard_sync(name, entry, claimed)
                     if not needs_samples and not needs_ulog_only:
                         continue
                     if needs_samples:
@@ -905,6 +913,7 @@ class RosFleet:
                             events_fn=self._events_fn,
                             version=vstamp,
                             preferred_id=(open_rec or {}).get("id"),
+                            claimed_ids=claimed,
                         )
                         if rep:
                             rec_info = rep.get("recording") or {}
@@ -916,13 +925,18 @@ class RosFleet:
                                 rec_info.get("px4_ulog_sha256"),
                             )
                     elif needs_ulog_only:
-                        rep = store.sync_onboard_flight(name, entry, onboard_samples=None)
-                        if rep:
-                            log.info(
-                                "onboard flight ulog digest stamped: %s (%s)",
-                                target_id,
-                                entry.get("px4_ulog_sha256"),
-                            )
+                        rep = store.sync_onboard_flight(name, entry, onboard_samples=None, claimed_ids=claimed)
+                        rec_info = (rep or {}).get("recording") or {}
+                        if rep and entry.get("px4_ulog_sha256"):
+                            log.info("onboard flight ulog digest stamped: %s (%s)", target_id,
+                                     entry.get("px4_ulog_sha256"))
+                        elif rep and rec_info.get("px4_ulog_status") == "pending":
+                            log.debug("onboard flight ulog download: %s at %s B", target_id,
+                                      rec_info.get("px4_ulog_bytes"))
+                        elif rep:
+                            log.info("onboard flight ulog status: %s (%s%s)", target_id,
+                                     rec_info.get("px4_ulog_status"),
+                                     f": {rec_info['px4_ulog_error']}" if rec_info.get("px4_ulog_error") else "")
                 except Exception as e:
                     log.warning("onboard flight sync failed for %s/%s: %s", name, entry.get("id"), e)
 
@@ -1011,8 +1025,9 @@ class RosFleet:
                 pending = has_spooler and flightsmod.FlightStore.max_sample_gap(rec["rows"]) > flightsmod.BACKFILL_GAP_S
                 report = flightsmod.build_report(rec["id"], name, rec["start_t"], now, rec["rows"], evs,
                                                  version=vstamp, recording={"backfill_pending": pending})
-                with open(rec["path"].replace(".jsonl", ".report.json"), "w") as fp:
-                    json.dump(report, fp, indent=2)
+                # by a rename, like every report write: FlightStore.needs_onboard_sync keys on the store's file list
+                self._get_flight_store()._atomic_write_text(
+                    os.path.basename(rec["path"]).replace(".jsonl", ".report.json"), json.dumps(report, indent=2))
                 log.info("flight report generated: %s (%s)", rec["id"], report.get("verdict"))
                 self._backfill_wake.set()
             except Exception:
@@ -1044,6 +1059,12 @@ class RosFleet:
     def names(self):
         with self._lock:
             return sorted(self._states)
+
+    def seen_age(self, name):
+        """Seconds since the last drone_state from this drone, or None if never seen."""
+        with self._lock:
+            seen = self._seen.get(name)
+        return None if seen is None else time.monotonic() - seen
 
     def snapshot(self, name):
         """(raw_state, online, home) or None if never seen; home = home_of_state(raw_state)."""
@@ -1756,23 +1777,36 @@ def place_detections(det, view):
     return {**det, "objects": objs}
 
 # -- PX4's own failsafe actions and limits, from the live params drone_core reports in /<drone>/capabilities --------
-# PX4 v1.15.4 semantics: commander/failsafe/failsafe.cpp (fromNavDllOrRclActParam :43-82, fromGfActParam :84-124,
-# fromBatteryWarningActParam :187-246, checkStateAndMode :404-510) and failsafe/framework.cpp:333-344 (the Hold
-# before an action lasts COM_FAIL_ACT_T when that is > 0.1 s; Terminate and Disarm never wait).
+# PX4 v1.18.0 semantics (src/modules/commander/): failsafe/failsafe.cpp (fromNavDllOrRclActParam :50-92,
+# fromGfActParam :94-133, fromBatteryWarningActParam :171-250, isFailsafeIgnored :502-539, checkStateAndMode
+# :541-705) and failsafe/framework.cpp:350-366 (the Hold before an action lasts COM_FAIL_ACT_T when that is > 0.1 s;
+# Terminate and Disarm never wait). Param enums: commander_params.yaml (NAV_RCL_ACT :416-436, COM_RCL_EXCEPT /
+# COM_DLL_EXCEPT :437-467, COM_LOW_BAT_ACT :156-171).
 
 _NAV_LOSS_ACTIONS = {0: "None", 1: "Hold", 2: "Return", 3: "Land", 5: "Terminate", 6: "Disarm"}   # NAV_DLL_ACT / NAV_RCL_ACT
 _GF_ACTIONS = {0: "None", 1: "Warning", 2: "Hold", 3: "Return", 4: "Terminate", 5: "Land"}         # GF_ACTION
-_LOW_BAT_ACTIONS = {0: ("Warning", "Warning only"), 1: ("Return", "Return at critical"),
-                    2: ("Land", "Land at critical"), 3: ("Return", "Return at critical, land at emergency")}
-_FLTT_LOW_ACTIONS = {0: "None", 1: "Warning", 3: "Return"}                                        # COM_FLTT_LOW_ACT
-_RCL_EXCEPT_BITS = ((1, "Mission"), (2, "Hold"), (4, "Offboard"))                                 # COM_RCL_EXCEPT
+# COM_LOW_BAT_ACT (failsafe.h:64-71): 1 is deprecated but still acted on; 3 also returns when the remaining flight
+# time is only just enough to return (distance-aware return, failsafe.cpp:666-668; v1.15's COM_FLTT_LOW_ACT, removed
+# in v1.18); 5 is 3 without it (that case only warns).
+_LOW_BAT_ACTIONS = {0: ("Warning", "Warning only"), 1: ("Return", "Return at critical and emergency"),
+                    2: ("Land", "Land at critical"),
+                    3: ("Return", "Return at critical, land at emergency"),
+                    5: ("Return", "Return at critical, land at emergency")}
+_LOW_BAT_REMAINING_TIME = {3: "Return"}   # COM_LOW_BAT_ACT values that act on a low remaining flight time
+# COM_RCL_EXCEPT / COM_DLL_EXCEPT bits (failsafe.h:56-62, failsafe.cpp:502-539). Auto modes = Hold, Takeoff, Land,
+# Return, Descend, Follow Target, Precision Land, Orbit (v1.15's bit 1 was Hold only).
+_LINK_EXCEPT_BITS = ((1, "Mission"), (2, "Auto modes"), (4, "Offboard"), (8, "External modes"), (16, "Altitude Cruise"))
 _FAILSAFE_PARAMS = {
-    "link_loss": ("NAV_DLL_ACT", "COM_DL_LOSS_T", "COM_FAIL_ACT_T"),
+    "link_loss": ("NAV_DLL_ACT", "COM_DL_LOSS_T", "COM_FAIL_ACT_T", "COM_DLL_EXCEPT"),
     "rc_loss": ("COM_RC_IN_MODE", "NAV_RCL_ACT", "COM_RCL_EXCEPT", "COM_FAIL_ACT_T"),
     "low_battery": ("COM_LOW_BAT_ACT", "BAT_LOW_THR", "BAT_CRIT_THR", "BAT_EMERGEN_THR"),
     "geofence": ("GF_ACTION", "GF_MAX_HOR_DIST", "GF_MAX_VER_DIST", "COM_FAIL_ACT_T"),
-    "flight_time": ("COM_FLT_TIME_MAX", "COM_FLTT_LOW_ACT"),
+    "flight_time": ("COM_FLT_TIME_MAX", "COM_LOW_BAT_ACT"),
 }
+
+
+def _except_modes(mask):
+    return [m for bit, m in _LINK_EXCEPT_BITS if mask is not None and int(mask) & bit]
 
 
 def _g(v):
@@ -1813,8 +1847,8 @@ def px4_failsafe_summary(params):
         out.append({"trigger": trigger, "known": not missing, "action": action, "text": text,
                     "params": {n: val(n) for n in _FAILSAFE_PARAMS[trigger]}})
 
-    # Link loss: PX4 declares the GCS link lost after COM_DL_LOSS_T without a heartbeat (Commander.cpp:2789-2793);
-    # ignored in Land / Precision Land (failsafe.cpp:435-436).
+    # Link loss: PX4 declares the GCS link lost after COM_DL_LOSS_T without a heartbeat (Commander.cpp:3031-3037);
+    # ignored in Land / Precision Land, while disarmed and in the COM_DLL_EXCEPT modes (failsafe.cpp:565-574).
     act = val("NAV_DLL_ACT")
     if act is None:
         add("link_loss", None, "", ["NAV_DLL_ACT"])
@@ -1827,9 +1861,13 @@ def px4_failsafe_summary(params):
         if loss_t is not None and fail_t is not None:
             text = (f"No GCS heartbeat for {_g(loss_t)} s (COM_DL_LOSS_T)"
                     f"{_action_steps(a, f'NAV_DLL_ACT={_g(act)}', fail_t)}; not while landing")
+            modes = _except_modes(val("COM_DLL_EXCEPT"))
+            if modes:
+                text += f"; not in {', '.join(modes)} (COM_DLL_EXCEPT={_g(val('COM_DLL_EXCEPT'))})"
         add("link_loss", a, text, ["COM_DL_LOSS_T"] + ([] if a in ("Hold", "Terminate", "Disarm") else ["COM_FAIL_ACT_T"]))
 
-    # RC loss: never a failsafe with COM_RC_IN_MODE 4 (failsafe.cpp:429); COM_RCL_EXCEPT exempts modes (:417-427).
+    # RC loss: never a failsafe with COM_RC_IN_MODE 4 (failsafe.cpp:557-562); COM_RCL_EXCEPT exempts modes
+    # (:502-539). NAV_RCL_ACT 7 is no failsafe: Commander switches a manual mode to Hold (Commander.cpp:3154-3179).
     mode, act = val("COM_RC_IN_MODE"), val("NAV_RCL_ACT")
     if mode is None:
         add("rc_loss", None, "", ["COM_RC_IN_MODE"] + (["NAV_RCL_ACT"] if act is None else []))
@@ -1837,6 +1875,9 @@ def px4_failsafe_summary(params):
         add("rc_loss", "None", "No RC configured (COM_RC_IN_MODE=4)", [])
     elif act is None:
         add("rc_loss", None, "", ["NAV_RCL_ACT"])
+    elif int(act) == 7:
+        add("rc_loss", "Hold", f"RC signal lost in a manual mode (COM_RC_IN_MODE={_g(mode)}) → switch to Hold, "
+            f"no failsafe (NAV_RCL_ACT=7)", [])
     elif int(act) == 0 or int(act) not in _NAV_LOSS_ACTIONS:
         add("rc_loss", "None", f"Disabled: PX4 does nothing on RC loss (NAV_RCL_ACT={_g(act)})", [])
     else:
@@ -1846,12 +1887,13 @@ def px4_failsafe_summary(params):
         if fail_t is not None:
             text = f"RC signal lost (COM_RC_IN_MODE={_g(mode)}){_action_steps(a, f'NAV_RCL_ACT={_g(act)}', fail_t)}"
             exc = val("COM_RCL_EXCEPT")
-            modes = [m for bit, m in _RCL_EXCEPT_BITS if exc is not None and int(exc) & bit]
+            modes = _except_modes(exc)
             if modes:
                 text += f"; not in {', '.join(modes)} (COM_RCL_EXCEPT={_g(exc)})"
         add("rc_loss", a, text, [] if a in ("Hold", "Terminate", "Disarm") else ["COM_FAIL_ACT_T"])
 
-    # Low battery: PX4 compares the charge with BAT_*_THR and reports battery_status.warning (battery.cpp:259-273).
+    # Low battery: PX4 compares the charge with BAT_*_THR and reports battery_status.warning (lib/battery/battery.cpp);
+    # PX4 acts on a warning only when it is worse than at arming (failsafe.cpp:640-663).
     act = val("COM_LOW_BAT_ACT")
     a, what = _LOW_BAT_ACTIONS.get(int(act), ("Warning", f"Warning only (COM_LOW_BAT_ACT={_g(act)} is not a PX4 action)")) \
         if act is not None else (None, "")
@@ -1881,16 +1923,18 @@ def px4_failsafe_summary(params):
             text += "; PX4 limits " + ", ".join(lims)
         add("geofence", a, text, ["COM_FAIL_ACT_T"] if a in ("Return", "Land") else [])
 
-    # Flight time: Return COM_FLT_TIME_MAX s after takeoff (flightTimeCheck.cpp:38-40, failsafe.cpp:467);
-    # COM_FLTT_LOW_ACT acts on PX4's remaining-flight-time estimate (:478-480).
-    tmax, low = val("COM_FLT_TIME_MAX"), val("COM_FLTT_LOW_ACT")
+    # Flight time: Return COM_FLT_TIME_MAX s after takeoff (flightTimeCheck.cpp:38-40, failsafe.cpp:601). The
+    # remaining-flight-time Return (distance-aware return, batteryCheck.cpp:310-321, failsafe.cpp:666-668) is
+    # COM_LOW_BAT_ACT=3 on v1.18 (fromBatteryWarningActParam :226-247); other values only warn.
+    tmax, low = val("COM_FLT_TIME_MAX"), val("COM_LOW_BAT_ACT")
     if tmax is None or low is None:
-        add("flight_time", None, "", ["COM_FLT_TIME_MAX", "COM_FLTT_LOW_ACT"])
+        add("flight_time", None, "", [n for n in ("COM_FLT_TIME_MAX", "COM_LOW_BAT_ACT") if val(n) is None])
     else:
         a = "Return" if tmax > 0 else "None"
         text = (f"Return after {_g(round(tmax / 60, 1))} min of flight (COM_FLT_TIME_MAX)" if tmax > 0
                 else f"No PX4 flight-time limit (COM_FLT_TIME_MAX={_g(tmax)})")
-        text += f"; remaining flight time low → {_FLTT_LOW_ACTIONS.get(int(low), 'None')} (COM_FLTT_LOW_ACT={_g(low)})"
+        text += (f"; remaining flight time low → {_LOW_BAT_REMAINING_TIME.get(int(low), 'Warning')} "
+                 f"(COM_LOW_BAT_ACT={_g(low)})")
         add("flight_time", a, text, [])
     return out
 
@@ -1910,18 +1954,63 @@ def battery_thresholds(params):
             "emergency": _finite(p.get("BAT_EMERGEN_THR"))}
 
 
-def summarize(name, state, online, controller=None, px4_params=None):
+def stale_reason(name, state, online, seen_age_s=None):
+    """Why this drone's status is not current, or None. Offline: drone_state stopped (onboard node or its link down),
+    so nothing in it is current. Online with px4_data_problem: drone_core runs but PX4 data stopped arriving (it has
+    already marked the PX4-derived fields unknown and can_arm false)."""
+    if not online:
+        if isinstance(seen_age_s, (int, float)) and math.isfinite(seen_age_s):
+            return f"no status from {name}'s onboard node for {seen_age_s:.0f} s (last values are not current)"
+        return f"no status from {name}'s onboard node (last values are not current)"
+    problem = state.get("px4_data_problem")
+    return problem if isinstance(problem, str) and problem else None
+
+
+def _mark_offline(view, reason):
+    """An offline drone's last drone_state is history: keep it only as the last known position, never as current."""
+    # armed stays the last known value (stale): a drone that was flying keeps its in-flight alerts and emergency stop
+    view["mode"] = "UNKNOWN"
+    view["landed_state"] = "UNKNOWN"
+    view["landed_state_valid"] = False
+    view["failsafe"] = False
+    view["failsafe_reasons"] = []
+    view["traffic_state"] = ""
+    view["position"]["valid"] = False
+    view["gps"].update({"valid": False, "fix": "UNKNOWN", "fix_type": "UNKNOWN", "satellites": None,
+                        "satellites_used": None, "hdop": None, "vdop": None, "eph": None, "epv": None,
+                        "jamming_detected": False, "spoofing_detected": False})
+    view["velocity"] = {"north": None, "east": None, "down": None}
+    view["battery"].update({"percent": None, "voltage": None, "warning": "UNKNOWN", "low_remaining_time": False,
+                            "time_remaining_s": None})
+    view["home_valid"] = None
+    view["target"] = None
+    view["next"] = None
+    view["attitude"] = {"roll": None, "pitch": None}
+    view["position_health"] = {"trusted": None, "warnings": []}
+    view["health"] = {"score": None, "warnings": [], "failures": [reason], "can_arm": None}
+
+
+def summarize(name, state, online, controller=None, px4_params=None, seen_age_s=None):
     """Operator view of a drone: what the map and fleet list need. Position north/east are m from PX4
     Home and altitude m above it; all null while Home is unknown. px4_params: the live PX4 params from the
-    drone's capabilities (None when not reported) for the battery thresholds, limits and failsafe actions."""
+    drone's capabilities (None when not reported) for the battery thresholds, limits and failsafe actions.
+    stale/stale_reason say when the status is not current (see stale_reason); an offline drone's fields are
+    unknown, its gps lat/lon and position are only where it was last seen."""
     s = state
     home = home_of_state(s)
     ne = home_ne(s, home)
     bat = s.get("battery_remaining")
     lsv = s.get("landed_state_valid")
-    return {
+    reason = stale_reason(name, s, online, seen_age_s)
+    age = s.get("px4_data_age_s")
+    view = {
         "name": name,
         "online": online,
+        "stale": reason is not None,
+        "stale_reason": reason,
+        "last_seen_s": _r(seen_age_s, 1) if isinstance(seen_age_s, (int, float)) else None,
+        # seconds since drone_core's last PX4 vehicle_status (-1: none yet); null from drone_core builds without it
+        "px4_data_age_s": _r(age, 1) if _finite(age) is not None else None,
         "armed": s.get("arming_state") == "ARMED",
         "mode": s.get("nav_state"),
         # PX4 land detector via drone_core: UNKNOWN (armed, no fresh land detector data), ON_GROUND (armed, not
@@ -1992,3 +2081,6 @@ def summarize(name, state, online, controller=None, px4_params=None):
         },
         "controller": controller,
     }
+    if not online:
+        _mark_offline(view, reason)
+    return view

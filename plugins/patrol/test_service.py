@@ -1,4 +1,6 @@
 # The plugin service: starting a job, routes, pause/resume, ending the job when the drone lands.
+import math
+
 from fastapi.testclient import TestClient
 
 import service
@@ -227,3 +229,60 @@ def test_event_stream_sends_the_token_in_a_header_not_the_url(tmp_path, monkeypa
     assert url == "ws://127.0.0.1:8090/api/v1/events" and "s3cret" not in url
     headers = kw.get("additional_headers") or kw.get("extra_headers")
     assert headers == {"Authorization": "Bearer s3cret-plugin-token"}
+
+
+LAT0, LON0 = 32.0, -97.0
+M_EAST = 1.0 / (111320.0 * math.cos(math.radians(LAT0)))   # 1 m east, in degrees of longitude
+
+
+def homes(ff, **east_m):
+    """Put each drone on the ground at a Home lat/lon `east_m` metres east of LAT0/LON0."""
+    for d, e in east_m.items():
+        ff.states[d] = {"arming_state": "DISARMED", "nav_state": "POSCTL", "local_x": 0.0, "local_y": 0.0,
+                        "local_z": 0.0, "home_lat": LAT0, "home_lon": LON0 + e * M_EAST}
+
+
+def test_patrol_crossing_a_running_patrol_at_its_altitude_is_refused(tmp_path):
+    # The SITL collision: drone3 (Home 4 m east of drone1's) flew this 4-point patrol at 30 m and drone1 was
+    # given [[20, 0], [20, 20]] at 30 m; drone3's first leg ran through drone1's last point and they collided.
+    fc, ff, app, c = make(tmp_path)
+    homes(ff, drone1=0.0, drone3=4.0)
+    r3 = c.post("/jobs", json={"job": {"id": "j3", "drone": "drone3", "operator": "alice"},
+                               "args": {"route": [[20, 20], [20, -20], [-20, -20], [-20, 20]], "altitude": 30}},
+                headers=FLEET)
+    assert r3.status_code == 200, r3.text
+    job1 = {"id": "j1", "drone": "drone1", "operator": "alice"}
+    r1 = c.post("/jobs", json={"job": job1, "args": {"route": [[20, 0], [20, 20]], "altitude": 30}}, headers=FLEET)
+    assert r1.status_code == 409, r1.text
+    why = r1.json()["detail"]
+    assert "drone3's running patrol at 30 m" in why and "passes 0.0 m" in why and "10 m above or below" in why
+    assert not any(p == "/api/v1/drones/drone1/patrol" for _, p, _ in fc.calls)   # never sent to the drone
+    # Within 10 m of altitude it still conflicts; 10 m apart it doesn't.
+    assert c.post("/jobs", json={"job": job1, "args": {"route": [[20, 0], [20, 20]], "altitude": 39}},
+                  headers=FLEET).status_code == 409
+    r1 = c.post("/jobs", json={"job": job1, "args": {"route": [[20, 0], [20, 20]], "altitude": 40}}, headers=FLEET)
+    assert r1.status_code == 200, r1.text
+
+
+def test_patrol_separation_counts_homes_far_apart_and_patrols_still_taking_off(tmp_path):
+    fc, ff, app, c = make(tmp_path)
+    homes(ff, drone1=0.0, drone2=400.0, drone3=4.0)
+    job2 = {"id": "j2", "drone": "drone2", "operator": "alice"}
+    # drone2's Home is 400 m east: the same metres-from-Home route is far from drone1's, so both fly at 30 m.
+    app.state.starting["drone1"] = ([[20, 0], [20, 20]], 30.0, 1)          # drone1 still climbing to 30 m
+    assert c.post("/jobs", json={"job": job2, "args": {"route": [[20, 0], [20, 20]], "altitude": 30}},
+                  headers=FLEET).status_code == 200
+    # drone3 is next to drone1: refused while drone1's start is still in progress, not only once it runs.
+    r = c.post("/jobs", json={"job": {"id": "j3", "drone": "drone3", "operator": "alice"},
+                              "args": {"route": [[-20, 4], [-20, 30]], "altitude": 30}}, headers=FLEET)
+    assert r.status_code == 409 and "drone1's running patrol" in r.json()["detail"], r.text
+
+
+def test_patrol_next_to_one_with_unknown_home_is_refused(tmp_path):
+    fc, ff, app, c = make(tmp_path)
+    homes(ff, drone1=0.0, drone3=4.0)
+    ff.states["drone3"]["home_lat"] = None
+    app.state.starting["drone3"] = ([[20, 0], [20, 20]], 30.0, 1)
+    r = c.post("/jobs", json={"job": {"id": "j1", "drone": "drone1", "operator": "alice"},
+                              "args": {"route": [[-20, 0], [-20, -20]], "altitude": 30}}, headers=FLEET)
+    assert r.status_code == 409 and "drone3's Home position is unknown" in r.json()["detail"], r.text

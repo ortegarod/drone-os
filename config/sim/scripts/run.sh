@@ -7,7 +7,7 @@ st=$HOME/.config/droneos-sim/state/$name.env
 [ -f "$st" ] || { echo "no $st: run sim_up.sh first" >&2; exit 1; }
 . "$st"
 if [ -n "$SIM_GZ_PARTITION" ]; then export GZ_PARTITION=$SIM_GZ_PARTITION; else unset GZ_PARTITION; fi
-export GZ_SIM_RESOURCE_PATH=$GZ_RES ROS_DOMAIN_ID
+export GZ_IP=${SIM_GZ_IP:-127.0.0.1} GZ_SIM_RESOURCE_PATH=$GZ_RES ROS_DOMAIN_ID
 i=$(( SIM_INSTANCE_BASE + ${n:-1} - 1 ))
 # Same DDS transport profile as every container (UDPv4 on 127.0.0.1, no shared memory): these units run as the
 # login user, the containers as root, and both must see each other. ROS_LOCALHOST_ONLY would add SHM back.
@@ -21,12 +21,32 @@ case $comp in
   gui) export DISPLAY=$SIM_DISPLAY; [ -n "$SIM_XAUTHORITY" ] && export XAUTHORITY=$SIM_XAUTHORITY; exec /usr/bin/gz sim -g ;;
   px4)
     # PX4 standalone mode: we run gz ourselves (docs.px4.io sim_gazebo_gz "Standalone Mode"); PX4 spawns
-    # <SIM_MODEL>/model.sdf as <SIM_MODEL>_<instance> at PX4_GZ_MODEL_POSE (px4-rc.simulator, GZBridge.cpp:75).
+    # $PX4_GZ_MODELS/<SIM_MODEL>/model.sdf as <SIM_MODEL>_<instance> at PX4_GZ_MODEL_POSE (PX4 v1.18
+    # px4-rc.gzsim:113-150: a file:// URI under PX4_GZ_MODELS, not a model:// lookup), so point it at our models
+    # when the model is one of ours (its includes still resolve through GZ_SIM_RESOURCE_PATH).
     eval pose=\$POSE_$n
+    gz_models=$PX4_DIR/Tools/simulation/gz/models
+    [ -f "$SIM_DIR/models/$SIM_MODEL/model.sdf" ] && gz_models=$SIM_DIR/models
+    # Never start PX4 without the uXRCE-DDS agent. Before its first session, PX4 v1.18.0's uxrce_dds_client releases
+    # every SendTopicsSubs slot on a failed session setup even when init() never subscribed them (SendTopicsSubs::fds
+    # is zero-initialised, dds_topics.h.em:92; reset() :118-126, called from uxrce_dds_client.cpp:405, :646-647),
+    # calling px4_close(0). In POSIX SITL all modules share one descriptor table (src/lib/cdev/posix/cdev_platform.cpp:
+    # 68-70, 205-210), where slot 0 is dataman's request subscription (dataman.cpp:688), so PX4 segfaults in dataman's
+    # poll once another module reuses slot 0 (fixed upstream after v1.18.0 in 96e2f63660). Once a first session has
+    # run, reset() marks every slot ORB_SUB_INVALID (-1), so later agent restarts are safe. Exit here; the unit retries
+    # every 10 s.
+    # A UDP socket bound to the agent port, read from /proc (no iproute2 needed; local address only, so another
+    # PX4 client's socket aimed at the port doesn't count).
+    agent_up() {
+      awk -v p=":$(printf '%04X' "$SIM_DDS_PORT")" 'FNR > 1 && substr($2, length($2) - 4) == p { f = 1 } END { exit !f }' \
+        /proc/net/udp /proc/net/udp6 2>/dev/null
+    }
+    for t in $(seq 1 "${SIM_AGENT_WAIT_S:-30}"); do agent_up && break; sleep 1; done
+    agent_up || { echo "no uXRCE-DDS agent on UDP $SIM_DDS_PORT: not starting PX4 (start ${SIM_AGENT_CONTAINER:-micro_agent_service} first)" >&2; exit 1; }
     cd "$PX4_DIR/build/px4_sitl_default" || exit 1
     rm -f /tmp/px4-daemon-app-$i.lock /tmp/px4_lock-$i /tmp/px4-sock-$i
     export PX4_GZ_STANDALONE=1 PX4_GZ_WORLD=$SIM_WORLD PX4_SIM_MODEL=gz_$SIM_MODEL PX4_SYS_AUTOSTART=$SIM_AIRFRAME \
-      PX4_GZ_MODEL_POSE=$pose PX4_UXRCE_DDS_PORT=$SIM_DDS_PORT PX4_GZ_MODELS=$PX4_DIR/Tools/simulation/gz/models HEADLESS=1
+      PX4_GZ_MODEL_POSE=$pose PX4_UXRCE_DDS_PORT=$SIM_DDS_PORT PX4_GZ_MODELS=$gz_models HEADLESS=1
     exec ./bin/px4 -i $i ;;
   px4-baseline)
     # ExecStartPost of the px4 unit, so every start (sim_up.sh, respawn_drone.sh, a bare restart, Restart=) applies
@@ -40,9 +60,9 @@ case $comp in
     while read -r p v; do
       if timeout 3 "$B/px4-param" --instance $i set-default "$p" "$v" >/dev/null 2>&1; then n_set=$((n_set + 1)); else n_fail=$((n_fail + 1)); echo "set-default $p $v failed"; fi
     done < <(grep -vE '^\s*(#|$)' "$SIM_DIR/px4_params.txt")
-    # PX4 v1.15.4 Navigator reads NAV_TRAFF_* only in its constructor (navigator_main.cpp:115; params_update() at :130
-    # does not refresh them), and uxrce_dds_client reads UXRCE_DDS_PTCFG only when opening a session
-    # (uxrce_dds_client.cpp:352), so restart both on the ground to pick up the baseline.
+    # PX4 v1.18 Navigator re-reads NAV_TRAFF_* on every parameter update (navigator_main.cpp:129-150), but
+    # uxrce_dds_client reads UXRCE_DDS_PTCFG only when it opens a session (uxrce_dds_client.cpp:218-220), so
+    # restart it on the ground to pick up the baseline.
     # A module stop returns before the module has exited (ModuleBase waits up to 5 s), and a start while it still
     # runs is a no-op, so wait for "not running" before starting, then confirm it runs.
     restart_module() {  # <module> <start args...>
@@ -56,16 +76,27 @@ case $comp in
       done
       return 1
     }
+    uxrce_connected() { timeout 3 "$B/px4-uxrce_dds_client" --instance $i status 2>&1 | grep -q 'Running, connected'; }
+    for t in $(seq 1 "${SIM_UXRCE_WAIT_S:-30}"); do uxrce_connected && break; sleep 1; done
     uxrce_ns=(); [ "$i" -gt 0 ] && uxrce_ns=(-n "px4_$i")
-    restart_module navigator || n_fail=$((n_fail + 1))
-    restart_module uxrce_dds_client -t udp -h 127.0.0.1 -p "$SIM_DDS_PORT" "${uxrce_ns[@]}" || n_fail=$((n_fail + 1))
+    # Only stop uxrce_dds_client once its first session connected (SendTopicsSubs::init() populated fds[]): stopping it
+    # while still in its initial ping/handshake would trigger the pre-session reset() px4_close(0) bug above.
+    if ! uxrce_connected; then
+      echo "uxrce_dds_client not connected in ${SIM_UXRCE_WAIT_S:-30} s: skipping restart to avoid pre-session fd-0 close"
+      n_fail=$((n_fail + 1))
+    elif ! restart_module uxrce_dds_client -t udp -h 127.0.0.1 -p "$SIM_DDS_PORT" "${uxrce_ns[@]}"; then
+      n_fail=$((n_fail + 1))
+    else
+      for t in $(seq 1 "${SIM_UXRCE_WAIT_S:-30}"); do uxrce_connected && break; sleep 1; done
+      uxrce_connected || { echo "restarted uxrce_dds_client did not connect in ${SIM_UXRCE_WAIT_S:-30} s"; n_fail=$((n_fail + 1)); }
+    fi
     # The logger takes SDLOG_MODE / SDLOG_PROFILE only at start, and rcS started it with its own SITL defaults (boot
     # until disarm, profile 131): restart it with the baseline's, the start arguments rc.logging would give.
     log_mode=$(awk '$1 == "SDLOG_MODE" {print $2}' "$SIM_DIR/px4_params.txt")
     log_args=(-b 1000 -t -p ekf2_timestamps)
     case "$log_mode" in 1) log_args+=(-e) ;; 2) log_args+=(-f) ;; 3) log_args+=(-x) ;; 4) log_args+=(-a) ;; esac
     restart_module logger "${log_args[@]}" || n_fail=$((n_fail + 1))
-    echo "PX4 instance $i: baseline applied ($n_set params), navigator, uxrce_dds_client and logger restarted, $n_fail failures"
+    echo "PX4 instance $i: baseline applied ($n_set params), uxrce_dds_client and logger restarted, $n_fail failures"
     [ "$n_fail" = 0 ] ;;
   bridge)
     . "$SIM_ROS_SETUP"

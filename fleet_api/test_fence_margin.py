@@ -79,7 +79,7 @@ def _make_site_app(tmp_path, *, drone_names=("drone1", "drone2"), live_params=No
         elif live_params and not any(k in live_params for k in drone_names):
             p.update(live_params)
         f.caps[n] = {
-            "px4_firmware_version": "1.15.4",
+            "px4_firmware_version": "1.18.0",
             "px4_git_sha": "99c40407ff",
             "drone_core_git_sha": "3e9825784c02",
             "px4_params": p,
@@ -89,7 +89,8 @@ def _make_site_app(tmp_path, *, drone_names=("drone1", "drone2"), live_params=No
                        "version": None, "daa_check_registered": True, "problem": ""}],
         }
     f.capabilities = lambda n: f.caps.get(n)
-    f.lz_status = lambda n: {"registered": True, "registration_problem": "", "pads_valid": True, "detector_ok": True}
+    f.lz_status = lambda n: {"registered": True, "registration_problem": "", "daa_check_registered": True,
+                             "daa_check_problem": "", "pads_valid": True, "detector_ok": True}
     pushed = {}
     f.pushed_history = []
 

@@ -1,11 +1,12 @@
 // Wait for PX4 (a vehicle_status message) like px4_ros2::waitForFMU, but give up as soon as the node is stopping.
-// px4_ros2::waitForFMU (lib src/components/wait_for_fmu.cpp) blocks on its own wait set for the whole timeout and
-// ignores shutdown. Called from a timer with no PX4 up, it held SIGTERM for up to 15 s, past Docker's 10 s stop timeout,
+// px4_ros2::waitForFMU (lib release/1.18 src/components/wait_for_fmu.cpp:14-70) polls for the publisher and then
+// blocks on its own wait set for the whole timeout, and ignores shutdown. Called from a timer with no PX4 up, it held SIGTERM for up to 15 s, past Docker's 10 s stop timeout,
 // so the container was SIGKILLed. Shared by drone_patrol and drone_landing (header only).
 #pragma once
 
 #include <rclcpp/rclcpp.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
+#include <px4_ros2/utils/message_version.hpp>
 
 #include "drone_patrol/graceful_stop.hpp"
 
@@ -25,7 +26,8 @@ inline bool wait_for_fmu_or_shutdown(
 {
   // One subscription for the whole wait (re-creating it per slice would redo DDS discovery each time).
   auto sub = node.create_subscription<px4_msgs::msg::VehicleStatus>(
-    topic_namespace_prefix + "fmu/out/vehicle_status", rclcpp::QoS(1).best_effort(),
+    topic_namespace_prefix + "fmu/out/vehicle_status" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleStatus>(),
+    rclcpp::QoS(1).best_effort(),
     [](px4_msgs::msg::VehicleStatus::UniquePtr) {});
   rclcpp::WaitSet wait_set;
   wait_set.add_subscription(sub);

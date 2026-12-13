@@ -1,7 +1,7 @@
 {
-  "_comment": "BVLOS waiver frozen configuration. In BVLOS Mode, takeoff and job start are refused unless every check passes. Null version pins fail in BVLOS Mode: freeze the running release with POST /api/v1/bvlos/freeze (writes a runtime copy) or pin them here for a tagged release. RTL_MIN_DIST=10 must match PAD_RADIUS_M in fleet_api/geofence.py; RTL_CONE_ANG=45 pins PX4 v1.15.4's default half-cone angle (rtl_params.c). RTL_DESCEND_ALT and RTL_LAND_DELAY make every Return pause above every pad, above the trees, for the onboard landing-spot check: the pre-flight gate also checks RTL_DESCEND_ALT live against the site's cruise floor (at least the floor, at most RTL_RETURN_ALT); RTL_LAND_DELAY=30 s is the fallback pause when the check can't run, so the battery reserve must cover two pauses. MPC_XY_VEL_MAX, MPC_ACC_HOR, MPC_JERK_AUTO, MPC_Z_VEL_MAX_UP, MPC_ACC_DOWN_MAX and GF_PREDICT are the inputs of the fence stopping margin; speeds may be lower, accelerations and jerk are exact. fence_margin holds JARUS SORA 2.5 Annex A defaults and worst-case overspeeds measured in the fence-stop drill. EKF2_BARO_NOISE pins PX4's default 3.5 m until X500 flight logs justify another value (see docs/content/docs/operations/bvlos-safety.mdx). UXRCE_DDS_PTCFG=1 keeps PX4's companion DDS participant localhost-only; CBRK_USB_CHK=0 keeps PX4's USB-attached arming refusal active. The companion MAVLink link itself (TELEM1) is checked live by its freshness, not by a pin. Battery thresholds (BAT_*), COM_FLT_TIME_MAX and the RC parameters (COM_RC_IN_MODE, NAV_RCL_ACT) are not pinned: DroneOS reads them live from PX4.",
+  "_comment": "BVLOS waiver frozen configuration for stock PX4 v1.18.0 (citations are paths in the PX4 v1.18.0 tree). In BVLOS Mode, takeoff and job start are refused unless every check passes. Null version pins fail in BVLOS Mode: freeze the running release with POST /api/v1/bvlos/freeze (writes a runtime copy) or pin them here for a tagged release. RTL_MIN_DIST=10 must match PAD_RADIUS_M in fleet_api/geofence.py; RTL_CONE_ANG=45 pins PX4's default half-cone angle (src/modules/navigator/rtl_params.yaml:83-97). RTL_DESCEND_ALT and RTL_LAND_DELAY make every Return pause above every pad, above the trees, for the onboard landing-spot check: the pre-flight gate also checks RTL_DESCEND_ALT live against the site's cruise floor (at least the floor, at most RTL_RETURN_ALT); RTL_LAND_DELAY=30 s is the fallback pause when the check can't run, so the battery reserve must cover two pauses (it must stay non-zero: with 0 a v1.18 multicopter lands without the pause, src/modules/navigator/rtl_direct.cpp:163-169). COM_LOW_BAT_ACT=3 is v1.18's distance-aware Return plus Return at critical and Land at emergency (commander_params.yaml:156-171, failsafe.h:64-71); it replaces v1.15's COM_FLTT_LOW_ACT, removed in v1.18. COM_DLL_EXCEPT=0 (new since v1.16, commander_params.yaml:454) keeps NAV_DLL_ACT in every mode; v1.18 never applies it while disarmed or in Land/Precland (failsafe.cpp:565-574). MPC_XY_VEL_MAX, MPC_ACC_HOR, MPC_JERK_AUTO, MPC_Z_VEL_MAX_UP and MPC_ACC_DOWN_MAX are the inputs of the fence stopping margin; speeds may be lower, accelerations and jerk are exact. Not pinned since v1.18 removed them: GF_PREDICT (geofence breach prediction removed upstream, ece74e8d24; DroneOS ran it off, so the fence still triggers only after crossing), COM_POS_FS_DELAY (removed in v1.16, d416cd2a6c; position is now invalid a fixed 1 s after its data stops, src/modules/commander/HealthAndArmingChecks/checks/estimatorCheck.cpp:873, the value DroneOS pinned) and COM_POSCTL_NAVL (removed in v1.17, e0cdcdb436; position loss in manual Position mode now always falls back to Altitude, then Stabilized, src/modules/commander/failsafe/failsafe.cpp:737-750; DroneOS flies auto and external modes only, which fall back to Return, Land, Descend). fence_margin holds JARUS SORA 2.5 Annex A defaults and worst-case overspeeds measured in the fence-stop drill. EKF2_BARO_NOISE pins PX4's default 3.5 m until X500 flight logs justify another value (see docs/content/docs/operations/bvlos-safety.mdx). SENS_BARO_QNH stays at 1013.25 hPa; DAA no longer depends on it: traffic_bridge takes the ownship's standard pressure altitude from the raw static pressure (MAVLink SCALED_PRESSURE, src/modules/mavlink/streams/SCALED_PRESSURE.hpp:75), which SENS_BAR_AUTOCAL (default on since v1.17; it shifts the calibrated baro altitude to GNSS altitude, src/modules/sensors/vehicle_air_data/VehicleAirData.cpp:263-264, 484-569) does not touch, so SENS_BAR_AUTOCAL is not pinned. UXRCE_DDS_PTCFG=1 keeps PX4's companion DDS participant localhost-only; CBRK_USB_CHK=0 keeps PX4's USB-attached arming refusal active. The companion MAVLink link itself (TELEM1) is checked live by its freshness, not by a pin. Battery thresholds (BAT_*), COM_FLT_TIME_MAX and the RC parameters (COM_RC_IN_MODE, NAV_RCL_ACT) are not pinned: DroneOS reads them live from PX4.",
   "release": "bvlos-dev",
-  "px4_firmware_version": "1.15.4",
+  "px4_firmware_version": "1.18.0",
   "git_sha": null,
   "drone_core_git_sha": null,
   "px4_params": {
@@ -10,6 +10,7 @@
     "COM_FAIL_ACT_T": 5,
     "COM_OBL_RC_ACT": 3,
     "COM_LOW_BAT_ACT": 3,
+    "COM_DLL_EXCEPT": 0,
     "GF_ACTION": 3,
     "GF_MAX_VER_DIST": {
       "max": 50
@@ -31,9 +32,7 @@
     "EKF2_BARO_NOISE": 3.5,
     "EKF2_NOAID_TOUT": 5000000,
     "COM_ARM_WO_GPS": 0,
-    "COM_POSCTL_NAVL": 1,
     "COM_POS_FS_EPH": 5,
-    "COM_POS_FS_DELAY": 1,
     "MPC_LAND_SPEED": 0.7,
     "MPC_XY_VEL_MAX": {
       "max": 8
@@ -44,7 +43,6 @@
       "max": 3
     },
     "MPC_ACC_DOWN_MAX": 3,
-    "GF_PREDICT": 0,
     "NAV_TRAFF_AVOID": 1,
     "NAV_TRAFF_A_HOR": 610,
     "NAV_TRAFF_A_VER": 76,

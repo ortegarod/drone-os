@@ -4,6 +4,7 @@ import math
 import os
 import struct
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -153,14 +154,18 @@ def test_resolve_mavlink_ulog_with_packet_loss_recovery():
         def log_request_list_send(self, sysid, comp, start, end):
             assert start == 0  # must force fresh PX4 kLogRoot rescan
             self.p.queue.append(
-                _Pkt("LOG_ENTRY", id=0, num_logs=2, last_log_num=1, time_utc=1795140000, size=128)
+                _Pkt("LOG_ENTRY", id=0, num_logs=2, last_log_num=2, time_utc=1795140000, size=128)
             )
             self.p.queue.append(
-                _Pkt("LOG_ENTRY", id=1, num_logs=2, last_log_num=1, time_utc=1795150906, size=len(ulog_bytes))
+                _Pkt("LOG_ENTRY", id=1, num_logs=2, last_log_num=2, time_utc=1795150906, size=len(ulog_bytes))
             )
 
         def log_request_data_send(self, sysid, comp, log_id, ofs, count):
-            assert log_id == 1
+            self.p.data_requests.append((log_id, ofs, count))
+            if log_id != 1:
+                # one byte of another log first, so PX4 reopens id 1 from the new list (mavlink_log_handler.cpp:312-331)
+                assert (log_id, ofs, count) == (0, 0, 1) and len(self.p.data_requests) == 1
+                return
             end = min(len(ulog_bytes), ofs + count)
             pos = ofs
             while pos < end:
@@ -180,6 +185,7 @@ def test_resolve_mavlink_ulog_with_packet_loss_recovery():
     class _FakeConn:
         def __init__(self):
             self.queue = [_Pkt("HEARTBEAT")]
+            self.data_requests = []
             self.dropped_once = False
             self.ended = False
             self.closed = False
@@ -213,6 +219,103 @@ def test_resolve_mavlink_ulog_with_packet_loss_recovery():
     assert digest == hashlib.sha256(ulog_bytes).hexdigest()
     assert fake_conn.ended is True
     assert fake_conn.closed is True
+    assert fake_conn.data_requests[0] == (0, 0, 1)
+
+
+class _Px4LogHandler:
+    """MAVLink log handler as PX4 v1.18 implements it (src/modules/mavlink/mavlink_log_handler.cpp): every
+    LOG_REQUEST_LIST rescans and renumbers (:269-288), LOG_ENTRY.last_log_num = num_logs (:283, :508), and
+    LOG_REQUEST_DATA keeps the open file while the id is the same one (:312-331), closing it only once it has
+    been sent to its end (:124-129)."""
+
+    class Pkt:
+        def __init__(self, kind, **kw):
+            self._kind = kind
+            self.__dict__.update(kw)
+
+        def get_srcSystem(self):
+            return 1
+
+    def __init__(self, files, open_id=None, open_bytes=None):
+        self.files = files                       # [(time_utc, bytes)] in directory-read order
+        self.open = (open_id, open_bytes)        # file left open by an interrupted earlier download
+        self.queue = [self.Pkt("HEARTBEAT")]
+        self.mav = self
+        self.closed = False
+
+    def log_request_list_send(self, sysid, comp, start, end):
+        n = len(self.files)
+        for lid, (t, raw) in enumerate(self.files):
+            if lid >= start:
+                self.queue.append(self.Pkt("LOG_ENTRY", id=lid, num_logs=n, last_log_num=n if end == 0xFFFF else end,
+                                           time_utc=t, size=len(raw)))
+
+    def log_request_data_send(self, sysid, comp, log_id, ofs, count):
+        if log_id >= len(self.files):
+            return
+        if log_id != self.open[0]:
+            self.open = (log_id, self.files[log_id][1])
+        raw = self.open[1]
+        pos, end = ofs, min(len(raw), ofs + count)
+        while pos < end:
+            chunk = raw[pos:min(end, pos + 90)]
+            self.queue.append(self.Pkt("LOG_DATA", id=log_id, ofs=pos, count=len(chunk),
+                                       data=list(chunk) + [0] * (90 - len(chunk))))
+            pos += len(chunk)
+        if end >= len(raw):
+            self.open = (None, None)
+
+    def log_request_end_send(self, sysid, comp):
+        pass
+
+    def recv_match(self, type, blocking=True, timeout=0.1):
+        for i, pkt in enumerate(self.queue):
+            if pkt._kind in type:
+                return self.queue.pop(i)
+        return None
+
+    def close(self):
+        self.closed = True
+
+
+def test_resolve_mavlink_ulog_px4_v1_18_list_and_stale_open_file():
+    """PX4 v1.18 sends last_log_num = num_logs (v1.15 sent num_logs - 1): the list must still complete. An earlier
+    interrupted download left another file open under the id this flight's log now has; without making PX4 reopen
+    it, the download would hash that other file."""
+    mine = _make_ulog_bytes(b"this-flight" * 40, start_us=1000)
+    stale = _make_ulog_bytes(b"an-older-flight" * 60, start_us=2000)   # longer: PX4 would serve its bytes
+    t_arm, t_disarm = 1795300000.0, 1795300060.0
+    px4 = _Px4LogHandler([(100000, b"x" * 64), (int(t_disarm) + 1, mine)], open_id=1, open_bytes=stale)
+    st = {}
+    _f, digest, total = fs.resolve_mavlink_ulog(
+        "udpin:127.0.0.1:14541", sysid=1, arm_wall_t=t_arm, disarm_wall_t=t_disarm, postflight_wait_s=0.0,
+        timeout_s=5.0, conn_factory=lambda _u: px4, status_out=st)
+    assert st["px4_ulog_status"] == "ok" and st["px4_log_id"] == 1
+    assert digest == hashlib.sha256(mine).hexdigest() and total == len(mine)
+
+
+def test_resolve_mavlink_ulog_restarts_an_incomplete_list_from_zero():
+    """A lost LOG_ENTRY makes the resolver ask for the whole list again (PX4 renumbers on every list, so a
+    partial re-request from the gap could mix two scans)."""
+    mine = _make_ulog_bytes(b"flight" * 30, start_us=3000)
+    t_arm, t_disarm = 1795310000.0, 1795310060.0
+    px4 = _Px4LogHandler([(100000, b"x" * 64), (int(t_disarm) + 1, mine), (100001, b"y" * 64)])
+    starts = []
+    real_list = px4.log_request_list_send
+
+    def _list(sysid, comp, start, end):
+        starts.append((start, end))
+        real_list(sysid, comp, start, end)
+        if len(starts) == 1:
+            px4.queue = [p for p in px4.queue if not (p._kind == "LOG_ENTRY" and p.id == 2)]   # one entry lost
+
+    px4.log_request_list_send = _list
+    st = {}
+    _f, digest, _t = fs.resolve_mavlink_ulog(
+        "udpin:127.0.0.1:14541", sysid=1, arm_wall_t=t_arm, disarm_wall_t=t_disarm, postflight_wait_s=0.0,
+        timeout_s=5.0, conn_factory=lambda _u: px4, status_out=st)
+    assert starts == [(0, 0xFFFF), (0, 0xFFFF)]
+    assert st["px4_ulog_status"] == "ok" and digest == hashlib.sha256(mine).hexdigest()
 
 
 def test_spooler_arm_to_disarm_transitions_chunking_and_flights_compat(tmp_path):
@@ -935,7 +1038,7 @@ def test_mavlink_resolver_fails_closed_and_records_log_id_mtime_without_filename
                         if drop_list_once and not self.dropped_list and lid == max_id:
                             self.dropped_list = True
                             continue
-                        self.p.queue.append(_Pkt("LOG_ENTRY", id=lid, num_logs=n, last_log_num=n - 1, time_utc=tutc, size=sz))
+                        self.p.queue.append(_Pkt("LOG_ENTRY", id=lid, num_logs=n, last_log_num=n, time_utc=tutc, size=sz))
 
             def log_request_data_send(self, sysid, comp, log_id, ofs, count):
                 self.p.requested_ids.append(log_id)
@@ -1266,7 +1369,7 @@ def test_mavlink_waits_for_px4_heartbeat_before_request():
             self.p.sends.append(("list", self.p.peer_known, start, end))
             if not self.p.peer_known:
                 return  # udpin drops sends before first inbound packet
-            self.p.queue.append(_Pkt("LOG_ENTRY", id=0, num_logs=1, last_log_num=0, time_utc=1795200062, size=len(ulog_bytes)))
+            self.p.queue.append(_Pkt("LOG_ENTRY", id=0, num_logs=1, last_log_num=1, time_utc=1795200062, size=len(ulog_bytes)))
 
         def log_request_data_send(self, sysid, comp, log_id, ofs, count):
             self.p.sends.append(("data", self.p.peer_known, ofs, count))
@@ -1380,7 +1483,7 @@ def test_single_rerequest_per_gap():
             self.p = parent
 
         def log_request_list_send(self, sysid, comp, start, end):
-            self.p.queue.append(_Pkt("LOG_ENTRY", id=0, num_logs=1, last_log_num=0, time_utc=1795201062, size=len(ulog_bytes)))
+            self.p.queue.append(_Pkt("LOG_ENTRY", id=0, num_logs=1, last_log_num=1, time_utc=1795201062, size=len(ulog_bytes)))
 
         def log_request_data_send(self, sysid, comp, log_id, ofs, count):
             self.p.data_requests.append((ofs, count))
@@ -1470,7 +1573,7 @@ def test_mavlink_download_progress_budget():
 
         def log_request_list_send(self, sysid, comp, start, end):
             self.p.ctrl_queue.append(
-                _Pkt("LOG_ENTRY", id=0, num_logs=1, last_log_num=0, time_utc=1795210302, size=total_sz)
+                _Pkt("LOG_ENTRY", id=0, num_logs=1, last_log_num=1, time_utc=1795210302, size=total_sz)
             )
 
         def log_request_data_send(self, sysid, comp, log_id, ofs, count):
@@ -1579,10 +1682,10 @@ def test_stall_gives_pending_then_retry_on_restart(tmp_path, monkeypatch):
 
             def log_request_list_send(self, sysid, comp, start, end):
                 self.p.queue.append(
-                    _Pkt("LOG_ENTRY", id=2, num_logs=3, last_log_num=2, time_utc=int(t_disarm) + 1, size=len(ulog_bytes))
+                    _Pkt("LOG_ENTRY", id=2, num_logs=3, last_log_num=3, time_utc=int(t_disarm) + 1, size=len(ulog_bytes))
                 )
-                self.p.queue.append(_Pkt("LOG_ENTRY", id=0, num_logs=3, last_log_num=2, time_utc=100000, size=64))
-                self.p.queue.append(_Pkt("LOG_ENTRY", id=1, num_logs=3, last_log_num=2, time_utc=100000, size=64))
+                self.p.queue.append(_Pkt("LOG_ENTRY", id=0, num_logs=3, last_log_num=3, time_utc=100000, size=64))
+                self.p.queue.append(_Pkt("LOG_ENTRY", id=1, num_logs=3, last_log_num=3, time_utc=100000, size=64))
 
             def log_request_data_send(self, sysid, comp, log_id, ofs, count):
                 limit = len(ulog_bytes) if stall_at is None else min(stall_at, len(ulog_bytes))
@@ -1731,7 +1834,7 @@ def test_abort_on_arm_sends_log_request_end_and_resumes(tmp_path, monkeypatch):
 
             def log_request_list_send(self, sysid, comp, start, end):
                 for lid, mt, raw in logs:
-                    self.p.queue.append(_Pkt("LOG_ENTRY", id=lid, num_logs=len(logs), last_log_num=len(logs) - 1, time_utc=mt, size=len(raw)))
+                    self.p.queue.append(_Pkt("LOG_ENTRY", id=lid, num_logs=len(logs), last_log_num=len(logs), time_utc=mt, size=len(raw)))
 
             def log_request_data_send(self, sysid, comp, log_id, ofs, count):
                 raw = dict((lid, b) for lid, _, b in logs)[log_id]
@@ -1859,9 +1962,9 @@ def test_crosscheck_dir_used_only_as_oracle(tmp_path, monkeypatch):
                 self.p = p
 
             def log_request_list_send(self, sysid, comp, start, end):
-                self.p.queue.append(_Pkt("LOG_ENTRY", id=4, num_logs=5, last_log_num=4, time_utc=mtime_utc, size=len(raw_bytes)))
+                self.p.queue.append(_Pkt("LOG_ENTRY", id=4, num_logs=5, last_log_num=5, time_utc=mtime_utc, size=len(raw_bytes)))
                 for lid in range(4):
-                    self.p.queue.append(_Pkt("LOG_ENTRY", id=lid, num_logs=5, last_log_num=4, time_utc=100000, size=64))
+                    self.p.queue.append(_Pkt("LOG_ENTRY", id=lid, num_logs=5, last_log_num=5, time_utc=100000, size=64))
 
             def log_request_data_send(self, sysid, comp, log_id, ofs, count):
                 end = min(len(raw_bytes), ofs + count)
@@ -2078,3 +2181,307 @@ def test_claimed_px4_logs_are_matched_by_mtime_not_by_renumbered_id(tmp_path, mo
     eng.process_drone_state(_state(t0 + 2.0, armed=False, local_z=-2.0), now_mono=3.0, now_wall=t0 + 2.0)
     eng.wait_pending_ulog(timeout=5.0)
     assert seen["exclude_log_mtimes"] == {1797033184} and "exclude_log_ids" not in seen
+
+
+# A PX4 log that one attempt can't download (aborted by the next arm, or bigger than the per-attempt ceiling at the
+# link's rate, e.g. a 204 MB boot-to-disarm log at ~70 KB/s against the 1800 s cap) must continue from the byte it
+# reached, never start again at 0: otherwise it never finishes and blocks every later flight's log.
+class _ResumePkt:
+    def __init__(self, kind, **kw):
+        self._kind = kind
+        self.__dict__.update(kw)
+
+    def get_srcSystem(self):
+        return 1
+
+
+def test_aborted_ulog_download_resumes_from_reached_offset(tmp_path, monkeypatch):
+    """Flight 1's log download is aborted by re-arm after ~30% of the bytes; after the next disarm the
+    worker must ask PX4 for LOG_REQUEST_DATA at that offset (not 0) and still produce the exact SHA-256.
+    PX4 renumbers log ids on every LOG_REQUEST_LIST (mavlink_log_handler.cpp _init_list_helper), so the
+    log is re-identified by (time_utc, size)."""
+    ulog1 = _make_ulog_bytes(bytes(range(256)) * 40, start_us=101000)  # 10256 B
+    t1_arm, t1_disarm = 1795230000.0, 1795230030.0
+    t2_arm, t2_disarm = 1795230035.0, 1795230070.0
+    abort_after = 3000  # bytes served on attempt 1 before it stalls (simulates the 25 s gap before re-arm)
+    reached = threading.Event()
+    first_data_ofs = {}  # attempt -> ofs of the first LOG_REQUEST_DATA
+
+    def _conn_factory(attempt):
+        # attempt 2 lists the same log under a different id, plus flight 2's log first
+        logs = [(0, int(t1_disarm) + 1, ulog1)] if attempt == 1 else [
+            (0, int(t2_disarm) + 1, ulog1[:200] + b"x" * 500),
+            (1, int(t1_disarm) + 1, ulog1),
+        ]
+
+        class _Mav:
+            def __init__(self, p):
+                self.p = p
+
+            def log_request_list_send(self, *_a):
+                for lid, mt, raw in logs:
+                    self.p.queue.append(_ResumePkt("LOG_ENTRY", id=lid, num_logs=len(logs), last_log_num=len(logs),
+                                             time_utc=mt, size=len(raw)))
+
+            def log_request_data_send(self, _s, _c, log_id, ofs, count):
+                raw = {lid: b for lid, _, b in logs}[log_id]
+                if raw is ulog1:
+                    first_data_ofs.setdefault(attempt, ofs)
+                pos, end = ofs, min(len(raw), ofs + count)
+                while pos < end:
+                    chunk = raw[pos:min(end, pos + 90)]
+                    self.p.queue.append(_ResumePkt("LOG_DATA", id=log_id, ofs=pos, count=len(chunk),
+                                             data=list(chunk) + [0] * (90 - len(chunk))))
+                    pos += len(chunk)
+
+            def log_request_end_send(self, *_a):
+                pass
+
+        class _Conn:
+            def __init__(self):
+                self.queue = [_ResumePkt("HEARTBEAT")]
+                self.served = 0
+                self.mav = _Mav(self)
+
+            def recv_match(self, type, blocking=True, timeout=0.1):
+                if attempt == 1 and "LOG_DATA" in type and self.served >= abort_after:
+                    reached.set()
+                    time.sleep(0.02)
+                    return None
+                for i, pkt in enumerate(self.queue):
+                    if pkt._kind in type:
+                        if pkt._kind == "LOG_DATA":
+                            self.served += pkt.count
+                        return self.queue.pop(i)
+                return None
+
+            def close(self):
+                pass
+
+        return _Conn()
+
+    attempts = [0]
+    orig = fs.resolve_mavlink_ulog
+
+    def _patched(url, **kw):
+        attempts[0] += 1
+        n = attempts[0]
+        return orig(url, **{**kw, "postflight_wait_s": 0.0, "conn_factory": lambda _u: _conn_factory(n)})
+
+    monkeypatch.setattr(fs, "resolve_mavlink_ulog", _patched)
+    eng = fs.FlightSpoolerEngine(drone="drone1", directory=tmp_path / "resume", mavlink_url="udpin:127.0.0.1:1",
+                                 ulog_stall_s=5.0)
+    eng.process_drone_state(_state(t1_arm - 0.5, armed=False, local_z=-2.0), now_mono=0.5, now_wall=t1_arm - 0.5)
+    eng.process_drone_state(_state(t1_arm, armed=True, local_z=-20.0), now_mono=1.0, now_wall=t1_arm)
+    eng.process_drone_state(_state(t1_disarm, armed=False, local_z=-2.0), now_mono=31.0, now_wall=t1_disarm)
+    assert reached.wait(timeout=3.0)
+    eng.process_drone_state(_state(t2_arm, armed=True, local_z=-25.0), now_mono=36.0, now_wall=t2_arm)  # abort
+    eng.wait_pending_ulog(timeout=2.0)
+    f1 = min(f["id"] for f in eng.index_payload()["flights"])
+    got = {f["id"]: f for f in eng.index_payload()["flights"]}[f1]
+    assert got["px4_ulog_status"] == "pending"
+    reached_bytes = got["px4_ulog_bytes"]
+    assert reached_bytes >= abort_after
+
+    eng.process_drone_state(_state(t2_disarm, armed=False, local_z=-2.0), now_mono=71.0, now_wall=t2_disarm)
+    eng.wait_pending_ulog(timeout=3.0)
+    done = {f["id"]: f for f in eng.index_payload()["flights"]}[f1]
+    eng.close()
+
+    assert first_data_ofs[1] == 0
+    assert first_data_ofs[2] == reached_bytes, f"attempt 2 restarted at {first_data_ofs[2]}, not {reached_bytes}"
+    assert done["px4_ulog_status"] == "ok"
+    assert done["px4_ulog_sha256"] == hashlib.sha256(ulog1).hexdigest()
+
+
+def test_download_ceiling_counts_only_remaining_bytes_and_stays_retryable(tmp_path):
+    """A log larger than max_s * link rate (the 204 MB boot-to-disarm log at ~75 KB/s vs the 1800 s cap) must not
+    turn into a permanent non-retryable 'error': hitting the per-attempt ceiling is a stall (pending)."""
+    ulog = _make_ulog_bytes(b"z" * 5000, start_us=1)
+    now = [0.0]
+
+    class _Mav:
+        def __init__(self, p):
+            self.p = p
+
+        def log_request_list_send(self, *_a):
+            self.p.queue.append(_ResumePkt("LOG_ENTRY", id=0, num_logs=1, last_log_num=1, time_utc=1795150906, size=len(ulog)))
+
+        def log_request_data_send(self, _s, _c, log_id, ofs, count):
+            self.p.next_ofs = ofs
+
+        def log_request_end_send(self, *_a):
+            pass
+
+    class _Conn:
+        def __init__(self):
+            self.queue = [_ResumePkt("HEARTBEAT")]
+            self.next_ofs = None
+            self.mav = _Mav(self)
+
+        def recv_match(self, type, blocking=True, timeout=0.1):
+            for i, pkt in enumerate(self.queue):
+                if pkt._kind in type:
+                    return self.queue.pop(i)
+            if "LOG_DATA" in type and self.next_ofs is not None and self.next_ofs < len(ulog):
+                now[0] += 1.0  # slow link: 90 B/s, always making progress (never a 10 s stall)
+                o = self.next_ofs
+                chunk = ulog[o:o + 90]
+                self.next_ofs += len(chunk)
+                return _ResumePkt("LOG_DATA", id=0, ofs=o, count=len(chunk), data=list(chunk) + [0] * (90 - len(chunk)))
+            return None
+
+        def close(self):
+            pass
+
+    # hitting the per-attempt ceiling is retryable (pending), and the next attempt continues where it stopped
+    st, resume = {}, fs.UlogPartial(tmp_path / ".f.ulg.part")
+    with pytest.raises(fs.UlogStallError):
+        fs.resolve_mavlink_ulog("x", sysid=1, arm_wall_t=1795150820.0, disarm_wall_t=1795150905.0,
+                                postflight_wait_s=0.0, max_s=5.0, min_rate_bps=1e6, conn_factory=lambda _u: _Conn(),
+                                clock=lambda: now[0], sleep=lambda _s: None, status_out=st, resume=resume)
+    reached = resume.offset
+    assert 0 < reached < len(ulog) and st["px4_ulog_bytes"] == reached
+    for _ in range(200):
+        try:
+            res = fs.resolve_mavlink_ulog("x", sysid=1, arm_wall_t=1795150820.0, disarm_wall_t=1795150905.0,
+                                          postflight_wait_s=0.0, max_s=5.0, min_rate_bps=1e6,
+                                          conn_factory=lambda _u: _Conn(), clock=lambda: now[0],
+                                          sleep=lambda _s: None, status_out=st, resume=resume)
+            break
+        except fs.UlogStallError:
+            assert resume.offset > reached   # every attempt makes progress, none starts again at 0
+            reached = resume.offset
+    else:
+        pytest.fail("never finished")
+    assert res[1] == hashlib.sha256(ulog).hexdigest() and res[2] == len(ulog)
+    assert st["px4_ulog_bytes"] == len(ulog)
+
+
+def test_ulog_download_resumes_after_a_spooler_restart(tmp_path, monkeypatch):
+    """sim_up (and any service restart) restarts the spooler: a download of a log that needs more than one
+    attempt must continue from the offset reached before the restart, not from byte 0, with the exact SHA-256."""
+    ulog = _make_ulog_bytes(bytes(range(256)) * 40, start_us=7000)
+    t_arm, t_disarm = 1795240000.0, 1795240030.0
+    abort_after = 4000
+    reached = threading.Event()
+    first_data_ofs = {}
+
+    def _conn_factory(attempt):
+        class _Mav:
+            def __init__(self, p):
+                self.p = p
+
+            def log_request_list_send(self, *_a):
+                # PX4 renumbers its logs on every list: this flight's log is id <attempt>, older logs fill the rest
+                for lid in range(attempt + 1):
+                    mine = lid == attempt
+                    self.p.queue.append(_ResumePkt("LOG_ENTRY", id=lid, num_logs=attempt + 1, last_log_num=attempt + 1,
+                                                   time_utc=int(t_disarm) + 1 if mine else 100000,
+                                                   size=len(ulog) if mine else 64))
+
+            def log_request_data_send(self, _s, _c, log_id, ofs, count):
+                if log_id != attempt:
+                    return  # the one-byte request that makes PX4 reopen the file (another log)
+                first_data_ofs.setdefault(attempt, ofs)
+                pos, end = ofs, min(len(ulog), ofs + count)
+                while pos < end:
+                    chunk = ulog[pos:min(end, pos + 90)]
+                    self.p.queue.append(_ResumePkt("LOG_DATA", id=log_id, ofs=pos, count=len(chunk),
+                                                   data=list(chunk) + [0] * (90 - len(chunk))))
+                    pos += len(chunk)
+
+            def log_request_end_send(self, *_a):
+                pass
+
+        class _Conn:
+            def __init__(self):
+                self.queue = [_ResumePkt("HEARTBEAT")]
+                self.served = 0
+                self.mav = _Mav(self)
+
+            def recv_match(self, type, blocking=True, timeout=0.1):
+                if attempt == 1 and "LOG_DATA" in type and self.served >= abort_after:
+                    reached.set()
+                    time.sleep(0.02)
+                    return None
+                for i, pkt in enumerate(self.queue):
+                    if pkt._kind in type:
+                        if pkt._kind == "LOG_DATA":
+                            self.served += pkt.count
+                        return self.queue.pop(i)
+                return None
+
+            def close(self):
+                pass
+
+        return _Conn()
+
+    attempts = [0]
+    orig = fs.resolve_mavlink_ulog
+
+    def _patched(url, **kw):
+        attempts[0] += 1
+        n = attempts[0]
+        return orig(url, **{**kw, "postflight_wait_s": 0.0, "conn_factory": lambda _u: _conn_factory(n)})
+
+    monkeypatch.setattr(fs, "resolve_mavlink_ulog", _patched)
+    spool = tmp_path / "restart"
+    eng = fs.FlightSpoolerEngine(drone="drone1", directory=spool, mavlink_url="udpin:127.0.0.1:1", ulog_stall_s=5.0)
+    eng.process_drone_state(_state(t_arm - 0.5, armed=False, local_z=-2.0), now_mono=0.5, now_wall=t_arm - 0.5)
+    eng.process_drone_state(_state(t_arm, armed=True, local_z=-20.0), now_mono=1.0, now_wall=t_arm)
+    eng.process_drone_state(_state(t_disarm, armed=False, local_z=-2.0), now_mono=31.0, now_wall=t_disarm)
+    assert reached.wait(timeout=3.0)
+    eng.close()  # the node's clean stop: close, then wait for the worker
+    eng.wait_pending_ulog(timeout=3.0)
+    fid = eng.index_payload()["flights"][0]["id"]
+    before = json.loads((spool / f"{fid}.meta.json").read_text())
+    assert before["px4_ulog_status"] == "pending" and before["px4_ulog_bytes"] >= abort_after
+
+    eng2 = fs.FlightSpoolerEngine(drone="drone1", directory=spool, mavlink_url="udpin:127.0.0.1:1", ulog_stall_s=5.0)
+    eng2.wait_pending_ulog(timeout=3.0)
+    done = eng2.index_payload()["flights"][0]
+    eng2.close()
+
+    assert first_data_ofs[1] == 0
+    assert first_data_ofs[2] == before["px4_ulog_bytes"], (
+        f"after the restart the download started again at {first_data_ofs[2]}, not {before['px4_ulog_bytes']}"
+    )
+    assert done["px4_ulog_status"] == "ok"
+    assert done["px4_ulog_sha256"] == hashlib.sha256(ulog).hexdigest()
+    assert not list(spool.glob(".*.ulg.part*")), "partial download left behind after the log completed"
+
+
+def test_ulog_partial_resumes_from_the_last_checkpoint_only(tmp_path):
+    """A spooler killed between checkpoints may have written bytes that never reached the disk; only the
+    fsync'd prefix is trusted, and a different PX4 log (time_utc, size) starts from 0."""
+    data = bytes(range(256)) * 10
+    p = fs.UlogPartial(tmp_path / ".x.ulg.part")
+    hasher, ofs, hdr = p.open((100, len(data)))
+    assert ofs == 0 and hdr == bytearray()
+    p.append(data[:1000])
+    p.checkpoint()
+    p.append(data[1000:1500])  # never checkpointed
+    p._fp.flush()
+    p.close()
+
+    q = fs.UlogPartial(tmp_path / ".x.ulg.part")
+    hasher, ofs, hdr = q.open((100, len(data)))
+    assert ofs == 1000 and bytes(hdr) == data[:16]
+    assert hasher.hexdigest() == hashlib.sha256(data[:1000]).hexdigest()
+    q.close()
+
+    r = fs.UlogPartial(tmp_path / ".x.ulg.part")
+    assert r.open((101, len(data)))[1] == 0
+    r.discard()
+    assert not list(tmp_path.glob(".x.ulg.part*"))
+
+
+def test_a_download_that_hit_the_old_time_ceiling_is_retried(tmp_path):
+    """Before resumable downloads the per-attempt time ceiling was recorded as a non-retryable error
+    (drone2's 204 MB log); the spooler retries it like a stall."""
+    m = {"id": "20261211-164627_drone2", "complete": True, "px4_ulog_status": "error", "px4_ulog_retryable": False,
+         "px4_ulog_error": "Incomplete MAVLink log 83: got 149211956/204461970 B before 1800.0s ceiling"}
+    assert fs.FlightSpoolerEngine._is_flight_ulog_retryable(m)
+    capped = dict(m, px4_ulog_error="MAVLink log 23 size 466325416 exceeds cap 268435456")
+    assert not fs.FlightSpoolerEngine._is_flight_ulog_retryable(capped)

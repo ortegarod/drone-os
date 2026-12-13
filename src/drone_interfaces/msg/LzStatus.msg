@@ -5,6 +5,8 @@ string drone
 bool registered                   # LZ_CHECK registered with PX4 and in force (false while PX4 has dropped it)
 string registration_problem       # "" or why LZ_CHECK is not in force, e.g. "PX4 dropped the LZ_CHECK mode (unregistered or unresponsive)"
 uint8 nav_state                   # PX4 nav_state of LZ_CHECK (EXTERNAL1..8 = 23..30); 0 if not registered
+bool daa_check_registered         # this node's DAA arming check (the second one; drone_patrol has the first) is in force
+string daa_check_problem          # "" or why it is not, e.g. "PX4 dropped the DAA_LANDING DAA arming check; registering it again"
 bool pads_valid                   # landing pads received from the onboard fence loader
 string state                      # IDLE / STANDOFF / LOOK / RETURN / DIVERT / HOLDING / LANDING
 string pad_id                     # pad being checked or flown to; "" when idle

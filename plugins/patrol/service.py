@@ -102,6 +102,70 @@ def parse_route(points):
     return out
 
 
+# Two of our own patrols must keep this apart unless their altitudes do: a real X500's position is good to
+# about 2 m (GNSS) plus about 2 m of path tracking each, and nothing onboard avoids our own drones (DAA sees
+# ADS-B traffic only). Two drones given crossing routes at one altitude collided in SITL.
+SEP_H_M = 10.0
+SEP_V_M = 10.0
+_M_PER_DEG = 111320.0
+
+
+def _legs(route, loops, offset=(0.0, 0.0)):
+    """The horizontal legs a patrol flies at its altitude: Home, the points (closed when it loops), Home."""
+    pts = [(0.0, 0.0)] + list(route) * loops + [(0.0, 0.0)]
+    pts = [(n + offset[0], e + offset[1]) for n, e in pts]
+    return list(zip(pts, pts[1:]))
+
+
+def _pt_seg(p, a, b):
+    ab = (b[0] - a[0], b[1] - a[1])
+    L2 = ab[0] ** 2 + ab[1] ** 2
+    t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / L2))
+    q = (a[0] + t * ab[0], a[1] + t * ab[1])
+    return math.dist(p, q), q
+
+
+def _seg_seg(a, b, c, d):
+    """(min distance, nearest point on a-b) between two segments."""
+    def cross(o, p, q):
+        return (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+    d1, d2, d3, d4 = cross(c, d, a), cross(c, d, b), cross(a, b, c), cross(a, b, d)
+    if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)) and d1 and d2 and d3 and d4:
+        t = d1 / (d1 - d2)
+        return 0.0, (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+    best = min(_pt_seg(c, a, b), _pt_seg(d, a, b), key=lambda r: r[0])
+    for p in (a, b):
+        dist, _ = _pt_seg(p, c, d)
+        if dist < best[0]:
+            best = (dist, p)
+    return best
+
+
+def route_conflict(drone, home, route, alt, loops, others):
+    """Why this patrol can't fly alongside the running ones, or None.
+
+    home: {"lat", "lon"} of this drone's PX4 Home. others: [(drone, home, route, alt, loops)], their routes
+    in metres from their own Home. A drone whose Home is unknown can't be checked, so it conflicts."""
+    mine = _legs(route, loops)
+    for o_drone, o_home, o_route, o_alt, o_loops in others:
+        if abs(float(o_alt) - alt) >= SEP_V_M:
+            continue
+        for who, h in ((o_drone, o_home), (drone, home)):
+            if not (h or {}).get("lat") or not (h or {}).get("lon"):
+                return (f"{o_drone} is flying a patrol at {o_alt:g} m and {who}'s Home position is unknown, so "
+                        f"separation from it can't be checked; fly at least {SEP_V_M:g} m above or below it")
+        off = ((o_home["lat"] - home["lat"]) * _M_PER_DEG,
+               (o_home["lon"] - home["lon"]) * _M_PER_DEG * math.cos(math.radians(home["lat"])))
+        theirs = _legs([tuple(p) for p in o_route], int(o_loops or 1), off)
+        dist, at = min((_seg_seg(a, b, c, d) for a, b in mine for c, d in theirs), key=lambda r: r[0])
+        if dist < SEP_H_M:
+            return (f"{drone}'s route at {alt:g} m passes {dist:.1f} m from {o_drone}'s running patrol at "
+                    f"{o_alt:g} m (near {at[0]:.0f} m N, {at[1]:.0f} m E of {drone}'s Home; legs from and back "
+                    f"to Home count); keep {SEP_H_M:g} m away from its route or fly at least {SEP_V_M:g} m "
+                    f"above or below it")
+    return None
+
+
 def create_app(client=None, fleet=None, reports_dir=None, routes_path=None, fetch_photo=None, background=True):
     if client is None:
         cfg = json.loads(Path(os.environ.get("PATROL_CONFIG", "~/.config/droneos/patrol_plugin.json")).expanduser().read_text())
@@ -128,6 +192,7 @@ def create_app(client=None, fleet=None, reports_dir=None, routes_path=None, fetc
                                 fetch_photo or recmod.http_snapshot(os.environ.get("CAMERA_URL", "http://127.0.0.1:8080")),
                                 on_finish=end_job)
     stop = threading.Event()
+    starting, starting_lock = {}, threading.Lock()   # drone -> (route, altitude, loops) while its POST runs
 
     def on_event(e):
         """Fleet API event: PX4's own 'mode finished' events go into the drone's running report."""
@@ -171,6 +236,7 @@ def create_app(client=None, fleet=None, reports_dir=None, routes_path=None, fetc
 
     app = FastAPI(title="DroneOS patrol plugin", version="1.0", lifespan=lifespan)
     app.state.recorder, app.state.routes, app.state.on_event = rec, routes, on_event
+    app.state.starting = starting
     app.state.listen, app.state.stop = listen, stop
 
     def who(x_droneos_operator: str | None):
@@ -214,13 +280,28 @@ def create_app(client=None, fleet=None, reports_dir=None, routes_path=None, fetc
         for k in ("speed", "hold", "radius"):
             if args.get(k) is not None:
                 body[k] = args[k]
+        # Checked against running patrols and ones still taking off (the POST below waits for the
+        # altitude), under one lock so two starts can't both pass.
+        with starting_lock:
+            others = [(r["drone"], r["route"], r["altitude"], r.get("loops") or 1) for r in rec.active()]
+            others += [(d, *v) for d, v in starting.items()]
+            others = [(d, (fleet.snapshot(d) or (None, None, None))[2], rt, a, lp)
+                      for d, rt, a, lp in others if d != drone]
+            why = route_conflict(drone, snap[2], route, alt, loops, others)
+            if why:
+                raise HTTPException(409, why)
+            starting[drone] = ([list(p) for p in route], alt, loops)
         try:
             # Takes off first if needed and waits for the altitude: can take a minute.
             msg = client.request("POST", f"/api/v1/drones/{drone}/patrol", body, timeout=150)["message"]
         except DroneError as e:
+            with starting_lock:
+                starting.pop(drone, None)
             raise HTTPException(e.status if e.status in (409, 422) else 502, f"drone refused the patrol: {e}")
-        routes.set(drone, route, job.get("operator") or "patrol")
-        rid = rec.start(drone, job.get("operator") or "patrol", route, alt, loops, args.get("speed"), job=job["id"])
+        with starting_lock:
+            starting.pop(drone, None)
+            routes.set(drone, route, job.get("operator") or "patrol")
+            rid = rec.start(drone, job.get("operator") or "patrol", route, alt, loops, args.get("speed"), job=job["id"])
         return {"text": f"{len(route)} points x {loops} at {alt:g} m", "message": msg, "links": {"report": rid}}
 
     @app.get("/jobs/{jid}")

@@ -37,13 +37,14 @@ TEST(RegistrationWatchTest, OneLostRequestIsNotADrop) {
   EXPECT_TRUE(w.inForce());
 }
 
-TEST(RegistrationWatchTest, TwoMissedRequestsInARowCountAsDropped) {
-  // PX4 drops after 3 misses; 2 plus a late third already do it (externalChecks.cpp:228-260), so 2 is enough.
+TEST(RegistrationWatchTest, ThreeMissedRequestsInARowCountAsDropped) {
+  // PX4 v1.18 drops after 4 misses; 3 plus a late fourth already do it (externalChecks.cpp:225-283), so 3 is enough.
   for (bool reply_first : {false, true}) {
     RegistrationWatch w("DAA arming check");
     w.registered(0.0);
     uint8_t id = 1;
     double t = answered(w, id, 0.1, 5, reply_first);
+    w.requestSeen(id++, t); t += 0.3;     // unanswered
     w.requestSeen(id++, t); t += 0.3;     // unanswered
     w.requestSeen(id++, t); t += 0.3;     // unanswered
     if (!reply_first) {w.requestSeen(id++, t); t += 0.3;}   // seen before its reply goes out
@@ -111,10 +112,12 @@ TEST(RegistrationWatchTest, Px4FlagForTheModeAfterTheGrace) {
   w.px4Flag(true, 100.5);                 // PX4's first all-false reply / older failsafe_flags
   EXPECT_TRUE(w.inForce());
   w.px4Flag(false, 101.0);
-  w.px4Flag(true, 102.0);
+  w.px4Flag(true, 103.0);                 // still inside the 3.5 s grace
+  EXPECT_TRUE(w.inForce());
+  w.px4Flag(true, 104.0);
   EXPECT_TRUE(w.lost());
   EXPECT_EQ(w.problem(), "PX4 dropped the PATROL mode (unregistered or unresponsive)");
-  w.px4Flag(false, 102.5);                // PX4 took an unresponsive mode back (armed, externalChecks.cpp:234-237)
+  w.px4Flag(false, 104.5);                // PX4 took an unresponsive mode back (armed, externalChecks.cpp:243-246)
   EXPECT_TRUE(w.inForce());
 }
 
@@ -142,7 +145,7 @@ TEST(RegistrationWatchTest, ConfirmedModeIsInForceOnlyOncePx4SaysSo) {
   EXPECT_EQ(w.problem(), "LZ_CHECK mode waiting for PX4 to confirm it");
   w.px4Flag(false, 0.5);
   EXPECT_FALSE(w.inForce());                       // inside the grace: may be from before the registration
-  w.px4Flag(false, 1.6);
+  w.px4Flag(false, 3.6);
   EXPECT_TRUE(w.inForce());
   EXPECT_EQ(w.problem(), "");
   EXPECT_FALSE(w.lost());                          // waiting is never a drop: no re-registration
@@ -152,8 +155,8 @@ TEST(RegistrationWatchTest, AfterAStallTheModeWaitsForPx4AgainBeforeReportingReg
   RegistrationWatch w("LZ_CHECK mode");
   w.requirePx4Confirmation();
   w.registered(0.0);
-  double t = 1.6;
-  for (; t < 5.0; t += 0.1) {w.ran(t); w.px4Flag(false, t);}
+  double t = 3.6;
+  for (; t < 7.0; t += 0.1) {w.ran(t); w.px4Flag(false, t);}
   ASSERT_TRUE(w.inForce());
   // 3 s stall: PX4 flagged the mode meanwhile, its flag is still queued when the node's timer runs again.
   t += 3.0;
@@ -171,14 +174,14 @@ TEST(RegistrationWatchTest, Px4SampleHandledFirstAfterAStallStillCounts) {
   RegistrationWatch w("LZ_CHECK mode");
   w.requirePx4Confirmation();
   w.registered(0.0);
-  w.ran(1.9);
-  w.px4Flag(false, 2.0);
-  w.ran(2.1);
+  w.ran(3.9);
+  w.px4Flag(false, 4.0);
+  w.ran(4.1);
   ASSERT_TRUE(w.inForce());
-  w.px4Flag(false, 5.0);                           // resumed: the queued sample ran before the timer
-  w.ran(5.01);
+  w.px4Flag(false, 7.0);                           // resumed: the queued sample ran before the timer
+  w.ran(7.01);
   EXPECT_TRUE(w.inForce());
-  w.ran(5.4);                                      // short gap (< 0.6 s): PX4 can't have flagged it
+  w.ran(7.4);                                      // short gap (< 0.6 s): PX4 can't have flagged it
   EXPECT_TRUE(w.inForce());
 }
 
@@ -189,4 +192,25 @@ TEST(RegistrationWatchTest, UnconfirmedWatchKeepsTheOldBehaviour) {
   w.ran(0.1);
   w.ran(4.0);
   EXPECT_TRUE(w.inForce());
+}
+
+TEST(RegistrationWatchTest, MissingFromValidRegistrationsMaskIsADrop) {
+  RegistrationWatch w("DAA arming check");
+  w.registered(0.0);
+  w.maskSeen(false, 0.2);                 // a request PX4 sent before it handled the registration
+  EXPECT_TRUE(w.inForce());
+  w.maskSeen(true, 0.5);
+  EXPECT_TRUE(w.inForce());
+  w.maskSeen(false, 0.8);                 // PX4 removed it (externalChecks.cpp:305-316)
+  EXPECT_TRUE(w.lost());
+  EXPECT_EQ(w.problem(), "PX4 dropped the DAA arming check (no longer in its valid registrations)");
+}
+
+TEST(RegistrationWatchTest, NeverInValidRegistrationsMaskAfterTheGraceIsADrop) {
+  RegistrationWatch w("DAA arming check");
+  w.registered(0.0);
+  w.maskSeen(false, 3.0);
+  EXPECT_TRUE(w.inForce());
+  w.maskSeen(false, 3.6);
+  EXPECT_TRUE(w.lost());
 }

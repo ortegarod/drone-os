@@ -1,4 +1,4 @@
-# Onboard landing-spot check: "LZ_CHECK" PX4 external mode (drone_landing, px4-ros2-interface-lib 1.4.0), one process
+# Onboard landing-spot check: "LZ_CHECK" PX4 external mode (drone_landing, px4-ros2-interface-lib release/1.18), one process
 # per drone. Takes over during PX4 Return's pause above a pad, looks for people / vehicles from a standoff (the
 # assessments come from lz_assessor in docker-compose.object_detector.yml), then lands or diverts. Runs the binary
 # already built into ../../install (build: colcon build --packages-select drone_interfaces px4_ros2_cpp drone_landing).
