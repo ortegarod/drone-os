@@ -20,6 +20,9 @@ def test_golden_vectors():
     for pc in spec["pressure_conversions"]:
         got = dg.pressure_alt_from_baro_alt(pc["baro_alt_m"], pc["qnh_hpa"])
         assert got == pytest.approx(pc["expected_pressure_alt_m"], abs=pc["tol_m"]), pc["id"]
+        # Same answer from the static pressure a QNH-referenced baro altitude stands for (the SCALED_PRESSURE path).
+        static_hpa = pc["qnh_hpa"] * (1.0 - 2.25577e-5 * pc["baro_alt_m"]) ** 5.25588
+        assert dg.pressure_alt_from_pressure(static_hpa) == pytest.approx(pc["expected_pressure_alt_m"], abs=pc["tol_m"])
 
     for vec in spec["vectors"]:
         own = dict(vec["own"])
@@ -76,3 +79,12 @@ def test_never_uses_amsl_altitude_field():
     r_u = dg.evaluate_aircraft(own_neither, {"icao": "u1", "lat": lat, "lon": lon, "alt_pressure_m": 150.0,
                                              "alt_hae_m": 445.0, "course_deg": 180.0, "ground_speed_mps": 50.0})
     assert r_u["alt_datum"] == "unknown" and r_u["rel_alt_m"] is None and r_u["tier"] == "warning"
+
+
+def test_pressure_alt_from_pressure_round_trip():
+    assert dg.pressure_alt_from_pressure(dg.STD_PRESSURE_HPA) == pytest.approx(0.0, abs=1e-6)
+    for h in (-300.0, 0.0, 120.0, 3000.0):
+        assert dg.pressure_alt_from_pressure(dg.pressure_from_pressure_alt(h)) == pytest.approx(h, abs=1e-3)
+    assert dg.pressure_alt_from_pressure(None) is None
+    assert dg.pressure_alt_from_pressure(0.0) is None
+    assert dg.pressure_alt_from_pressure(float("nan")) is None

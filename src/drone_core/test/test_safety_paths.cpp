@@ -1,3 +1,4 @@
+#include "drone_core/utils/px4_topic.hpp"
 #include <gtest/gtest.h>
 #include <rclcpp/rclcpp.hpp>
 #include <rcutils/logging.h>
@@ -190,6 +191,21 @@ TEST(ChooseAction, TableRowsAndGoldenVectors) {
         EXPECT_EQ(d.phase, TA::PHASE_ALERT_ONLY);
         EXPECT_EQ(d.action, TA::ACTION_NONE);
         EXPECT_EQ(d.reason, "on the ground");
+    }
+    // Row 0: landed state unknown (PX4 data stale) -> ALERT_ONLY naming it, never "on the ground"; no loss action
+    {
+        auto in = base_airborne();
+        in.airborne = false;
+        in.landed_state_unknown = "PX4 landed state unknown: vehicle_status stale (2.0 s old)";
+        const auto d = choose_traffic_action(in);
+        ASSERT_TRUE(d.valid);
+        EXPECT_EQ(d.phase, TA::PHASE_ALERT_ONLY);
+        EXPECT_EQ(d.action, TA::ACTION_NONE);
+        EXPECT_EQ(d.reason, "PX4 landed state unknown: vehicle_status stale (2.0 s old); no manoeuvre sent");
+        in.has_warning = false;
+        in.surveillance_lost = true;
+        in.surveillance_lost_s = 60.0;
+        EXPECT_FALSE(choose_traffic_action(in).valid);
     }
 
     // Row 2: manual pilot modes -> ALERT_ONLY "pilot flying"
@@ -421,7 +437,7 @@ TEST(CapabilitiesTruthTest, CompanionDataExpiresAfter15SecondsWithReasons) {
     CompanionData cs;
     std::string err;
     const std::string payload =
-        "{\"px4_firmware_version\":\"1.15.4\",\"px4_git_sha\":\"abcdef1234\",\"px4_link_ok\":true,"
+        "{\"px4_firmware_version\":\"1.18.0\",\"px4_git_sha\":\"abcdef1234\",\"px4_link_ok\":true,"
         "\"onboard_logger_ok\":true,\"onboard_disk_free_mb\":256.0,\"com_arm_odid\":1,"
         "\"odid_mav_fresh\":true,\"odid_mav_status_ok\":true,"
         "\"px4_params\":{\"NAV_DLL_ACT\":2,\"COM_ARM_ODID\":1}}";
@@ -437,7 +453,7 @@ TEST(CapabilitiesTruthTest, CompanionDataExpiresAfter15SecondsWithReasons) {
     EXPECT_TRUE(fresh_v.odid_mav_fresh);
     EXPECT_TRUE(fresh_rid.status_ok);
     EXPECT_FALSE(fresh_v.px4_params_json.empty());
-    EXPECT_EQ(fresh_v.px4_firmware_version, "1.15.4");
+    EXPECT_EQ(fresh_v.px4_firmware_version, "1.18.0");
 
     // At 16.0 s (> 15 s): expired, even if VehicleStatus previously cached healthy ODID flags.
     const auto stale_v = evaluate_companion(cs, t0 + std::chrono::seconds(16));
@@ -469,15 +485,24 @@ TEST(CapabilitiesTruthTest, CompanionDataExpiresAfter15SecondsWithReasons) {
     EXPECT_TRUE(partial_v.px4_params_json.empty());
     EXPECT_EQ(partial_v.px4_params_reason, "px4_params stale (20 s)");
 
-    // Fresh status reporting onboard_logger_ok=false (e.g. SDLOG_MODE=-1) reports false with reason.
+    // Fresh status reporting onboard_logger_ok=false (PX4 v1.18: SDLOG_BACKEND without the SD card bit) reports
+    // false with the reason.
     CompanionData disabled_cs;
     ASSERT_EQ(parse_companion_json(
-                  "{\"px4_link_ok\":true,\"onboard_logger_ok\":false,\"px4_sdlog_mode\":-1}",
+                  "{\"px4_link_ok\":true,\"onboard_logger_ok\":false,\"px4_sdlog_mode\":0,\"px4_sdlog_backend\":0}",
                   CompanionData{}, false, 1000.0, t0, disabled_cs, err),
               CompanionParseStatus::ACCEPTED);
     const auto dis_v = evaluate_companion(disabled_cs, t0 + std::chrono::seconds(1));
     EXPECT_FALSE(dis_v.onboard_logger_ok);
-    EXPECT_NE(dis_v.onboard_logger_reason.find("SDLOG_MODE"), std::string::npos);
+    EXPECT_NE(dis_v.onboard_logger_reason.find("SDLOG_BACKEND"), std::string::npos);
+    // Logger on (SD card bit set) but not ready: the generic reason
+    CompanionData notready_cs;
+    ASSERT_EQ(parse_companion_json(
+                  "{\"px4_link_ok\":true,\"onboard_logger_ok\":false,\"px4_sdlog_backend\":1}",
+                  CompanionData{}, false, 1000.0, t0, notready_cs, err),
+              CompanionParseStatus::ACCEPTED);
+    EXPECT_EQ(evaluate_companion(notready_cs, t0 + std::chrono::seconds(1)).onboard_logger_reason,
+              "onboard logger reported not ready");
 }
 
 // Old companion file (by stamp or by mtime) is ignored.
@@ -494,7 +519,7 @@ TEST(CapabilitiesTruthTest, OldCompanionFileByStampAndMtimeIgnored) {
     {
         std::ofstream f(comp_stamp);
         f << std::fixed << std::setprecision(3)
-          << "{\"px4_firmware_version\":\"1.15.4\",\"px4_link_ok\":true,\"onboard_logger_ok\":true,"
+          << "{\"px4_firmware_version\":\"1.18.0\",\"px4_link_ok\":true,\"onboard_logger_ok\":true,"
           << "\"odid_mav_fresh\":true,\"odid_mav_status_ok\":true,\"com_arm_odid\":1,"
           << "\"px4_params\":{\"NAV_DLL_ACT\":2},\"stamp\":" << (wall_now - 30.0) << "}";
     }
@@ -528,7 +553,7 @@ TEST(CapabilitiesTruthTest, OldCompanionFileByStampAndMtimeIgnored) {
     {
         std::ofstream f(comp_mtime);
         f << std::fixed << std::setprecision(3)
-          << "{\"px4_firmware_version\":\"1.15.4\",\"px4_link_ok\":true,\"onboard_logger_ok\":true,"
+          << "{\"px4_firmware_version\":\"1.18.0\",\"px4_link_ok\":true,\"onboard_logger_ok\":true,"
           << "\"odid_mav_fresh\":true,\"odid_mav_status_ok\":true,\"com_arm_odid\":1,"
           << "\"px4_params\":{\"NAV_DLL_ACT\":2},\"stamp\":" << wall_now << "}";
     }
@@ -760,6 +785,7 @@ void publish_home_and_pose(
     lpos_pub->publish(lp);
 
     px4_msgs::msg::VehicleGlobalPosition gp{};
+    gp.lat_lon_valid = gp.alt_valid = true;   // PX4 v1.18 publishes invalid ones too
     gp.lat = 0.0;
     gp.lon = 0.0;
     gp.alt = home_alt_amsl + height_above_home;
@@ -775,6 +801,14 @@ void publish_home_and_pose(
 }  // namespace
 
 // On the ground (disarmed or armed pre-takeoff): emits PHASE_ALERT_ONLY "on the ground" once, sends zero PX4 commands.
+// PX4's commander re-publishes vehicle_status at least every 500 ms (Commander.cpp:1898-1911) and drone_core counts it
+// stale after DroneState::PX4_DATA_STALE_NS (1.5 s): a test that flies longer than that keeps sending it, like PX4.
+rclcpp::TimerBase::SharedPtr keep_publishing(const rclcpp::Node::SharedPtr& px4_node,
+                                             const rclcpp::Publisher<px4_msgs::msg::VehicleStatus>::SharedPtr& pub,
+                                             const px4_msgs::msg::VehicleStatus& vs) {
+    return px4_node->create_wall_timer(std::chrono::milliseconds(500), [pub, &vs]() { pub->publish(vs); });
+}
+
 TEST(TrafficExec, NoAbortWhenNotAirborne) {
     using TA = drone_interfaces::msg::TrafficAvoidance;
     ScopedTempDir tmp;
@@ -795,7 +829,7 @@ TEST(TrafficExec, NoAbortWhenNotAirborne) {
             res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
         });
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_gnd_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_gnd_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto traffic_pub = node->create_publisher<drone_interfaces::msg::TrafficStatus>(
         "/d_gnd/traffic/status", rclcpp::QoS(1).reliable());
     std::vector<TA> events;
@@ -836,7 +870,10 @@ TEST(TrafficExec, NoAbortWhenNotAirborne) {
     EXPECT_EQ(events[0].reason, "on the ground");
 }
 
-// DESCEND_HOLD sends VEHICLE_CMD_DO_CHANGE_ALTITUDE (186) with param1 = home_alt_amsl + floor_m (12 + 20 = 32 AMSL).
+// PX4 v1.18 rejects VEHICLE_CMD_DO_CHANGE_ALTITUDE (186) unless nav_state is already AUTO_LOITER or GUIDED_COURSE
+// (Commander.cpp:909-922, navigator_main.cpp:439-445). From any other mode (e.g. PATROL, AUTO_RTL, AUTO_MISSION),
+// DESCEND_HOLD must switch to Hold (AUTO_LOITER) first, wait until vehicle_status shows Hold, then send
+// VEHICLE_CMD_DO_CHANGE_ALTITUDE with param1 = home_alt_amsl + floor_m (12 + 20 = 32 AMSL).
 TEST(TrafficExec, DescendHoldSendsDoChangeAltitudeAmsl) {
     using TA = drone_interfaces::msg::TrafficAvoidance;
     ScopedTempDir tmp;
@@ -844,6 +881,14 @@ TEST(TrafficExec, DescendHoldSendsDoChangeAltitudeAmsl) {
 
     auto node = std::make_shared<rclcpp::Node>("test_traffic_descend_node");
     auto px4_node = std::make_shared<rclcpp::Node>("test_traffic_descend_px4");
+
+    auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
+        "/d_dsc_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
+
+    px4_msgs::msg::VehicleStatus vs{};
+    vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+    vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_RTL;  // non-failsafe RTL is interrupted
+    vs.takeoff_time = 1000;
 
     std::mutex mu;
     std::vector<px4_msgs::msg::VehicleCommand> cmds;
@@ -854,17 +899,27 @@ TEST(TrafficExec, DescendHoldSendsDoChangeAltitudeAmsl) {
             std::lock_guard<std::mutex> lock(mu);
             cmds.push_back(req->request);
             res->reply.command = req->request.command;
-            res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+            if (req->request.command == px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_CHANGE_ALTITUDE) {
+                // Mirror PX4 v1.18 Commander.cpp:909-922: accepted only in Hold / Course, else TEMPORARILY_REJECTED.
+                res->reply.result = (vs.nav_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER)
+                    ? px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED
+                    : px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_TEMPORARILY_REJECTED;
+            } else if (req->request.command == px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE &&
+                       std::lround(req->request.param2) == 4 && std::lround(req->request.param3) == 3) {
+                vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+                status_pub->publish(vs);
+                res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+            } else {
+                res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+            }
         });
 
-    auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_dsc_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
     auto home_pub = px4_node->create_publisher<px4_msgs::msg::HomePosition>(
-        "/d_dsc_px4/fmu/out/home_position", rclcpp::QoS(1).best_effort());
+        "/d_dsc_px4/fmu/out/home_position" + drone_core::px4_topic_suffix<px4_msgs::msg::HomePosition>(), rclcpp::QoS(1).best_effort());
     auto lpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-        "/d_dsc_px4/fmu/out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+        "/d_dsc_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(1).best_effort());
     auto gpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleGlobalPosition>(
-        "/d_dsc_px4/fmu/out/vehicle_global_position", rclcpp::QoS(1).best_effort());
+        "/d_dsc_px4/fmu/out/vehicle_global_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleGlobalPosition>(), rclcpp::QoS(1).best_effort());
     auto fence_pub = node->create_publisher<std_msgs::msg::String>(
         "/d_dsc/geofence_status", rclcpp::QoS(1).reliable().transient_local());
     auto traffic_pub = node->create_publisher<drone_interfaces::msg::TrafficStatus>(
@@ -885,12 +940,8 @@ TEST(TrafficExec, DescendHoldSendsDoChangeAltitudeAmsl) {
     fmsg.data = R"({"hash":"abc123","points":4,"min_cruise_altitude_m":20.0,"error":null})";
     fence_pub->publish(fmsg);
     publish_home_and_pose(home_pub, lpos_pub, gpos_pub, 12.0f, 30.0f);
-
-    px4_msgs::msg::VehicleStatus vs{};
-    vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
-    vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_RTL;  // non-failsafe RTL is interrupted
-    vs.takeoff_time = 1000;
     status_pub->publish(vs);
+    auto status_repeat = keep_publishing(px4_node, status_pub, vs);
 
     ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
         return ctrl.get_arming_state() == ArmingState::ARMED && ctrl.get_nav_state() == NavState::AUTO_RTL;
@@ -900,14 +951,17 @@ TEST(TrafficExec, DescendHoldSendsDoChangeAltitudeAmsl) {
     traffic_pub->publish(make_warning_status(0xa1b2c3u, 40.0f));
     ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
         std::lock_guard<std::mutex> lock(mu);
-        return events.size() >= 1;
+        return events.size() >= 1 && events.back().result == TA::RESULT_ACCEPTED;
     }));
 
     std::lock_guard<std::mutex> lock(mu);
-    ASSERT_EQ(cmds.size(), 1u);
-    EXPECT_EQ(cmds[0].command, px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_CHANGE_ALTITUDE);
-    EXPECT_FLOAT_EQ(cmds[0].param1, 32.0f);
-    EXPECT_FLOAT_EQ(cmds[0].param2, 0.0f);
+    ASSERT_EQ(cmds.size(), 2u);
+    EXPECT_EQ(cmds[0].command, px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE);
+    EXPECT_FLOAT_EQ(cmds[0].param2, 4.0f);
+    EXPECT_FLOAT_EQ(cmds[0].param3, 3.0f);
+    EXPECT_EQ(cmds[1].command, px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_CHANGE_ALTITUDE);
+    EXPECT_FLOAT_EQ(cmds[1].param1, 32.0f);
+    EXPECT_FLOAT_EQ(cmds[1].param2, 0.0f);
     ASSERT_EQ(events.size(), 1u);
     EXPECT_EQ(events[0].phase, TA::PHASE_START);
     EXPECT_EQ(events[0].action, TA::ACTION_DESCEND_HOLD);
@@ -943,13 +997,13 @@ TEST(TrafficExec, EscalatesDescendToHoldToLand) {
         });
 
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_esc_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_esc_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto home_pub = px4_node->create_publisher<px4_msgs::msg::HomePosition>(
-        "/d_esc_px4/fmu/out/home_position", rclcpp::QoS(1).best_effort());
+        "/d_esc_px4/fmu/out/home_position" + drone_core::px4_topic_suffix<px4_msgs::msg::HomePosition>(), rclcpp::QoS(1).best_effort());
     auto lpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-        "/d_esc_px4/fmu/out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+        "/d_esc_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(1).best_effort());
     auto gpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleGlobalPosition>(
-        "/d_esc_px4/fmu/out/vehicle_global_position", rclcpp::QoS(1).best_effort());
+        "/d_esc_px4/fmu/out/vehicle_global_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleGlobalPosition>(), rclcpp::QoS(1).best_effort());
     auto fence_pub = node->create_publisher<std_msgs::msg::String>(
         "/d_esc/geofence_status", rclcpp::QoS(1).reliable().transient_local());
     auto traffic_pub = node->create_publisher<drone_interfaces::msg::TrafficStatus>(
@@ -990,7 +1044,7 @@ TEST(TrafficExec, EscalatesDescendToHoldToLand) {
     {
         std::lock_guard<std::mutex> lock(mu);
         ASSERT_EQ(cmds.size(), 3u);
-        EXPECT_EQ(cmds[0], px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_CHANGE_ALTITUDE);
+        EXPECT_EQ(cmds[0], px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE);
         EXPECT_EQ(cmds[1], px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE);
         EXPECT_EQ(cmds[2], px4_msgs::msg::VehicleCommand::VEHICLE_CMD_NAV_LAND);
         EXPECT_EQ(events[2].action, TA::ACTION_LAND);
@@ -1054,13 +1108,13 @@ TEST(TrafficExec, NoAckEscalates) {
         });
 
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_tmo_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_tmo_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto home_pub = px4_node->create_publisher<px4_msgs::msg::HomePosition>(
-        "/d_tmo_px4/fmu/out/home_position", rclcpp::QoS(1).best_effort());
+        "/d_tmo_px4/fmu/out/home_position" + drone_core::px4_topic_suffix<px4_msgs::msg::HomePosition>(), rclcpp::QoS(1).best_effort());
     auto lpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-        "/d_tmo_px4/fmu/out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+        "/d_tmo_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(1).best_effort());
     auto gpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleGlobalPosition>(
-        "/d_tmo_px4/fmu/out/vehicle_global_position", rclcpp::QoS(1).best_effort());
+        "/d_tmo_px4/fmu/out/vehicle_global_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleGlobalPosition>(), rclcpp::QoS(1).best_effort());
     auto fence_pub = node->create_publisher<std_msgs::msg::String>(
         "/d_tmo/geofence_status", rclcpp::QoS(1).reliable().transient_local());
     auto traffic_pub = node->create_publisher<drone_interfaces::msg::TrafficStatus>(
@@ -1087,6 +1141,7 @@ TEST(TrafficExec, NoAckEscalates) {
     vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
     vs.takeoff_time = 1000;
     status_pub->publish(vs);
+    auto status_repeat = keep_publishing(px4_node, status_pub, vs);
     ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
         return ctrl.get_arming_state() == ArmingState::ARMED && ctrl.get_nav_state() == NavState::AUTO_LOITER;
     }));
@@ -1131,7 +1186,7 @@ TEST(TrafficExec, StaleStatusIsSurveillanceLost) {
             res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
         });
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_stl_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_stl_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto bvlos_pub = node->create_publisher<std_msgs::msg::Bool>(
         "/d_stl/bvlos_mode", rclcpp::QoS(1).reliable().transient_local());
     std::vector<TA> events;
@@ -1155,6 +1210,7 @@ TEST(TrafficExec, StaleStatusIsSurveillanceLost) {
     vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
     vs.takeoff_time = 1000;
     status_pub->publish(vs);
+    auto status_repeat = keep_publishing(px4_node, status_pub, vs);
 
     ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
         std::lock_guard<std::mutex> lock(mu);
@@ -1213,13 +1269,13 @@ TEST(TrafficLockout, GotoRefusedDuringEpisodeAndOverrideClears) {
         });
 
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_lck_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_lck_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto home_pub = px4_node->create_publisher<px4_msgs::msg::HomePosition>(
-        "/d_lck_px4/fmu/out/home_position", rclcpp::QoS(1).best_effort());
+        "/d_lck_px4/fmu/out/home_position" + drone_core::px4_topic_suffix<px4_msgs::msg::HomePosition>(), rclcpp::QoS(1).best_effort());
     auto lpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-        "/d_lck_px4/fmu/out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+        "/d_lck_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(1).best_effort());
     auto gpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleGlobalPosition>(
-        "/d_lck_px4/fmu/out/vehicle_global_position", rclcpp::QoS(1).best_effort());
+        "/d_lck_px4/fmu/out/vehicle_global_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleGlobalPosition>(), rclcpp::QoS(1).best_effort());
     auto fence_pub = node->create_publisher<std_msgs::msg::String>(
         "/d_lck/geofence_status", rclcpp::QoS(1).reliable().transient_local());
     auto traffic_pub = node->create_publisher<drone_interfaces::msg::TrafficStatus>(
@@ -1324,6 +1380,130 @@ TEST(TrafficLockout, GotoRefusedDuringEpisodeAndOverrideClears) {
     EXPECT_TRUE(ctrl.traffic_lockout_reason("goto_location").empty());
 }
 
+// PX4 data stops mid-episode (uXRCE-DDS link down): the landed state is UNKNOWN, which is not "landed or disarmed".
+// The episode and its lockout stay, a new warning is an alert naming the unknown state (not "on the ground"), no
+// command is sent, and the episode ends only once PX4 data shows what happened (here: disarmed).
+TEST(TrafficEpisode, Px4DataLossKeepsEpisodeUntilPx4SaysLandedOrDisarmed) {
+    using TA = drone_interfaces::msg::TrafficAvoidance;
+    ScopedTempDir tmp;
+    ::setenv("DRONEOS_PX4_PARAMS_DIR", tmp.path().c_str(), 1);
+    LogCapture logs;
+
+    auto node = std::make_shared<rclcpp::Node>("test_traffic_stale_node");
+    auto px4_node = std::make_shared<rclcpp::Node>("test_traffic_stale_px4");
+
+    std::mutex mu;
+    std::vector<uint32_t> cmds;
+    auto cmd_srv = px4_node->create_service<px4_msgs::srv::VehicleCommand>(
+        "/d_stl_px4/fmu/vehicle_command",
+        [&](const std::shared_ptr<px4_msgs::srv::VehicleCommand::Request> req,
+            std::shared_ptr<px4_msgs::srv::VehicleCommand::Response> res) {
+            std::lock_guard<std::mutex> lock(mu);
+            cmds.push_back(req->request.command);
+            res->reply.command = req->request.command;
+            res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
+        });
+
+    auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
+        "/d_stl_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
+    auto home_pub = px4_node->create_publisher<px4_msgs::msg::HomePosition>(
+        "/d_stl_px4/fmu/out/home_position" + drone_core::px4_topic_suffix<px4_msgs::msg::HomePosition>(), rclcpp::QoS(1).best_effort());
+    auto lpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
+        "/d_stl_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(1).best_effort());
+    auto gpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleGlobalPosition>(
+        "/d_stl_px4/fmu/out/vehicle_global_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleGlobalPosition>(), rclcpp::QoS(1).best_effort());
+    auto fence_pub = node->create_publisher<std_msgs::msg::String>(
+        "/d_stl/geofence_status", rclcpp::QoS(1).reliable().transient_local());
+    auto traffic_pub = node->create_publisher<drone_interfaces::msg::TrafficStatus>(
+        "/d_stl/traffic/status", rclcpp::QoS(1).reliable());
+
+    std::vector<TA> events;
+    auto avoid_sub = node->create_subscription<TA>(
+        "/d_stl/traffic/avoidance", rclcpp::QoS(10).reliable(),
+        [&](const TA::SharedPtr msg) {
+            std::lock_guard<std::mutex> lock(mu);
+            events.push_back(*msg);
+        });
+
+    DroneController ctrl(node.get(), "d_stl", "/d_stl_px4/fmu/", 1);
+    LandDetectorStub land(px4_node, "/d_stl_px4/fmu/", /*in_air=*/true);
+
+    std_msgs::msg::String fmsg;
+    fmsg.data = R"({"hash":"abc123","points":4,"min_cruise_altitude_m":20.0,"error":null})";
+    fence_pub->publish(fmsg);
+    publish_home_and_pose(home_pub, lpos_pub, gpos_pub, 12.0f, 30.0f);
+
+    px4_msgs::msg::VehicleStatus vs{};
+    vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+    vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+    vs.takeoff_time = 1000;
+    status_pub->publish(vs);
+    auto status_repeat = keep_publishing(px4_node, status_pub, vs);
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return ctrl.get_arming_state() == ArmingState::ARMED;
+    }));
+    spin_nodes_until({node, px4_node}, [&]() { return false; }, 100ms);
+
+    traffic_pub->publish(make_warning_status(0xa1b2c3u, 25.0f));
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        std::lock_guard<std::mutex> lock(mu);
+        return events.size() >= 1;
+    }));
+    ASSERT_EQ(ctrl.traffic_lockout_reason("START"), "START refused: traffic avoidance active (a1b2c3)");
+    size_t cmds_at_start = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        cmds_at_start = cmds.size();
+        events.clear();
+    }
+
+    // PX4 data stops (vehicle_status and the land detector): stale after 1.5 s; wait well past it.
+    status_repeat->cancel();
+    land.stop();
+    spin_nodes_until({node, px4_node}, [&]() { return false; }, 2500ms);
+    EXPECT_EQ(ctrl.traffic_lockout_reason("START"), "START refused: traffic avoidance active (a1b2c3)");
+
+    // A new warning while PX4 state is unknown: an alert that says so, no manoeuvre, the episode stays.
+    traffic_pub->publish(make_warning_status(0xd4e5f6u, 25.0f));
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        std::lock_guard<std::mutex> lock(mu);
+        return !events.empty();
+    }, 1000ms));
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        EXPECT_EQ(events[0].phase, TA::PHASE_ALERT_ONLY);
+        EXPECT_NE(events[0].reason.find("PX4 landed state unknown: vehicle_status stale"), std::string::npos)
+            << events[0].reason;
+        EXPECT_NE(events[0].reason.find("no manoeuvre sent"), std::string::npos) << events[0].reason;
+        EXPECT_EQ(cmds.size(), cmds_at_start);
+    }
+    EXPECT_EQ(ctrl.traffic_lockout_reason("START"), "START refused: traffic avoidance active (a1b2c3)");
+    bool kept_logged = false;
+    for (const auto& e : logs.snapshot()) {
+        EXPECT_EQ(e.message.find("Traffic episode ended"), std::string::npos) << e.message;
+        if (e.message.find("Traffic episode kept: PX4 landed state unknown: vehicle_status stale") !=
+            std::string::npos) {
+            kept_logged = true;
+        }
+    }
+    EXPECT_TRUE(kept_logged);
+
+    // PX4 data returns and shows the drone disarmed: now the episode ends, saying so.
+    vs.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+    status_pub->publish(vs);
+    auto status_repeat2 = keep_publishing(px4_node, status_pub, vs);
+    ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
+        return ctrl.traffic_lockout_reason("START").empty();
+    }, 1500ms));
+    bool ended_disarmed = false;
+    for (const auto& e : logs.snapshot()) {
+        if (e.message.find("Traffic episode ended (disarmed).") != std::string::npos) {
+            ended_disarmed = true;
+        }
+    }
+    EXPECT_TRUE(ended_disarmed);
+}
+
 // Episode recovers with PHASE_CLEARED + ACTION_RTL only after clear_s with healthy surveillance and opening/gone starter.
 TEST(TrafficRecovery, ClearAfter20sThenRtl) {
     using TA = drone_interfaces::msg::TrafficAvoidance;
@@ -1347,13 +1527,13 @@ TEST(TrafficRecovery, ClearAfter20sThenRtl) {
         });
 
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_rec_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_rec_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto home_pub = px4_node->create_publisher<px4_msgs::msg::HomePosition>(
-        "/d_rec_px4/fmu/out/home_position", rclcpp::QoS(1).best_effort());
+        "/d_rec_px4/fmu/out/home_position" + drone_core::px4_topic_suffix<px4_msgs::msg::HomePosition>(), rclcpp::QoS(1).best_effort());
     auto lpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-        "/d_rec_px4/fmu/out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+        "/d_rec_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(1).best_effort());
     auto gpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleGlobalPosition>(
-        "/d_rec_px4/fmu/out/vehicle_global_position", rclcpp::QoS(1).best_effort());
+        "/d_rec_px4/fmu/out/vehicle_global_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleGlobalPosition>(), rclcpp::QoS(1).best_effort());
     auto fence_pub = node->create_publisher<std_msgs::msg::String>(
         "/d_rec/geofence_status", rclcpp::QoS(1).reliable().transient_local());
     auto traffic_pub = node->create_publisher<drone_interfaces::msg::TrafficStatus>(
@@ -1383,6 +1563,7 @@ TEST(TrafficRecovery, ClearAfter20sThenRtl) {
     vs.nav_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
     vs.takeoff_time = 1000;
     status_pub->publish(vs);
+    auto status_repeat = keep_publishing(px4_node, status_pub, vs);
     ASSERT_TRUE(spin_nodes_until({node, px4_node}, [&]() {
         return ctrl.get_arming_state() == ArmingState::ARMED;
     }));
@@ -1443,7 +1624,7 @@ TEST(DroneStateStaleGpsTest, StaleGpsClearsAccuracyDopAndFlags) {
     DroneState state(node.get(), "/test_stale_px4/fmu/", "d_gps");
 
     auto gps_pub = node->create_publisher<px4_msgs::msg::SensorGps>(
-        "/test_stale_px4/fmu/out/vehicle_gps_position", rclcpp::QoS(1).best_effort());
+        "/test_stale_px4/fmu/out/vehicle_gps_position" + drone_core::px4_topic_suffix<px4_msgs::msg::SensorGps>(), rclcpp::QoS(1).best_effort());
 
     std::mutex mu;
     drone_interfaces::msg::DroneState latest_msg;
@@ -1461,8 +1642,8 @@ TEST(DroneStateStaleGpsTest, StaleGpsClearsAccuracyDopAndFlags) {
     gps.epv = 1.5f;
     gps.hdop = 0.7f;
     gps.vdop = 1.2f;
-    gps.jamming_state = px4_msgs::msg::SensorGps::JAMMING_STATE_WARNING;
-    gps.spoofing_state = px4_msgs::msg::SensorGps::SPOOFING_STATE_INDICATED;
+    gps.jamming_state = px4_msgs::msg::SensorGps::JAMMING_STATE_MITIGATED;
+    gps.spoofing_state = px4_msgs::msg::SensorGps::SPOOFING_STATE_MITIGATED;
     gps_pub->publish(gps);
 
     DroneState::GpsData gd;
@@ -1563,7 +1744,7 @@ TEST(EmergencyStopTruthTest, ArmedKillAcceptedAndDisarmedStopsMotors) {
             res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
         });
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_kill_t1_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_kill_t1_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto kill_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t1/kill");
 
     DroneController ctrl(node.get(), "d_kill_t1", "/d_kill_t1_px4/fmu/", 1);
@@ -1628,7 +1809,7 @@ TEST(EmergencyStopTruthTest, KillTemporarilyRejectedReportsNotConfirmed) {
             res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_TEMPORARILY_REJECTED;
         });
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_kill_t2_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_kill_t2_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto kill_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t2/kill");
 
     DroneController ctrl(node.get(), "d_kill_t2", "/d_kill_t2_px4/fmu/", 1);
@@ -1676,7 +1857,7 @@ TEST(EmergencyStopTruthTest, KillAcceptedButStaysArmedTimesOutAfterOneSecond) {
             ack_sent = true;
         });
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_kill_t3_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_kill_t3_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto kill_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t3/kill");
 
     DroneController ctrl(node.get(), "d_kill_t3", "/d_kill_t3_px4/fmu/", 1);
@@ -1765,7 +1946,7 @@ TEST(EmergencyStopTruthTest, KillWhenAlreadyDisarmedReportsAlreadyDisarmed) {
             res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
         });
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_kill_t5_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_kill_t5_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto kill_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t5/kill");
 
     DroneController ctrl(node.get(), "d_kill_t5", "/d_kill_t5_px4/fmu/", 1);
@@ -1834,7 +2015,7 @@ TEST(EmergencyStopTruthTest, KillJumpsQueueAndCancelsQueuedCommands) {
             srv->send_response(*header, res);
         });
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_kill_t6_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_kill_t6_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
     auto land_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t6/land");
     auto arm_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t6/arm");
     auto kill_cli = px4_node->create_client<std_srvs::srv::Trigger>("/d_kill_t6/kill");
@@ -2083,7 +2264,7 @@ TEST(EmergencyStopTruthTest, PlainCallbacksGetCancelledAndNoAckDisarmEffectConfi
         std::mutex mu;
         bool got_req = false;
         auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-            "/d_kill_noack_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+            "/d_kill_noack_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
         auto cmd_srv = px4_node->create_service<px4_msgs::srv::VehicleCommand>(
             "/d_kill_noack_px4/fmu/vehicle_command",
             [&](std::shared_ptr<rclcpp::Service<px4_msgs::srv::VehicleCommand>> /*srv*/,

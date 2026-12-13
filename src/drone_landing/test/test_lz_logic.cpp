@@ -435,53 +435,40 @@ TEST(FlightArea, PointsLegsMarginAndCeiling)
 
 namespace {
 
-// PX4 v1.15.4 GotoControl heading smoothing, reduced to what matters here: it moves its heading toward
-// heading + wrap_pi(target - heading) clamped to [-pi, pi] (VelocitySmoothing max "velocity" pi), at most
-// max_step per update, and stores it wrapped to [-pi, pi) (HeadingSmoothing.cpp:48-58).
+// PX4 v1.18 GotoControl heading smoothing, reduced to what matters here: it moves its heading toward
+// heading + wrap_pi(target - heading), the shortest turn, at most max_step per update, and stores it wrapped to
+// [-pi, pi) (HeadingSmoothing.cpp:36-62; v1.15.4 also clamped the goal to [-pi, pi], so a turn across south stuck
+// there, fixed upstream in 03aec2e188).
 struct Px4Heading
 {
   double h;
   void step(double target, double max_step = 0.0785)
   {
-    const double goal = std::clamp(h + wrapPi(target - h), -kPi, kPi);
+    const double goal = h + wrapPi(target - h);
     h = wrapPi(h + std::clamp(goal - h, -max_step, max_step));
   }
 };
 
 }  // namespace
 
-TEST(Facing, Px4CannotTurnFromSouthToTheEastHalfDirectly)
+TEST(Facing, Px4TurnsFromSouthToTheEastHalf)
 {
-  // SITL: after looking south at Home, PX4 held -180 deg while R1's standoff asked for 0 deg (camera away from R1).
+  // The SITL case that needed a workaround on v1.15.4: after looking south at Home, the standoff asks for 0 deg.
   Px4Heading px4{-kPi};
   for (int k = 0; k < 500; ++k) {px4.step(0.1);}
-  EXPECT_NEAR(std::fabs(px4.h), kPi, 1e-9);
+  EXPECT_NEAR(px4.h, 0.1, 1e-9);
 }
 
-TEST(Facing, ReachableHeadingGetsThereFromAnyStart)
+TEST(Facing, TheTargetHeadingGetsThereFromAnyStart)
 {
   for (double start = -180.0; start < 180.0; start += 7.5) {
     for (double goal = -180.0; goal <= 180.0; goal += 7.5) {
       Px4Heading px4{wrapPi(start * kPi / 180.0)};
-      const double target = goal * kPi / 180.0;
-      for (int k = 0; k < 500; ++k) {
-        // the vehicle reports +pi where PX4 holds -pi: the worst case for the helper
-        const double reported = px4.h <= -kPi + 1e-12 ? kPi : px4.h;
-        px4.step(px4ReachableHeading(reported, target));
-      }
+      const double target = wrapPi(goal * kPi / 180.0);
+      for (int k = 0; k < 500; ++k) {px4.step(target);}
       EXPECT_LE(angleDiffDeg(px4.h * 180.0 / kPi, goal), 3.5) << "from " << start << " to " << goal;
     }
   }
-}
-
-TEST(Facing, ReachableHeadingLeavesOrdinaryTurnsAlone)
-{
-  EXPECT_DOUBLE_EQ(px4ReachableHeading(1.5, 0.0), 0.0);
-  EXPECT_DOUBLE_EQ(px4ReachableHeading(-1.5, 1.0), 1.0);
-  EXPECT_DOUBLE_EQ(px4ReachableHeading(1.48, kPi), -kPi);            // to south from the east: fine
-  EXPECT_DOUBLE_EQ(px4ReachableHeading(NAN, 0.3), 0.3);               // heading unknown: as asked
-  EXPECT_NEAR(px4ReachableHeading(kPi, 0.1), -kPi / 2.0, 1e-12);      // from south to the north-east: via west
-  EXPECT_NEAR(px4ReachableHeading(-kPi, 0.1), -kPi / 2.0, 1e-12);
 }
 
 TEST(LzCheck, LookStartsOnlyOnceTheDroneFacesThePad)

@@ -920,6 +920,42 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
     }
   });
 
+  test('Fly and Fleet: a drone without PX4 data shows CRIT · NO PX4 DATA with the reason, never READY', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+    const reason = 'PX4 data stale: vehicle_status 2.4 s old (uXRCE-DDS link to PX4 down?)';
+
+    try {
+      await page.goto('/fly/drone3');
+      const flyRail = page.getByRole('region', { name: 'Fleet Rail' });
+      const drone3Card = flyRail.locator('.ui-card', { hasText: 'drone3' });
+      await expect(drone3Card).toContainText('READY');
+
+      // the fleet API marks the status stale (drone_core gets nothing from PX4): shown at once, with its reason
+      mock.updateDrone('drone3', {
+        stale: true,
+        stale_reason: reason,
+        health: { score: null, warnings: [], failures: [reason], can_arm: false },
+      });
+      await expect(drone3Card).toContainText('CRIT · NO PX4 DATA', { timeout: 1500 });
+      await expect(drone3Card).toContainText(reason);
+      await expect(drone3Card).not.toContainText('READY');
+
+      await page.locator('.v1-nav button', { hasText: 'Fleet' }).click();
+      const fleetList = page.getByRole('region', { name: 'Fleet List' });
+      const fleetCard = fleetList.locator('.ui-card', { hasText: 'drone3' });
+      await expect(fleetCard).toContainText('CRIT · NO PX4 DATA');
+      await expect(fleetCard).not.toContainText('ready to fly');
+
+      // PX4 data back
+      mock.updateDrone('drone3', { stale: false, stale_reason: null, health: { score: 1, warnings: [], failures: [], can_arm: true } });
+      await expect(fleetCard).toContainText('READY');
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
   test('Fly: a GPS fault shows on the badge immediately, and a short telemetry gap under 3 s is not STALE', async ({ page }) => {
     const errors = trackBrowserErrors(page);
     const mock = await installMockFleet(page);
@@ -1748,6 +1784,33 @@ test.describe('DroneOS Command Center (mocked Fleet API)', () => {
       await expect(thresholds).toHaveText('PX4 low 20% / critical 10% / emergency not reported');
       mock.setPx4Params('drone1', { BAT_LOW_THR: null, BAT_CRIT_THR: null });
       await expect(thresholds).toHaveText('PX4 battery thresholds not reported');
+      expect(errors).toEqual([]);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  test('Battery: a FAILED or UNHEALTHY battery from PX4 is critical even with a full charge', async ({ page }) => {
+    const errors = trackBrowserErrors(page);
+    const mock = await installMockFleet(page);
+
+    try {
+      await page.goto('/fleet');
+      const card = page.getByRole('region', { name: 'Fleet List' }).locator('.ui-card', { hasText: 'drone1' });
+
+      // drone_core names PX4's battery fault (battery_status faults / failsafe_flags.battery_unhealthy) UNHEALTHY
+      mock.updateDrone('drone1', { battery: { percent: 90, warning: 'UNHEALTHY', low_remaining_time: false } });
+      await expect(card).toContainText('CRIT · BATTERY');
+      await expect(card).toContainText('PX4 battery warning UNHEALTHY');
+      await expect(card).not.toContainText('READY');
+
+      mock.updateDrone('drone1', { battery: { percent: 90, warning: 'FAILED' } });
+      await expect(card).toContainText('CRIT · BATTERY');
+      await expect(card).toContainText('PX4 battery warning FAILED');
+
+      mock.updateDrone('drone1', { battery: { percent: 90, warning: 'NONE' } });
+      await expect(card).toContainText('READY');
+      await expect(card).not.toContainText('CRIT');
       expect(errors).toEqual([]);
     } finally {
       mock.dispose();

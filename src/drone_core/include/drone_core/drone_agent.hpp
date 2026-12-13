@@ -60,13 +60,13 @@ public:
               std::function<void(uint8_t)> callback = [](uint8_t){},
               float param7 = NAN, float param3 = 0.0f);
 
-    /** All seven VehicleCommand params (param5/6 are float64 in px4_msgs release/1.15 VehicleCommand.msg:175-176). */
+    /** All seven VehicleCommand params (param5/6 are float64 in px4_msgs 1.18.0 VehicleCommand.msg:232-233). */
     void sendVehicleCommandFull(uint32_t command, float p1, float p2, float p3, float p4,
                                 double p5, double p6, float p7, std::function<void(uint8_t)> callback);
 
     /** PX4's reply: the vehicle_command_ack forwarded by PX4's VehicleCommand service, which only replies with an
-     *  ack for the same command id newer than the request (PX4 v1.15.4 uxrce_dds_client/vehicle_command_srv.cpp:66-75;
-     *  fields px4_msgs release/1.15 VehicleCommandAck.msg:26-29). replied=false: no ack within the timeout. */
+     *  ack for the same command id newer than the request (PX4 v1.18 uxrce_dds_client/vehicle_command_srv.cpp:66-79;
+     *  fields px4_msgs 1.18.0 VehicleCommandAck.msg:12-29). replied=false: no ack within the timeout. */
     struct Ack {
         uint32_t command{0};
         bool replied{false};

@@ -57,7 +57,6 @@ BASE_DRILL_PARAMS = (
     ("MPC_Z_VEL_MAX_UP", 3.0),
     ("MPC_ACC_DOWN_MAX", 3.0),
     ("GF_ACTION", 3),
-    ("GF_PREDICT", 0),
     ("COM_FAIL_ACT_T", 5.0),
     ("NAV_TRAFF_AVOID", 0),
 )
@@ -70,7 +69,6 @@ TRACKED_PARAM_NAMES = (
     "MPC_Z_VEL_MAX_UP",
     "MPC_ACC_DOWN_MAX",
     "GF_ACTION",
-    "GF_PREDICT",
     "COM_FAIL_ACT_T",
     "NAV_TRAFF_AVOID",
     "GF_MAX_VER_DIST",
@@ -1368,7 +1366,7 @@ def main(argv=None):
 
     api_url = os.environ.get("FLEET_API_URL", "http://localhost:8090")
     mav_host = os.environ.get("MAVLINK_HOST", "localhost")
-    px4_dir = os.environ.get("PX4_DIR", str(Path.home() / "PX4-Autopilot"))
+    px4_dir = os.environ.get("PX4_DIR", str(Path.home() / "PX4-Autopilot-1.18"))  # PX4 v1.18.0 checkout (sim_env.sh)
     instance_base = int(os.environ.get("SIM_INSTANCE_BASE", "0"))
 
     selected_sets = [s.strip().upper() for s in args.sets.split(",") if s.strip()]

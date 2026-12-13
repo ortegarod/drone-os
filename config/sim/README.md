@@ -3,26 +3,32 @@
 ## Run the sim
 
 Requirements: Ubuntu 22.04, Gazebo Harmonic (`gz sim`), ROS 2 Humble (camera bridge, geofence loader),
-`python3-gz-transport13` (walker), `pymavlink` (geofence loader). Tested with PX4 v1.15.4.
+`python3-gz-transport13` (walker), `pymavlink` (geofence loader). Tested with PX4 v1.18.0 (the same release the X500
+flies, unmodified).
 
 1. PX4 (unmodified checkout; docs.px4.io "Building the Code"):
-   `git clone --recursive --branch v1.15.4 https://github.com/PX4/PX4-Autopilot ~/PX4-Autopilot && cd ~/PX4-Autopilot && make px4_sitl`
+   `git clone --recursive --branch v1.18.0 https://github.com/PX4/PX4-Autopilot ~/PX4-Autopilot-1.18 && cd ~/PX4-Autopilot-1.18 && make px4_sitl`
+   `sim_env.sh` defaults `PX4_DIR` to `~/PX4-Autopilot-1.18` (override in `~/.config/droneos-sim/defaults.env`).
    With a shallow clone (`--depth 1`) the build fails in px_update_git_header.py (no tags): fetch the tag
-   (`git fetch --depth 1 origin tag v1.15.4`) and tag NuttX (`git -C platforms/nuttx/NuttX/nuttx tag nuttx-10.3.0`).
+   (`git fetch --depth 1 origin tag v1.18.0`).
 2. This repo, cloned with `--recurse-submodules` (or `git submodule update --init`): `config/sim/install.sh` (systemd --user unit templates), `config/sim/scripts/prepare_assets.sh`
    (Fuel Baylands + our ogre2 patches -> `models/baylands_fixed/media`, ~300 MB, gitignored).
-   It also applies `px4_patches/` to the PX4 tree (then `make px4_sitl` again). `sensor_sim_noise.patch` only
-   touches PX4's SITL sensor modules (`sensor_gps_sim`, `sensor_mag_sim`, built for simulation only): stock v1.15.4
-   adds fresh white noise to every GPS sample (0.5 m vertical at 8 Hz) and ~10x a real compass's noise to the mag,
-   so EKF2's at-rest drift and yaw checks dropped `can_arm` on parked drones several times a minute. The GPS error
-   becomes PX4 v1.16's time-correlated model (GZBridge::addGpsNoise); no PX4 check or parameter changes.
-   `px4_patches/hrt_callout_requeue.patch` fixes a race in PX4's POSIX hrt (`platforms/posix`, SITL only; a NuttX
-   flight controller runs callouts in the timer interrupt): a periodic callout runs unlocked, and when its work item
-   re-arms itself meanwhile (GyroCalibration on every arm and disarm), the callout was queued twice, which dropped
-   every callout behind it. All interval-scheduled modules then stopped (sim GPS, mag and battery, load_mon), so a
-   drone lost GPS right after takeoff and failsafed to Descend until PX4 restarted.
+   It would also apply SITL-only patches from `px4_patches/` and `gz_model_patches/`; on v1.18.0 there are none
+   (`scripts/test_px4_patches.py` keeps any future one SITL-only). The three v1.15.4 sim patches are fixed upstream:
+   the POSIX hrt callout race that stopped every interval-scheduled module (PX4 9b62a1701d: the hrt lock is a
+   recursive mutex held across the callout, `platforms/posix/src/px4/common/drv_hrt.cpp:84-91, 436-449`); the
+   white-noise GPS of `sensor_gps_sim` (gz SITL no longer runs it: GPS comes from the gz navsat sensor with PX4's
+   time-correlated noise, and `sensor_mag_sim` runs only with `SENS_EN_MAGSIM=1`, `px4-rc.gzsim:219-224`); and the x500
+   accelerometer bias random walk (the v1.18 x500 IMU has white noise only, gz models 1a73e1f). The worlds load the
+   gz magnetometer system, which the v1.18 x500 compass needs. A `rootfs/<instance>/parameters.bson` carried over from
+   v1.15.4 may hold accel offsets learned under the old drifting IMU: set `CAL_ACC0_[XYZ]OFF` to 0 once.
 3. Start: `config/sim/scripts/sim_up.sh` (default world `baylands`). Stop: `config/sim/scripts/sim_down.sh`.
-   Then the DroneOS containers (micro agent, drone_core x3, rosbridge): `docker/dev` compose files. Stop them with
+   The uXRCE-DDS agent must listen on UDP `SIM_DDS_PORT` before PX4 SITL starts: `sim_up.sh` starts
+   `SIM_AGENT_CONTAINER` (`micro_agent_service`) automatically if the container exists, and `run.sh px4` refuses to
+   launch `./bin/px4` without a UDP listener on `SIM_DDS_PORT` (before its first session, stock PX4 v1.18.0's
+   `SendTopicsSubs::reset()` closes unsubscribed slot `0` — `dataman`'s request fd in POSIX SITL's shared `filemap`;
+   fixed upstream after v1.18.0 in `96e2f63660`). Once the first session connects, later agent restarts are safe.
+   Then start the remaining DroneOS containers (drone_core x3, rosbridge, etc.): `docker/dev` compose files. Stop them with
    `docker compose -p dev stop`, which stops patrol/landing/drone_core before the micro agent (depends_on), so their
    PX4 mode unregister goes out; `docker stop` of every container at once doesn't keep that order.
    The onboard landing-spot check needs `drone_interfaces` and `drone_landing` built into `install/`
@@ -40,9 +46,12 @@ Requirements: Ubuntu 22.04, Gazebo Harmonic (`gz sim`), ROS 2 Humble (camera bri
    happened at the same rate without load, and our nodes answered PX4's arming-check requests within 7 ms.
 
 Settings (environment or `~/.config/droneos-sim/defaults.env`, see `scripts/sim_env.sh`): `SIM_WORLD`, `PX4_DIR`
-(default `~/PX4-Autopilot`), `SIM_DRONES` (3), `SIM_INSTANCE_BASE` (0), `SIM_MODEL` (x500_mono_cam_hd: 1280x960
+(default `~/PX4-Autopilot-1.18`), `SIM_DRONES` (3), `SIM_INSTANCE_BASE` (0), `SIM_MODEL` (x500_mono_cam_hd: 1280x960
 camera pitched 45 deg down), `SIM_GZ_PARTITION`, `SIM_DDS_PORT` (8888), `ROS_DOMAIN_ID`, `SIM_GUI`, `SIM_GEOFENCE`,
-`SIM_POST_UP`, `SIM_UNIT_PREFIX` (droneos). A second sim on the same machine (e.g. a second checkout) needs its own
+`SIM_RESTART_CONTAINERS`, `SIM_POST_UP`, `SIM_UNIT_PREFIX` (droneos). `SIM_RESTART_CONTAINERS` (e.g. the patrol, camera
+and detector containers) are restarted by `scripts/restart_px4_clients.sh` after PX4 restarts: only those already
+running, only while `SIM_AGENT_CONTAINER` (micro_agent_service) runs, and only once every PX4 DDS client exchanges data
+with it. A stopped dev project is left alone (start it with `docker start` afterwards, micro_agent first). A second sim on the same machine (e.g. a second checkout) needs its own
 SIM_NAME, SIM_GZ_PARTITION, SIM_INSTANCE_BASE, SIM_DDS_PORT and ROS_DOMAIN_ID, and its own units:
 `install.sh --prefix NAME` + `SIM_UNIT_PREFIX=NAME`. Tested: SIM_NAME=proof SIM_UNIT_PREFIX=proof
 SIM_GZ_PARTITION=droneos_proof SIM_INSTANCE_BASE=10 SIM_DDS_PORT=8899 ROS_DOMAIN_ID=42 next to a running main sim.
@@ -64,12 +73,20 @@ The simulated GPS comes from the world's `<spherical_coordinates>` (gz NavSat ->
 
     config/sim/worlds/set_world_origin.py config/sim/worlds/sdf/default.sdf config/sim/worlds/local/mysite.sdf \
         --name mysite --lat LAT --lon LON --elev GROUND_MSL_M
-    printf 'POSE_2=0,-4,0,0,0,0\nPOSE_3=4,0,0,0,0,0\n' > config/sim/worlds/local/mysite.env
+    printf 'POSE_2=50,-62,0,0,0,0\nPOSE_3=-62,-48,0,0,0,0\n' > config/sim/worlds/local/mysite.env
     SIM_WORLD=mysite config/sim/scripts/sim_up.sh
 
 `worlds/local/` is gitignored: keep real locations there, never in git. (Use any world SDF as the source, e.g.
 `$PX4_DIR/Tools/simulation/gz/worlds/default.sdf`.) World env keys: POSE_1..3, HOME_GZ_X/Y, TARGETS, WALKER_LOOP_NE,
 WORLD_SDF (see `worlds/baylands.env`).
+
+Keep the Home pads far apart. On a return, the onboard landing check flies each drone to a standoff point
+look_h / tan(camera pitch) from its pad, at look_h above the pad's ground, so every drone ends up at the same height.
+look_h can be up to RTL_DESCEND_ALT plus the 3 m pause band (28 m), so with a 45° camera the standoff is 28 m away.
+Its bearing is the approach direction or any of 8 compass points, so the footprint is a 28 m disc around the pad.
+Add COM_POS_FS_EPH (5 m) of position error, and a 10 m gap between footprints needs pads ≥ 76 m apart.
+The layout above has drone2 62 m S / 50 m E and drone3 48 m S / 62 m W of drone1.
+`scripts/test_pad_spacing.py` checks every world env (committed and `local/`) against those values.
 
 ## Fence stop drill
 

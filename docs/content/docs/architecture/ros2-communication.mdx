@@ -28,7 +28,7 @@ Raw DDS never crosses cellular or VPN links. Instead, ground and cloud services 
 
 ## Micro XRCE-DDS Agent Provenance
 
-`Micro-XRCE-DDS-Agent` is tracked as a git submodule pinned at upstream tag **`v2.4.2`** (`57d086216d01ec43121845d385894a25987f8a2c`), the release specified by PX4 v1.15 and v1.18 for ROS 2 Humble.
+`Micro-XRCE-DDS-Agent` is tracked as a git submodule pinned at upstream tag **`v2.4.2`** (`57d086216d01ec43121845d385894a25987f8a2c`), the release PX4 v1.18 specifies for ROS 2 Humble (`docs/en/middleware/uxrce_dds.md:176-181`).
 
 Both `docker/prod/docker-compose.yml` (serial `/dev/px4-dds` on `TELEM2` at `921600` baud) and `docker/dev/docker-compose.dev.yml` (UDP port `8888` for SITL) build `docker/prod/micro_agent.Dockerfile`:
 

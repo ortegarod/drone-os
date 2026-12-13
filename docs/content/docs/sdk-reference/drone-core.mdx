@@ -13,7 +13,7 @@ Tracks drone state through PX4 topic subscriptions:
 - Navigation state, arming state, landing state, position fix (`NONE`, `2D`, `3D`, `DGPS`, `RTK_FLOAT`, `RTK_FIXED`, `EXTRAPOLATED`, `UNKNOWN`)
 - Compass heading validity (`compass_heading_valid`): `true` only when `VehicleLocalPosition.heading_good_for_control` is `true` and the `VehicleLocalPosition` sample is at most 1 s old (`steady_clock`); `get_latest_compass_heading()` returns `NaN` otherwise
 - Subscribes to: `VehicleStatus`, `VehicleGlobalPosition`, `VehicleLocalPosition`, `BatteryStatus`, `SensorGps`, `FailsafeFlags`, `VehicleAttitude`, `EstimatorStatusFlags`, `PositionSetpointTriplet`, `ModeCompleted`, `HomePosition`
-- PX4 Home from `<px4_namespace>out/home_position` (PX4 v1.18 bridges it; on v1.15.4 the onboard `home_publisher` (geofence_loader package) publishes it from MAVLink `HOME_POSITION`). This is the only Home drone_core uses: `goto_location` and `orbit` with an `altitude`, and a mission started on the ground, are refused with the reason while it is invalid. `takeoff` stays current altitude + requested height.
+- PX4 Home from `<px4_namespace>out/home_position_v1` (`HomePosition` v1). PX4 v1.18 bridges it itself (`src/modules/uxrce_dds_client/dds_topics.yaml:103-105`) and publishes it only when Home changes (`src/modules/commander/HomePosition.cpp:136-137`), not periodically. The onboard `home_publisher` (geofence_loader package) still republishes MAVLink `HOME_POSITION` on the unversioned `<px4_namespace>out/home_position`. This is the only Home drone_core uses: `goto_location` and `orbit` with an `altitude`, and a mission started on the ground, are refused with the reason while it is invalid. `takeoff` stays current altitude + requested height.
 
 `DroneState` (`/{drone}/drone_state`) and `GetState` (`/{drone}/get_state`) Home fields:
 
@@ -29,9 +29,9 @@ Tracks drone state through PX4 topic subscriptions:
 
 #### Landed state
 
-`landing_state` comes from PX4's land detector: `EstimatorStatusFlags.cs_in_air` (EKF2 copies the land detector's `landed` bit into it; PX4 v1.15.4 bridges it), or `VehicleLandDetected.landed` with the ROS parameter `landed_source:=vehicle_land_detected` (bridged from PX4 v1.18).
+`landing_state` comes from PX4's land detector: `VehicleLandDetected.landed` (`/fmu/out/vehicle_land_detected`, bridged by PX4 v1.18; PX4 publishes it on every change and at least once a second).
 
-Latency target: `LANDED` within 0.2 s of PX4's own `land_detected` / `cs_in_air` change. The time from physical touchdown is not a DroneOS target: PX4's land detector itself needs about 1.2-1.3 s after touchdown (SITL, PX4 v1.15.4), and drone_core can only follow it.
+Latency target: `LANDED` within 0.2 s of PX4's own `vehicle_land_detected` change. PX4 v1.18's bridge rate-limits `vehicle_land_detected` to 5 Hz (`src/modules/uxrce_dds_client/dds_topics.yaml:61-63`), which can add up to 200 ms before drone_core sees the change. The time from physical touchdown is not a DroneOS target: PX4's land detector itself needs about 1.2-1.3 s after touchdown (measured in SITL on PX4 v1.15.4; v1.18's multicopter land detector uses a fixed 1 s detection time near the ground, MulticopterLandDetector.cpp:127), and drone_core can only follow it.
 
 | Condition | `landing_state` |
 |-----------|-----------------|
@@ -47,9 +47,9 @@ Latency target: `LANDED` within 0.2 s of PX4's own `land_detected` / `cs_in_air`
 | Field | Type | Description |
 |-------|------|-------------|
 | `landed_state_valid` | `bool` | `landing_state != UNKNOWN`. |
-| `landed_source` | `string` | `estimator_status_flags` or `vehicle_land_detected`. |
-| `disarmed_in_air` | `bool` | PX4 disarmed while its land detector said "in air" (or, with the landed state unknown, for a kill switch, lockdown or failure detector disarm). PX4 itself can't report this. Cleared on the next arm. |
-| `last_disarm_reason` | `string` | `VehicleStatus.latest_disarming_reason` at the last disarm (`KILL_SWITCH`, `AUTO_DISARM_LAND`, `COMMAND_EXTERNAL`, ...); `""` before any. |
+| `landed_source` | `string` | The PX4 topic the landed state comes from: `vehicle_land_detected`. |
+| `disarmed_in_air` | `bool` | PX4 disarmed while its land detector said "in air" (or, with the landed state unknown, for a kill switch or failsafe disarm). PX4 itself can't report this. Cleared on the next arm. |
+| `last_disarm_reason` | `string` | `VehicleStatus.latest_disarming_reason` at the last disarm (`KILL_SWITCH`, `LANDING`, `COMMAND_EXTERNAL`, `FAILSAFE`, ...); `""` before any. |
 | `flight_time_elapsed` | `uint32` | s since PX4 detected takeoff (`VehicleStatus.takeoff_time`); 0 before takeoff and when disarmed. |
 | `flight_time_limit` | `uint32` | s, PX4's live `COM_FLT_TIME_MAX`; 0 = no PX4 limit (`COM_FLT_TIME_MAX <= 0`, the PX4 default) or not reported. |
 
@@ -106,11 +106,11 @@ The ROS 2 node that exposes drone control as services:
 | `drone_core_git_sha` | `string` | 12-hex git commit SHA computed at build time (`GenerateGitVersion.cmake`). Appends `"-dirty"` when tracked files have uncommitted changes; the BVLOS pre-flight gate rejects `"-dirty"` builds as uncommitted code. |
 | `drone_core_image_digest` | `string \| null` | Container image digest read from `DRONE_CORE_IMAGE_DIGEST`, or `null` when unset. |
 | `drone_core_build` | `string` | Package version and compile timestamp string. |
-| `px4_firmware_version` | `string \| null` | Live PX4 firmware version (e.g. `"1.15.4"`), or `null` when companion link data is missing or stale (> 15 s). |
+| `px4_firmware_version` | `string \| null` | Live PX4 firmware version (e.g. `"1.18.0"`), or `null` when companion link data is missing or stale (> 15 s). |
 | `px4_git_sha` | `string \| null` | 10-hex PX4 firmware git hash from `AUTOPILOT_VERSION`, or `null` when unavailable/stale. |
 | `px4_link_ok` | `bool` | `true` only when companion status is fresh (≤ 15 s) and the companion's MAVLink link to PX4 is active. |
 | `remote_id` | `object` | `{status_ok, error, com_arm_odid, system_present, system_healthy, odid_mav_fresh}` combining PX4 `VehicleStatus` Open Drone ID flags with optional MAVLink `OPEN_DRONE_ID_ARM_STATUS` (#12915). Fails closed (`status_ok: false`) if companion data expires or `px4_link_ok` is `false`. |
-| `onboard_logger_ok` | `bool` | `true` only when a fresh companion update explicitly confirms PX4 logging is enabled (`SDLOG_MODE >= 0`) and companion spool storage is writable with ≥ 64 MiB free; accompanied by `onboard_logger_reason`. |
+| `onboard_logger_ok` | `bool` | `true` only when a fresh companion update explicitly confirms PX4 SD-card logging is enabled (`SDLOG_BACKEND` bit 0 set; PX4 v1.18 has no `SDLOG_MODE = -1` and starts no logger when `SDLOG_BACKEND = 0`, `src/modules/logger/module.yaml:32-44`, `ROMFS/px4fmu_common/init.d/rc.logging:55-58`) and companion spool storage is writable with ≥ 64 MiB free; accompanied by `onboard_logger_reason`. |
 | `onboard_disk_free_mb` | `number \| null` | Free companion storage in MiB (from the companion probe or `statvfs` on `DRONEOS_PX4_PARAMS_DIR`). |
 | `modes` | `array` | Registered onboard PX4 external modes (`{name, nav_state, registered, heartbeat_fresh, version}`). |
 | `px4_params` | `object \| null` | Live safety-critical PX4 parameter map serialized as strict JSON, or `null` when missing/stale (with `px4_params_reason`). |

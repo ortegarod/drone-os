@@ -3,23 +3,29 @@
 
   Sub : /<drone>/traffic/feed     (drone_interfaces/TrafficFeed, RELIABLE + VOLATILE) from fleet_api
         /<drone>/drone_state      (drone_interfaces/DroneState, BEST_EFFORT) own position, HAE, NED velocity
-        /<drone>/capabilities     (std_msgs/String JSON, RELIABLE + TRANSIENT_LOCAL) live NAV_TRAFF_* & SENS_BARO_QNH
+        /<drone>/capabilities     (std_msgs/String JSON, RELIABLE + TRANSIENT_LOCAL) live NAV_TRAFF_* params
   Pub : /<drone>/traffic/onboard  (drone_interfaces/TrafficFeed, RELIABLE, 1 Hz) non-echo ADSB_VEHICLE from PX4
         /<drone>/traffic/status   (drone_interfaces/TrafficStatus, RELIABLE, 4 Hz) surveillance health + conflicts
-  MAV : ADSB_VEHICLE (#246) out, HEARTBEAT / ADSB_VEHICLE / ALTITUDE in over local mavlink_hub. Never sends HEARTBEAT.
+  MAV : ADSB_VEHICLE (#246) out, HEARTBEAT / ADSB_VEHICLE / ALTITUDE / SCALED_PRESSURE in over local mavlink_hub.
+        Never sends HEARTBEAT.
 
-PX4 v1.15.4 notes (PX4-Autopilot tag v1.15.4):
+PX4 v1.18.0 notes (PX4-Autopilot tag v1.18.0, paths under src/modules/):
   - DroneOS onboard is the single traffic-avoidance authority (`NAV_TRAFF_AVOID = 1` warn-only: PX4 logs
-    `transponder_report` and announces traffic in the flight log, while `navigator_main.cpp:1221` takes no action).
-  - `mavlink_receiver.cpp:2498-2537` converts `ADSB_VEHICLE.heading` (true course in cdeg per MAVLink spec) into
-    `transponder_report.heading = heading_rad - pi` (:2512). PX4's own `AdsbConflict.cpp:45-93` is also direction-blind
-    along the corridor and gates altitude against `NAV_TRAFF_A_HOR` (:79-80) while ignoring `altitude_type`.
-    We keep sending true course in `ADSB_VEHICLE` per the MAVLink specification so QGC displays retranslated traffic
-    flying the right way; v1.15.x ULog analysis adds pi when reading `transponder_report.heading` (fixed upstream in v1.17.0).
-  - `streams/ADSB_VEHICLE.hpp:68-72` re-emits every MAVLink-received `ADSB_VEHICLE` with `RETRANSLATE`, so ICAOs we
-    sent within `ECHO_WINDOW_S` are suppressed from `/<drone>/traffic/onboard`.
-  - Own standard pressure altitude (1013.25 hPa) is recovered from MAVLink `ALTITUDE.altitude_monotonic` (~10 Hz)
-    and live `SENS_BARO_QNH` (`VehicleAirData.cpp`). Own HAE comes from `DroneState.altitude_ellipsoid`. AMSL is never used.
+    `transponder_report` and announces traffic, while `navigator/navigator_main.cpp:1260-1289` acts only for 2/3/4).
+  - `mavlink/mavlink_receiver.cpp:2888-2927` stores `ADSB_VEHICLE.heading` (true course in cdeg per the MAVLink spec)
+    as the true course in rad, 0..2pi (:2902), and `mavlink/streams/ADSB_VEHICLE.hpp:80` re-emits it unchanged
+    (the old -pi/+pi offset was removed upstream in v1.17.0), so neither side needs a correction. PX4's own
+    `src/lib/adsb/AdsbConflict.cpp` gates altitude against `NAV_TRAFF_A_VER` (:79-80, set from
+    navigator_main.cpp:147-148) and ignores `altitude_type`.
+  - `mavlink/streams/ADSB_VEHICLE.hpp:68-72` re-emits every MAVLink-received `ADSB_VEHICLE` with `RETRANSLATE`, so
+    ICAOs we sent within `ECHO_WINDOW_S` are suppressed from `/<drone>/traffic/onboard`.
+  - Own standard pressure altitude (1013.25 hPa) comes from MAVLink `SCALED_PRESSURE.press_abs` = raw
+    `sensor_baro` instance 0 pressure (`mavlink/streams/SCALED_PRESSURE.hpp:64,75`; 1 Hz in Onboard mode,
+    `mavlink/mavlink_main.cpp:1798`). `ALTITUDE.altitude_monotonic` is no longer used for it: it is the
+    *calibrated* baro altitude (`sensors/vehicle_air_data/VehicleAirData.cpp:212,304`), and with
+    `SENS_BAR_AUTOCAL` = 1 (default since v1.17) PX4 shifts and saves the baro offset on the ground so that
+    altitude matches GNSS altitude (:263-264, :484-569) — no longer a pressure altitude, whatever SENS_BARO_QNH is.
+    Own HAE comes from `DroneState.altitude_ellipsoid`. AMSL is never used.
 """
 
 import argparse
@@ -39,7 +45,7 @@ ONBOARD_PUB_PERIOD_S = 1.0
 EVAL_PERIOD_S = 0.25          # 4 Hz TrafficStatus
 FEED_STALE_S = 5.0            # feed rx older than 5 s is stale
 PX4_FEED_STALE_S = 3.0        # px4_feed_ok=false when no PX4 MAVLink packet arrives for > 3 s
-ALTITUDE_STALE_S = 2.0        # MAVLink ALTITUDE (~10 Hz) older than 2 s invalidates own pressure altitude
+PRESSURE_STALE_S = 3.0        # MAVLink SCALED_PRESSURE (1 Hz) older than 3 s (two lost) invalidates own pressure altitude
 OWN_STATE_STALE_S = 2.0       # DroneState older than 2 s invalidates own position
 ONBOARD_STALE_S = 10.0
 ECHO_WINDOW_S = 5.0           # suppress PX4 retranslations of ICAOs we sent within 5 s
@@ -375,8 +381,8 @@ class TrafficBridge:
         self.sent_icao = {}        # icao int -> last send mono (echo suppression)
         self.own = None
         self.last_own_rx = None
-        self.last_baro_alt_m = None
-        self.last_baro_rx = None
+        self.last_pressure_alt_m = None
+        self.last_pressure_rx = None
         self.last_px4_rx = None
         self.params = dict(DEFAULT_PARAMS)
         self.active_warnings = set()
@@ -412,14 +418,15 @@ class TrafficBridge:
         with self.lock:
             self.last_px4_rx = now
 
-    def on_px4_altitude(self, altitude_monotonic_m, now=None):
+    def on_px4_pressure(self, press_abs_hpa, now=None):
+        """MAVLink SCALED_PRESSURE.press_abs (hPa, raw baro) -> own standard pressure altitude."""
         now = time.monotonic() if now is None else now
-        val = _f(altitude_monotonic_m)
+        val = dg.pressure_alt_from_pressure(press_abs_hpa)
         with self.lock:
             self.last_px4_rx = now
             if val is not None:
-                self.last_baro_alt_m = val
-                self.last_baro_rx = now
+                self.last_pressure_alt_m = val
+                self.last_pressure_rx = now
 
     def on_onboard_adsb(self, m, now=None):
         now = time.monotonic() if now is None else now
@@ -559,16 +566,12 @@ class TrafficBridge:
             px4_ok = self.last_px4_rx is not None and (now - self.last_px4_rx) <= PX4_FEED_STALE_S
             h_wc, v_wc, lookahead_s = dg.thresholds_from_params(params)
 
-            baro_fresh = (
-                self.last_baro_alt_m is not None
-                and self.last_baro_rx is not None
-                and (now - self.last_baro_rx) <= ALTITUDE_STALE_S
+            pressure_fresh = (
+                self.last_pressure_alt_m is not None
+                and self.last_pressure_rx is not None
+                and (now - self.last_pressure_rx) <= PRESSURE_STALE_S
             )
-            own_p = (
-                dg.pressure_alt_from_baro_alt(self.last_baro_alt_m, params.get("SENS_BARO_QNH", dg.STD_PRESSURE_HPA))
-                if baro_fresh
-                else None
-            )
+            own_p = self.last_pressure_alt_m if pressure_fresh else None
             own_p_valid = own_p is not None
 
             own_raw = dict(self.own) if self.own else None
@@ -731,7 +734,8 @@ def run_ros_node(args):
         def _rx_loop(self):
             while not self._stop.is_set():
                 try:
-                    m = self.mav.recv_match(type=["HEARTBEAT", "ADSB_VEHICLE", "ALTITUDE"], blocking=True, timeout=0.5)
+                    m = self.mav.recv_match(type=["HEARTBEAT", "ADSB_VEHICLE", "SCALED_PRESSURE"], blocking=True,
+                                            timeout=0.5)
                 except Exception:
                     time.sleep(0.5)
                     continue
@@ -740,8 +744,8 @@ def run_ros_node(args):
                     if mtype == "HEARTBEAT":
                         if getattr(m, "autopilot", 12) != 8:
                             self.core.on_px4_rx()
-                    elif mtype == "ALTITUDE":
-                        self.core.on_px4_altitude(getattr(m, "altitude_monotonic", None))
+                    elif mtype == "SCALED_PRESSURE":
+                        self.core.on_px4_pressure(getattr(m, "press_abs", None))
                     elif mtype == "ADSB_VEHICLE":
                         self.core.on_onboard_adsb(m)
 

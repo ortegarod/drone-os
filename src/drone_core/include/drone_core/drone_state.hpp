@@ -5,6 +5,7 @@
 #include <functional>
 #include <string>
 #include <vector> // May need for returning bulk data
+#include <map>
 #include <mutex>  // May need for protecting complex data access
 
 // Include message types needed for subscriptions
@@ -20,6 +21,10 @@
 #include <px4_msgs/msg/mode_completed.hpp>
 #include <px4_msgs/msg/home_position.hpp>
 #include <px4_msgs/msg/vehicle_land_detected.hpp>
+#include <px4_msgs/msg/arming_check_reply.hpp>
+#include <px4_msgs/msg/arming_check_request.hpp>
+#include <px4_msgs/msg/register_ext_component_reply.hpp>
+#include <px4_msgs/msg/unregister_ext_component.hpp>
 #include <drone_interfaces/msg/mode_completed.hpp>
 
 // Include shared state enums
@@ -58,8 +63,7 @@ public:
     /**
      * @brief Landed state from PX4's land detector, evaluated now.
      *
-     * Source: estimator_status_flags.cs_in_air (= !vehicle_land_detected.landed, EKF2.cpp:2547-2573), or
-     * vehicle_land_detected.landed with landed_source=vehicle_land_detected (bridged from PX4 v1.18).
+     * Source: vehicle_land_detected.landed (bridged by PX4 v1.18, dds_topics.yaml:61-63).
      *   no vehicle_status yet                  -> UNKNOWN
      *   disarmed                               -> LANDED (PX4: landed = !armed, MulticopterLandDetector.cpp:296)
      *   armed, land detector stale/missing     -> UNKNOWN
@@ -70,25 +74,17 @@ public:
     LandingState get_landing_state() const;
     /** @brief Why get_landing_state() is UNKNOWN ("" when it is known). */
     std::string landed_state_problem() const;
-    /** @brief "estimator_status_flags" or "vehicle_land_detected". */
+    /** @brief The PX4 topic the landed state comes from: "vehicle_land_detected". */
     const std::string& landed_source() const { return landed_source_; }
     // Latched on a disarm while the land detector last said "in air" (fresh), or while the landed state was unknown
-    // and PX4 gave a forced-stop reason (kill switch, lockdown, failure detector). PX4 itself cannot report this:
+    // and PX4 gave a forced-stop reason (kill switch, failsafe disarm such as the failure detector's). PX4 itself cannot report this:
     // its land detector says landed whenever disarmed (MulticopterLandDetector.cpp:296). Cleared on the next arm.
     bool disarmed_in_air() const;
     // vehicle_status.latest_disarming_reason name at the last disarm seen (e.g. "KILL_SWITCH"); "" before any
     std::string last_disarm_reason() const;
     static std::string disarm_reason_name(uint8_t reason);
-    // Values PX4 v1.15.4 writes into vehicle_status.latest_disarming_reason: Commander's arm_disarm_reason_t
-    // (Commander.cpp:655, src/lib/events/enums.json), not the ARM_DISARM_REASON_* constants of VehicleStatus.msg,
-    // which list a SAFETY_BUTTON = 6 that Commander does not have (from 6 on the two are off by one).
-    enum Px4DisarmReason : uint8_t {
-        DISARM_TRANSITION_TO_STANDBY = 0, DISARM_RC_STICK = 1, DISARM_RC_SWITCH = 2, DISARM_COMMAND_INTERNAL = 3,
-        DISARM_COMMAND_EXTERNAL = 4, DISARM_MISSION_START = 5, DISARM_AUTO_DISARM_LAND = 6,
-        DISARM_AUTO_DISARM_PREFLIGHT = 7, DISARM_KILL_SWITCH = 8, DISARM_LOCKDOWN = 9, DISARM_FAILURE_DETECTOR = 10,
-        DISARM_SHUTDOWN = 11, DISARM_UNIT_TEST = 12, DISARM_RC_BUTTON = 13,
-    };
-    // The land detector input counts as stale after this long (EKF2 publishes the flags at >= 1 Hz, EKF2.cpp:1851)
+    // The land detector input counts as stale after this long (PX4 publishes vehicle_land_detected on every change
+    // and at least once a second, LandDetector.cpp:144-170)
     static constexpr int64_t LANDED_STATE_STALE_NS = 3000000000LL;
     // A disarm this soon after the land detector last said "in air" counts as in the air (covers the EKF2 delay,
     // EKF2_DELAY_MAX default 200 ms, with which PX4's own post-disarm "landed" may arrive before the disarm)
@@ -236,9 +232,24 @@ public:
         bool global_position_invalid = true;
         bool home_position_invalid = true;
         bool battery_low_remaining_time = false;
+        bool battery_unhealthy = false;            // failsafe_flags.battery_unhealthy
         uint8_t battery_warning = 0;               // failsafe_flags.battery_warning (BatteryStatus levels)
     };
+    // Fields from vehicle_status are invalid (status_valid false) and those from failsafe_flags too (flags_valid
+    // false) when their last message is older than PX4_DATA_STALE_NS.
     HealthData get_health() const;
+
+    // PX4 data freshness. Commander publishes vehicle_status (Commander.cpp:2130-2145) and failsafe_flags
+    // (HealthAndArmingChecks.cpp:109) at least every 500 ms, on a 100 ms loop; PX4 v1.18 bridges both at up to 5 Hz
+    // (uxrce_dds_client/dds_topics.yaml:33-35, :92-94). 1.5 s is the longest normal gap (600 ms) with one message
+    // lost on the link (1.2 s) plus margin: past it, PX4 data is not arriving.
+    static constexpr int64_t PX4_DATA_STALE_NS = 1500000000LL;
+    // battery_status is bridged at 1 Hz (dds_topics.yaml:21-23): one lost sample is a 2 s gap; 3 s adds the margin.
+    static constexpr int64_t BATTERY_STALE_NS = 3000000000LL;
+    // Seconds since the last vehicle_status; -1 before the first one.
+    float px4_data_age_s() const;
+    // Why PX4-derived state is not current ("" when vehicle_status, failsafe_flags and battery_status are fresh).
+    std::string px4_data_problem() const;
 
     // attitude (vehicle_attitude) and EKF position health (estimator_status_flags)
     struct AttitudeHealth {
@@ -250,9 +261,11 @@ public:
     AttitudeHealth get_attitude_health() const;
 
     // PX4's Home (the point RTL, geofence distance/height limits and relative-altitude missions use), from
-    // <ns>out/home_position: bridged by PX4 v1.18 (dds_topics.yaml:103), published by home_publisher on v1.15.4.
+    // <ns>out/home_position_v1 (PX4 v1.18 dds_topics.yaml:103-105). Commander publishes it only when Home changes
+    // (HomePosition.cpp:136-137, :207-288, :395-402), so its age says nothing: Home stays what PX4 last said, and a
+    // dead link shows in px4_data_problem() instead.
     struct HomeData {
-        bool valid = false;            // last message has valid_hpos, valid_alt and valid_lpos and is <= HOME_STALE_NS old
+        bool valid = false;            // last message has valid_hpos, valid_alt and valid_lpos
         std::string problem;           // why !valid ("" when valid)
         double lat = NAN, lon = NAN;   // deg (last received; NaN before the first message)
         float alt_amsl = NAN;          // m AMSL
@@ -260,7 +273,6 @@ public:
         uint32_t update_count = 0;     // PX4's counter; changes when Home moves
     };
     HomeData get_home() const;
-    static constexpr int64_t HOME_STALE_NS = 5000000000LL;
     // home.z - local z (m, up positive); NaN unless both `home` and the local position are valid
     float height_above_home(const HomeData& home) const;
     // raw PX4 nav_state / nav_state_user_intention (255 = none yet) and the PATROL external mode's id
@@ -317,6 +329,28 @@ private:
 
     mutable std::mutex health_mutex_;
     HealthData health_;
+    // External arming checks (px4_ros2 modes and plain checks) as PX4 registered them, by arming check id, and what
+    // each last answered. PX4 v1.18 counts a newly registered check's missing first reply as a refusal with no
+    // event: externalChecks.cpp:56-82 keeps the slot's old reply buffer or zero-fills a new one, :115-221 evaluates
+    // it. A check's own refusal reaches only MAVLink, as an event. vehicle_status and failsafe_flags name neither.
+    // Guarded by health_mutex_.
+    struct ExternalCheck {
+        std::string name;
+        bool replied = false;       // a reply arrived since PX4 registered it
+        bool can_arm = true;        // its last reply's can_arm_and_run
+        bool mask_seen = false;     // seen in ArmingCheckRequest.valid_registrations_mask
+        int64_t registered_ns = 0;  // steady_clock ns when recorded (grace for out-of-order request)
+    };
+    std::map<int, ExternalCheck> external_checks_;
+    uint32_t ext_valid_mask_{0};
+    bool ext_mask_seen_{false};
+    std::vector<std::string> external_check_refusals() const;
+    // EKF2 faults PX4's estimatorCheck turns into an arming refusal (named only in PX4's own log otherwise)
+    std::vector<std::string> estimator_arming_refusals() const;
+    rclcpp::Subscription<px4_msgs::msg::ArmingCheckRequest>::SharedPtr ext_request_sub_;
+    rclcpp::Subscription<px4_msgs::msg::RegisterExtComponentReply>::SharedPtr ext_register_sub_;
+    rclcpp::Subscription<px4_msgs::msg::UnregisterExtComponent>::SharedPtr ext_unregister_sub_;
+    rclcpp::Subscription<px4_msgs::msg::ArmingCheckReply>::SharedPtr ext_reply_sub_;
     mutable std::mutex ref_target_mutex_;  // EKF origin (ref_*), triplet_* and target_
     bool ref_valid_{false};
     double ref_lat_{0.0}, ref_lon_{0.0};
@@ -324,13 +358,16 @@ private:
     TargetData target_;
     rclcpp::Subscription<px4_msgs::msg::ModeCompleted>::SharedPtr mode_completed_sub_;
     rclcpp::Publisher<drone_interfaces::msg::ModeCompleted>::SharedPtr mode_completed_pub_;
-    // De-dup of PX4 mode_completed bursts (PX4 v1.15 land.cpp:93-96 re-publishes every navigator cycle while landed)
+    // De-dup of PX4 mode_completed bursts (PX4 v1.18 land.cpp:93-122 and rtl_direct.cpp:120-122 re-publish every
+    // navigator cycle while finished)
     uint8_t last_mc_nav_state_{255};
     uint8_t last_mc_result_{255};
     uint64_t last_mc_px4_us_{0};
     int64_t triplet_rx_ns_{0};
 
     rclcpp::Subscription<px4_msgs::msg::HomePosition>::SharedPtr home_sub_;
+    rclcpp::Subscription<px4_msgs::msg::HomePosition>::SharedPtr home_fallback_sub_;   // home_publisher, until PX4's
+    std::atomic<bool> px4_home_seen_{false};
     void home_position_callback(const px4_msgs::msg::HomePosition::SharedPtr msg);
     void log_home_transition();   // from the publish timer: logs once when Home becomes valid / invalid
     int home_logged_valid_{-1};   // publish timer only: -1 nothing logged yet, else last logged validity
@@ -395,6 +432,13 @@ private:
     mutable std::mutex px4_param_mutex_;
     Px4ParamSource px4_param_source_;
 
+    // steady_clock ns of the last vehicle_status, failsafe_flags and battery_status; 0 = never
+    std::atomic<int64_t> status_rx_ns_{0};
+    std::atomic<int64_t> flags_rx_ns_{0};
+    std::atomic<int64_t> battery_rx_ns_{0};
+    static bool px4_fresh(int64_t rx_ns, int64_t now_ns) { return rx_ns != 0 && now_ns - rx_ns <= PX4_DATA_STALE_NS; }
+    static bool battery_fresh(int64_t rx_ns, int64_t now_ns) { return rx_ns != 0 && now_ns - rx_ns <= BATTERY_STALE_NS; }
+
     // Inputs of get_landing_state() (landed_mutex_)
     mutable std::mutex landed_mutex_;
     bool status_rx_{false};
@@ -406,7 +450,7 @@ private:
     int64_t in_air_true_ns_{0};       // steady_clock ns of the last input that said "in air"; 0 = never
     bool disarmed_in_air_{false};
     std::string last_disarm_reason_;
-    std::string landed_source_{"estimator_status_flags"};
+    const std::string landed_source_{"vehicle_land_detected"};
     rclcpp::Subscription<px4_msgs::msg::VehicleLandDetected>::SharedPtr land_detected_sub_;
     LandingState compute_landing_state(int64_t now_ns) const;   // caller holds landed_mutex_
     std::string landed_problem_locked(int64_t now_ns) const;    // caller holds landed_mutex_
@@ -430,6 +474,8 @@ private:
     bool est_flags_valid_ = false;
     bool est_position_ok_ = false;
     std::vector<std::string> est_warnings_;
+    bool est_mag_fault_ = false;
+    bool est_gps_yaw_fault_ = false;
     std::chrono::steady_clock::time_point est_rx_{};
 
     // --- Private Helper Functions (State Conversion) ---

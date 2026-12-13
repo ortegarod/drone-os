@@ -1,3 +1,4 @@
+#include "drone_core/utils/px4_topic.hpp"
 #include <gtest/gtest.h>
 #include <rclcpp/rclcpp.hpp>
 
@@ -15,7 +16,7 @@
 #include <vector>
 
 #include "drone_core/drone_controller.hpp"
-#include <px4_msgs/msg/estimator_status_flags.hpp>
+#include <px4_msgs/msg/vehicle_land_detected.hpp>
 #include <drone_interfaces/msg/patrol_plan.hpp>
 #include <drone_interfaces/msg/patrol_status.hpp>
 #include <drone_interfaces/msg/waypoint.hpp>
@@ -98,7 +99,7 @@ TEST(MissionControlTest, GotoItemIsRefusedAndSendsNoPx4Command) {
         });
 
     auto status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-        "/d_mc_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+        "/d_mc_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
 
     DroneController ctrl(ctrl_node.get(), "d_mc", "/d_mc_px4/fmu/", 1);
 
@@ -462,15 +463,15 @@ struct AirbornePatrolHarness {
     std::atomic<int> offboard_mode_msgs{0};
     std::atomic<uint8_t> sim_nav_state{px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER};
     std::atomic<bool> publish_patrol_hb{false};
-    std::atomic<bool> sim_in_air{true};          // estimator_status_flags.cs_in_air
-    std::atomic<bool> sim_flags{true};           // false: stop publishing estimator_status_flags
+    std::atomic<bool> sim_in_air{true};          // !vehicle_land_detected.landed
+    std::atomic<bool> sim_flags{true};           // false: stop publishing vehicle_land_detected
     std::atomic<uint64_t> sim_takeoff_time{1000};
     uint8_t patrol_nav_state{23};
 
     rclcpp::Service<px4_msgs::srv::VehicleCommand>::SharedPtr cmd_srv;
     rclcpp::Publisher<px4_msgs::msg::VehicleStatus>::SharedPtr status_pub;
     rclcpp::Publisher<px4_msgs::msg::VehicleLocalPosition>::SharedPtr lpos_pub;
-    rclcpp::Publisher<px4_msgs::msg::EstimatorStatusFlags>::SharedPtr flags_pub;
+    rclcpp::Publisher<px4_msgs::msg::VehicleLandDetected>::SharedPtr flags_pub;
     rclcpp::Subscription<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_sub;
     rclcpp::Publisher<drone_interfaces::msg::PatrolStatus>::SharedPtr patrol_status_pub;
     rclcpp::Subscription<drone_interfaces::msg::PatrolPlan>::SharedPtr patrol_plan_sub;
@@ -511,14 +512,10 @@ struct AirbornePatrolHarness {
                 res->reply.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
             });
 
-        status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(
-            px4_ns + "out/vehicle_status", rclcpp::QoS(1).best_effort());
-        lpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-            px4_ns + "out/vehicle_local_position", rclcpp::QoS(1).best_effort());
-        flags_pub = px4_node->create_publisher<px4_msgs::msg::EstimatorStatusFlags>(
-            px4_ns + "out/estimator_status_flags", rclcpp::QoS(1).best_effort());
-        offboard_sub = px4_node->create_subscription<px4_msgs::msg::OffboardControlMode>(
-            px4_ns + "in/offboard_control_mode",
+        status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(drone_core::px4_topic<px4_msgs::msg::VehicleStatus>(px4_ns, "out/vehicle_status"), rclcpp::QoS(1).best_effort());
+        lpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(drone_core::px4_topic<px4_msgs::msg::VehicleLocalPosition>(px4_ns, "out/vehicle_local_position"), rclcpp::QoS(1).best_effort());
+        flags_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLandDetected>(drone_core::px4_topic<px4_msgs::msg::VehicleLandDetected>(px4_ns, "out/vehicle_land_detected"), rclcpp::QoS(1).best_effort());
+        offboard_sub = px4_node->create_subscription<px4_msgs::msg::OffboardControlMode>(drone_core::px4_topic<px4_msgs::msg::OffboardControlMode>(px4_ns, "in/offboard_control_mode"),
             rclcpp::QoS(rclcpp::QoSInitialization(RMW_QOS_POLICY_HISTORY_KEEP_LAST, 5)).best_effort(),
             [this](const px4_msgs::msg::OffboardControlMode::SharedPtr) {
                 offboard_mode_msgs.fetch_add(1, std::memory_order_relaxed);
@@ -573,8 +570,8 @@ struct AirbornePatrolHarness {
         status_pub->publish(vs);
 
         if (sim_flags.load()) {
-            px4_msgs::msg::EstimatorStatusFlags f{};
-            f.cs_in_air = sim_in_air.load();   // PX4's land detector (EKF2 copies !landed into cs_in_air)
+            px4_msgs::msg::VehicleLandDetected f{};
+            f.landed = !sim_in_air.load();   // PX4's land detector
             flags_pub->publish(f);
         }
 
@@ -817,7 +814,7 @@ TEST(MissionControlTest, StartWithPatrolPublishesPlanThenSetNavState) {
 }
 
 // START is refused, with nothing sent to PX4, right after touchdown (armed, land detector: landed) and while the
-// landed state is unknown (no estimator_status_flags): "not airborne" would otherwise mean "take off first".
+// landed state is unknown (no vehicle_land_detected): "not airborne" would otherwise mean "take off first".
 TEST(MissionControlTest, StartRefusedAfterTouchdownAndWhenLandedStateUnknown) {
     AirbornePatrolHarness h(/*with_patrol=*/true);
     ASSERT_TRUE(h.wait_ready());

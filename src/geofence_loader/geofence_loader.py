@@ -24,23 +24,24 @@ Out: /<drone>/geofence_status (std_msgs/String, RELIABLE + TRANSIENT_LOCAL) JSON
      read-back only, so it always describes what PX4 holds.
 Srv: /<drone>/sync_geofence   (std_srvs/srv/Trigger) forces immediate MAVLink fence + rally read-back & status publish.
 
-PX4 v1.15.4 & ROS 2 Humble references:
+PX4 v1.18.0 & ROS 2 Humble references (PX4 paths under src/modules/):
   - FENCE upload/download/clear: MISSION_COUNT / MISSION_REQUEST_INT / MISSION_ITEM_INT / MISSION_ACK with
-    mission_type = MAV_MISSION_TYPE_FENCE (src/modules/mavlink/mavlink_mission.cpp:325-345, 742, 940-969, 1174-1200),
-    MISSION_CLEAR_ALL (:1328-1345); DM_KEY_FENCE_POINTS_MAX = 64 (src/modules/dataman/dataman.h:85).
-  - RALLY (Safe Points) upload/download/clear: mission_type = MAV_MISSION_TYPE_RALLY (:138-143, 174, 238-243, 346-350,
-    746, 944-946, 972-975, 1140, 1204-1208, 1270-1274, 1333-1346, 1510-1512, 1793-1794), DM_KEY_SAFE_POINTS_MAX = 32
-    (dataman.h:83; 8 on constrained boards :72).
-  - Rally frame & command in RTL: handle_mission_item_int sets _int_mode = true (mavlink_mission.cpp:1045-1052) and
-    stores mavlink_mission_item->frame into mission_item.frame (:1521). RTL::findRtlDestination requires
-    nav_cmd == NAV_CMD_RALLY_POINT (5100) and dist_to_home > MAX_DIST_FROM_HOME_FOR_LAND_APPROACHES (10.0 m)
-    with (dist + MIN_DIST_THRESHOLD [2.0 m]) < min_dist (src/modules/navigator/rtl.cpp:54-55, 452-468), and
-    RTL::setSafepointAsDestination switches ONLY on frame 0 (MAV_FRAME_GLOBAL) or 3 (MAV_FRAME_GLOBAL_RELATIVE_ALT,
-    where mission_safe_point.altitude is ground elevation relative to Home and rtl_alt = max(cur_alt,
-    rtl_position.alt + RTL_RETURN_ALT), rtl.cpp:478, 496-516).
+    mission_type = MAV_MISSION_TYPE_FENCE (mavlink/mavlink_mission.cpp: read :359-378, transfer setup :1015-1050,
+    write :1254-1282, vertex parse :1622-1626), MISSION_CLEAR_ALL (:690); DM_KEY_FENCE_POINTS_MAX = 64
+    (dataman/dataman.h:73).
+  - RALLY (Safe Points) upload/download/clear: mission_type = MAV_MISSION_TYPE_RALLY (read :380-384, write
+    :1284-1288, transfer done :1353-1360, clear :1424, parse :1634-1636), DM_KEY_SAFE_POINTS_MAX = 32 (dataman.h:71).
+  - Rally frame & command in RTL: handle_mission_item_int sets _int_mode = true (mavlink_mission.cpp:1124-1131) and
+    stores mavlink_mission_item->frame into mission_item.frame (:1656); read-back emits frame 6
+    (MAV_FRAME_GLOBAL_RELATIVE_ALT_INT) in int mode for a relative item (:1898-1904). RTL::findClosestSafePoint needs
+    nav_cmd == NAV_CMD_RALLY_POINT (5100), dist_to_home > MAX_DIST_FROM_HOME_FOR_LAND_APPROACHES (10.0 m) and
+    (dist + MIN_DIST_THRESHOLD [2.0 m]) < min_dist (navigator/rtl.cpp:54-55, 422-475), and
+    RTL::extractValidSafePointPosition accepts frames 0/5 (absolute) and 3/6 (altitude relative to Home: the pad's
+    ground elevation; return climb ceiling rtl_position.alt + RTL_RETURN_ALT) and rejects others (rtl.cpp:563-590,
+    601-640). DroneOS uploads frame 3 and accepts 3 or 6 on read-back.
   - MAVLink parameter types: MavlinkParametersManager requires MAV_PARAM_TYPE_INT32 (bytewise int32-in-float union)
     for PARAM_TYPE_INT32 (GF_ACTION, RTL_TYPE) and MAV_PARAM_TYPE_REAL32 for PARAM_TYPE_FLOAT (GF_MAX_VER_DIST,
-    RTL_RETURN_ALT) (src/modules/mavlink/mavlink_parameters.cpp:128-131).
+    RTL_RETURN_ALT) (mavlink/mavlink_parameters.cpp:224-225).
   - ROS 2 Humble QoS: /<drone>/geofence subscribes RELIABLE + VOLATILE to match rosbridge_websocket;
     /<drone>/geofence_status publishes RELIABLE + TRANSIENT_LOCAL + 10 s heartbeat
     (Concepts/Intermediate/About-Quality-of-Service-Settings.rst:229-241).
@@ -80,7 +81,7 @@ MAV_CMD_NAV_RALLY_POINT = 5100
 
 
 M_PER_DEG = 111320.0
-# PX4 RTL ignores rally points this close to Home (rtl.cpp:54, :452 MAX_DIST_FROM_HOME_FOR_LAND_APPROACHES).
+# PX4 RTL ignores rally points this close to Home (v1.18 rtl.cpp:54, :455 MAX_DIST_FROM_HOME_FOR_LAND_APPROACHES).
 RALLY_MIN_FROM_HOME_M = 10.0
 
 
@@ -176,7 +177,8 @@ def _inside(lat, lon, poly):
 
 
 def home_violations(items, home):
-    """Polygons PX4 v1.15.4 would silently drop for Home (geofence.cpp:281-288, checkHomeRequirementsForGeofence):
+    """Polygons PX4 would silently drop for Home (v1.18 navigator/geofence.cpp:309-320,
+    checkHomeRequirementsForGeofence :334-352):
     an inclusion that does not contain Home, or an exclusion that does. `items` from to_items, home=(lat, lon)."""
     out, k = [], 0
     while k < len(items):
@@ -345,7 +347,7 @@ def _polygons(items):
 
 def build_landing_pads(drone, fence_hash, home, home_alt_amsl, fence_items, max_alt_m, rally_items, extras):
     """The /<drone>/landing_pads content (dict) for what PX4 holds: Home first, then each rally point PX4 RTL can use
-    (> RALLY_MIN_FROM_HOME_M from Home) with alt_m = its ground relative to Home (frame 3, rtl.cpp:504-510) and N/E
+    (> RALLY_MIN_FROM_HOME_M from Home) with alt_m = its ground relative to Home (frame 3/6, rtl.cpp:577-583) and N/E
     from PX4 Home. home = (lat, lon); fence_items / rally_items as read back from PX4."""
     extras = extras or {}
     names = extras.get("rally_names") or []
@@ -386,9 +388,10 @@ def _is_rel_frame(f):
 
 
 def same_rally(a, b):
-    # Note PX4 v1.15.4 asymmetry: upload MUST send frame=3 (MAV_FRAME_GLOBAL_RELATIVE_ALT) because
-    # parse_mavlink_mission_item (:1521) stores it verbatim for rtl.cpp:504, while format_mavlink_mission_item
-    # (:1723-1725) emits frame=6 (MAV_FRAME_GLOBAL_RELATIVE_ALT_INT) on MISSION_ITEM_INT read-back.
+    # PX4 asymmetry: an uploaded frame=3 (MAV_FRAME_GLOBAL_RELATIVE_ALT) is stored verbatim (v1.18
+    # mavlink_mission.cpp:1656; RTL accepts 0/5/3/6, rtl.cpp:571-585), while format_mavlink_mission_item
+    # (:1898-1904) emits frame=6 (MAV_FRAME_GLOBAL_RELATIVE_ALT_INT) on MISSION_ITEM_INT read-back: compare
+    # "relative or not", not the frame number.
     return len(a) == len(b) and all(
         x[0] == y[0]
         and _is_rel_frame(x[1]) == _is_rel_frame(y[1])
@@ -441,14 +444,16 @@ class Px4Link:
 
     def fence_rejection(self, since, wait=1.5):
         """PX4 accepts the MAVLink upload into dataman, but its navigator re-checks the fence and silently DROPS any
-        polygon that does not contain Home, or the vehicle's position while flying (navigator/geofence.cpp:281-288,
-        303-340, v1.15.4), leaving no polygon (isEmpty -> every point accepted, :383-386). The only signal is the
-        STATUSTEXT "Geofence invalid, doesn't contain ...". Returns that text if seen since `since`, else None.
+        polygon that does not contain Home, or the vehicle's position while flying (v1.18 navigator/geofence.cpp:
+        309-320, 334-371), leaving no polygon (isEmpty -> every point accepted, :414-417, geofence.h:139). The only
+        signal is the STATUSTEXT "Geofence invalid, doesn't contain ..." (:346, :365). v1.18 also clears the whole
+        fence when it cannot read it back from dataman: "Geofence load failed, fence is not active" (:226-231,
+        :250-256). Returns that text if seen since `since`, else None.
         The navigator re-reads dataman asynchronously (~1 s after the upload in SITL), so listen for `wait` seconds
         from NOW (not from `since`: upload + read-back alone can take longer than that)."""
         def hit():
             for t, txt in self.texts:
-                if t >= since and "geofence invalid" in txt.lower():
+                if t >= since and ("geofence invalid" in txt.lower() or "geofence load failed" in txt.lower()):
                     return txt.strip()
             return None
         end = time.monotonic() + wait

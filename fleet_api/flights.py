@@ -486,21 +486,22 @@ def merge_flight_samples(cloud_samples, onboard_samples, onboard_complete=False,
     return merged, backfilled_count
 
 
-RALLY_MIN_DIST_M = 10.0   # PX4 rtl.cpp: safe points closer than this to Home are not used (MAX_DIST_FROM_HOME_FOR_LAND_APPROACHES)
+RALLY_MIN_DIST_M = 10.0   # PX4 rtl.cpp:54: safe points closer than this to Home are not used (MAX_DIST_FROM_HOME_FOR_LAND_APPROACHES)
 # AMSL drift tolerance (ground AMSL at disarm minus ground AMSL at arm, same pad). DroneOS flies EKF2_HGT_REF=1
 # (GNSS height reference, config/sim/px4_params.txt, config/bvlos_release.json), so EKF2's AMSL height converges to
 # GNSS height; the barometer is only an aiding source whose offset EKF2 tracks with its baro bias estimator
-# (PX4 v1.15.4 src/modules/ekf2/EKF/baro_height_control.cpp:106-111), so EKF2_BARO_NOISE (3.5 m) does not bound the
-# AMSL reference. EKF2 fuses GNSS height with std dev max(receiver vacc, 1.5 * EKF2_GPS_P_NOISE)
-# (ekf2/EKF/gnss_height_control.cpp:53; EKF2_GPS_P_NOISE default 0.5 m, ekf2/module.yaml:289-297). The arm and the
-# disarm ground heights are two such estimates, so their difference has std dev sqrt(s_arm^2 + s_disarm^2): with
-# PX4 SITL's vacc of 1.78 m (simulation/sensor_gps_sim/SensorGpsSim.cpp:138) that is 2.52 m. Report a drift only
-# beyond 2 std devs (5.0 m in SITL; WARNING) and call it CRITICAL beyond 3 (7.6 m in SITL). Inside that band the
-# drift is GNSS height noise PX4 itself accepts (EKF2_REQ_EPV 5 m, ekf2/module.yaml:164-168), not an estimator fault.
+# (PX4 v1.18 src/modules/ekf2/EKF/aid_sources/barometer/baro_height_control.cpp:107-113), so EKF2_BARO_NOISE (3.5 m)
+# does not bound the AMSL reference. EKF2 fuses GNSS height with std dev max(receiver vacc, 1.5 * EKF2_GPS_P_NOISE)
+# (ekf2/EKF/aid_sources/gnss/gnss_height_control.cpp:62; EKF2_GPS_P_NOISE default 0.5 m, ekf2/params_gnss.yaml:30-36).
+# The arm and the disarm ground heights are two such estimates, so their difference has std dev
+# sqrt(s_arm^2 + s_disarm^2): with PX4 gz SITL's vacc of 1.78 m (simulation/gz_bridge/GZBridge.cpp:714, epv) that is
+# 2.52 m. Report a drift only beyond 2 std devs (5.0 m in SITL; WARNING) and call it CRITICAL beyond 3 (7.6 m in
+# SITL). Inside that band the drift is GNSS height noise PX4 itself accepts (EKF2_REQ_EPV 5 m,
+# ekf2/params_gnss.yaml:108-113), not an estimator fault.
 AMSL_DRIFT_WARN_SIGMAS = 2.0
 AMSL_DRIFT_CRIT_SIGMAS = 3.0
-GNSS_VACC_PER_P_NOISE = 1.5        # gnss_height_control.cpp:53, "1.5 as a typical ratio of vacc/hacc"
-EKF2_GPS_P_NOISE_DEFAULT_M = 0.5   # ekf2/module.yaml:289-297 (PX4 v1.15.4 default)
+GNSS_VACC_PER_P_NOISE = 1.5        # gnss_height_control.cpp:62, "1.5 as a typical ratio of vacc/hacc"
+EKF2_GPS_P_NOISE_DEFAULT_M = 0.5   # ekf2/params_gnss.yaml:30-36 (PX4 v1.18 default)
 # Link loss to start of return/land when the flight stamp has no COM_DL_LOSS_T / COM_FAIL_ACT_T (NFR-002: <= 15 s).
 # With them, the window is PX4's own timeline (link_loss_window).
 LINK_LOSS_RETURN_MAX_S = 15.0
@@ -533,8 +534,8 @@ def _landed(s):
 
 def link_loss_window(params):
     """(limit_s, basis): how long after the first sample flagged gcs_connection_lost a link-loss Return/Land may
-    start. PX4 sets that flag COM_DL_LOSS_T after the last GCS heartbeat (Commander.cpp:2789-2793), then holds
-    COM_FAIL_ACT_T when that is > 0.1 s (failsafe/framework.cpp:333-344) before the action, so from the flag the
+    start. PX4 sets that flag COM_DL_LOSS_T after the last GCS heartbeat (Commander.cpp:3031-3037), then holds
+    COM_FAIL_ACT_T when that is > 0.1 s (failsafe/framework.cpp:350-366) before the action, so from the flag the
     window is COM_FAIL_ACT_T + LINK_LOSS_REACTION_S. Without both stamped params: LINK_LOSS_RETURN_MAX_S."""
     p = params if isinstance(params, dict) else {}
     loss_t, fail_t = _f(p.get("COM_DL_LOSS_T")), _f(p.get("COM_FAIL_ACT_T"))
@@ -1232,6 +1233,27 @@ def find_disarm_in_air(samples):
     return idx
 
 
+def _ulog_pending_finding(px4_ulog_bytes, px4_ulog_error):
+    bytes_note = f" ({px4_ulog_bytes} B downloaded)" if px4_ulog_bytes else ""
+    err_note = f": {px4_ulog_error}" if px4_ulog_error else ""
+    return {
+        "code": "px4_ulog_status_warning",
+        "severity": "WARNING",
+        "subsystem": "Flight Recording (PX4 ULog)",
+        "title": f"Log hash pending{bytes_note}",
+        "detail": (
+            f"Onboard PX4 .ulg download over MAVLink is still pending{bytes_note}{err_note}; "
+            f"SHA-256 will be stamped once the transfer completes."
+        ),
+        "recommendation": "Wait for the companion MAVLink ULog download to finish before exporting final waiver evidence.",
+    }
+
+
+# Fields a running PX4 log download moves about once a second. A change to only these updates the report
+# in place (FlightStore.sync_onboard_flight) instead of re-reading the samples and rebuilding it.
+ULOG_PROGRESS_KEYS = ("px4_ulog_bytes", "px4_ulog_download_s", "px4_ulog_rate_Bps")
+
+
 def build_report(flight_id, drone, start_t, end_t, samples, events, version=None, recording=None):
     ver = dict(version) if _has_recorded_stamp(version) else _not_recorded_version_stamp()
     if ver.get("manifest") is not None:
@@ -1492,7 +1514,7 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
             "subsystem": "Vertical Position Controller",
             "title": f"Altitude overshoot of +{alt_overshoot:.2f} m above commanded {overshoot_ref_alt:.1f} m",
             "detail": f"Commanded {overshoot_ref_alt:.1f} m above Home, reached {effective_peak_agl:.2f} m above Home.",
-            "recommendation": "Inspect MPC_Z_P / MPC_Z_VEL_P gains and takeoff ramp (MPC_TKO_SPEED)."
+            "recommendation": "Inspect MPC_Z_P / MPC_Z_VEL_P_ACC gains and takeoff ramp (MPC_TKO_SPEED)."
         })
 
     if failsafes_seen:
@@ -1645,19 +1667,7 @@ def build_report(flight_id, drone, start_t, end_t, samples, events, version=None
             "recommendation": "Do not rely on this flight's ULog hash; inspect the MAVLink log download and local .ulg file.",
         })
     if px4_ulog_status == "pending":
-        bytes_note = f" ({px4_ulog_bytes} B downloaded)" if px4_ulog_bytes else ""
-        err_note = f": {px4_ulog_error}" if px4_ulog_error else ""
-        findings.append({
-            "code": "px4_ulog_status_warning",
-            "severity": "WARNING",
-            "subsystem": "Flight Recording (PX4 ULog)",
-            "title": f"Log hash pending{bytes_note}",
-            "detail": (
-                f"Onboard PX4 .ulg download over MAVLink is still pending{bytes_note}{err_note}; "
-                f"SHA-256 will be stamped once the transfer completes."
-            ),
-            "recommendation": "Wait for the companion MAVLink ULog download to finish before exporting final waiver evidence.",
-        })
+        findings.append(_ulog_pending_finding(px4_ulog_bytes, px4_ulog_error))
     elif px4_ulog_status == "ok" and not px4_ulog_sha256:
         findings.append({
             "code": "px4_ulog_status_warning",
@@ -1965,6 +1975,10 @@ class FlightStore:
             self.dir.mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
+        self._sync_memo = {}   # needs_onboard_sync answers
+        self._report_summaries = {}   # list_reports: file name -> (stat, report without its series)
+        self._report_names = (None, [])   # list_reports: (directory stat, report paths newest first)
+        self._sample_stats_cache = {}   # _sample_stats: flight id -> (stat, (samples, max gap))
 
     def _safe_path(self, name):
         p = (self.dir / name).resolve()
@@ -1974,12 +1988,22 @@ class FlightStore:
 
     def list_reports(self, drone=None, limit=50):
         out = []
-        for p in sorted(self.dir.glob("*.report.json"), reverse=True):
+        dir_sig = self._stat_sig(self.dir)
+        if self._report_names[0] != dir_sig or dir_sig is None:   # the file list changes only by a create/rename
+            self._report_names = (dir_sig, sorted(self.dir.glob("*.report.json"), reverse=True))
+        for p in self._report_names[1]:
             try:
-                r = json.loads(p.read_text())
+                # parsed once per file version: the onboard sync's time match lists them for each flight it checks
+                sig = self._stat_sig(p)
+                hit = self._report_summaries.get(p.name)
+                if hit is None or hit[0] != sig:
+                    r = json.loads(p.read_text())
+                    hit = (sig, {k: v for k, v in r.items() if k != "series"})
+                    self._report_summaries[p.name] = hit
+                r = hit[1]
                 if drone and r.get("drone") != drone:
                     continue
-                out.append({k: v for k, v in r.items() if k != "series"})
+                out.append(dict(r))
                 if len(out) >= limit:
                     break
             except Exception:
@@ -2015,6 +2039,17 @@ class FlightStore:
                 continue
         return samples
 
+    def _sample_stats(self, flight_id):
+        """(number of samples, max_sample_gap) of the flight's `.jsonl`, parsed once per file version."""
+        p = self.get_raw_path(flight_id)
+        sig = self._stat_sig(p) if p else None
+        hit = self._sample_stats_cache.get(flight_id)
+        if hit is None or hit[0] != sig:
+            samples = self.read_samples(flight_id) if p else []
+            hit = (sig, (len(samples), self.max_sample_gap(samples)))
+            self._sample_stats_cache[flight_id] = hit
+        return hit[1]
+
     @staticmethod
     def max_sample_gap(samples):
         if len(samples) < 2:
@@ -2033,7 +2068,11 @@ class FlightStore:
         os.replace(tmp, target)
         return target
 
-    def find_matching_flight_id(self, drone, onboard_entry, preferred_id=None):
+    def find_matching_flight_id(self, drone, onboard_entry, preferred_id=None, claimed_ids=()):
+        """The local flight that `onboard_entry` belongs to: its own id, else one recorded at the same time.
+        claimed_ids: the drone's other onboard flight ids. A local flight named after one of them is that flight's, so
+        the time match skips it: two back-to-back flights (< 5 s apart) both matched one local flight, and each sync
+        stamped its own ulog digest over the other's, forever (one fleet API core busy re-writing reports)."""
         if _is_safe_id(preferred_id):
             return preferred_id
         oid = (onboard_entry or {}).get("id")
@@ -2047,6 +2086,8 @@ class FlightStore:
         if t0 is None or t1 is None:
             return None
         for rep in self.list_reports(drone=drone, limit=50):
+            if rep.get("id") in claimed_ids:
+                continue
             rt0 = _f(rep.get("start_time"))
             rt1 = _f(rep.get("end_time"))
             if rt0 is not None and rt1 is not None:
@@ -2056,7 +2097,7 @@ class FlightStore:
         suffix = f"_{drone}.jsonl"
         for jp in sorted(self.dir.glob(f"*{suffix}"), reverse=True)[:20]:
             cand_id = jp.name[: -len(".jsonl")]
-            if not _is_safe_id(cand_id):
+            if not _is_safe_id(cand_id) or cand_id in claimed_ids:
                 continue
             try:
                 with jp.open("r", encoding="utf-8") as fp:
@@ -2070,31 +2111,69 @@ class FlightStore:
                 continue
         return None
 
-    def needs_onboard_sync(self, drone, onboard_entry):
-        """Return `(needs_samples, needs_ulog_only, target_flight_id)` for one `/onboard_flights` entry."""
+    def _stat_sig(self, path):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return st.st_ino, st.st_mtime_ns, st.st_size
+
+    def needs_onboard_sync(self, drone, onboard_entry, claimed_ids=()):
+        """Return `(needs_samples, needs_ulog_only, target_flight_id)` for one `/onboard_flights` entry.
+        claimed_ids: see find_matching_flight_id.
+
+        The fleet asks this for every flight in every drone's onboard index each time an index arrives (every few
+        seconds), and the answer reads the matched report and parses its whole `.jsonl` (plus every report for a time
+        match): one CPU core for ~150 flights. So the answer is kept until the entry, the claimed ids or the files it
+        read change (_sync_sig; every report is written by a rename)."""
+        try:
+            key = (drone, json.dumps(onboard_entry, sort_keys=True, default=str), frozenset(claimed_ids))
+        except (TypeError, ValueError):
+            return self._needs_onboard_sync(drone, onboard_entry, claimed_ids)
+        memo = self._sync_memo
+        hit = memo.get(key)
+        if hit is not None:
+            sig, result = hit
+            if sig == self._sync_sig(onboard_entry.get("id"), result[2]):
+                return result
+        result = self._needs_onboard_sync(drone, onboard_entry, claimed_ids)
+        if len(memo) > 5000:   # entries that changed (e.g. ulog download progress) leave old keys behind
+            memo.clear()
+        memo[key] = (self._sync_sig(onboard_entry.get("id"), result[2]), result)
+        return result
+
+    def _sync_sig(self, oid, flight_id):
+        """The files a needs_onboard_sync answer read: the matched flight's two files, and when the onboard flight has
+        no files of its own (a time match, find_matching_flight_id), also the store's file list."""
+        files = lambda f: (self._stat_sig(self.dir / f"{f}.report.json"), self._stat_sig(self.dir / f"{f}.jsonl"))
+        own = files(oid) if _is_safe_id(oid) else (None, None)
+        sig = own if own != (None, None) else (self._stat_sig(self.dir),) + own
+        return sig + (files(flight_id) if _is_safe_id(flight_id) and flight_id != oid else ())
+
+    def _needs_onboard_sync(self, drone, onboard_entry, claimed_ids=()):
         if not isinstance(onboard_entry, dict) or not onboard_entry.get("complete"):
             return False, False, ""
         oid = onboard_entry.get("id")
         if not _is_safe_id(oid):
             return False, False, ""
-        matched_id = self.find_matching_flight_id(drone, onboard_entry)
+        matched_id = self.find_matching_flight_id(drone, onboard_entry, claimed_ids=claimed_ids)
         if matched_id is None:
             return True, False, oid
         rep = self.get_report(matched_id)
-        raw_samples = self.read_samples(matched_id)
+        n_samples, max_gap = self._sample_stats(matched_id)
         onboard_count = int(onboard_entry.get("samples_count") or 0)
-        if rep is None or (not raw_samples and onboard_count > 0):
+        if rep is None or (not n_samples and onboard_count > 0):
             return True, False, matched_id
         rec = rep.get("recording") if isinstance(rep.get("recording"), dict) else {}
         ver = rep.get("version") if isinstance(rep.get("version"), dict) else {}
         already_synced_this_id = rec.get("onboard_flight_id") == oid and (
             rec.get("onboard_backfilled")
-            or (onboard_count == 0 and len(raw_samples) == 0)
-            or len(raw_samples) >= max(1, onboard_count - 2)
+            or (onboard_count == 0 and n_samples == 0)
+            or n_samples >= max(1, onboard_count - 2)
         )
         has_deficit = not already_synced_this_id and (
-            (onboard_count > 0 and len(raw_samples) < onboard_count - 2)
-            or (not rec.get("onboard_backfilled") and self.max_sample_gap(raw_samples) > 1.5 and onboard_count > 0)
+            (onboard_count > 0 and n_samples < onboard_count - 2)
+            or (not rec.get("onboard_backfilled") and max_gap > 1.5 and onboard_count > 0)
         )
         if has_deficit:
             return True, False, matched_id
@@ -2127,6 +2206,26 @@ class FlightStore:
             return False, True, matched_id
         return False, False, matched_id
 
+    def _stamp_ulog_progress(self, target_id, rep, rec):
+        """A running PX4 log download moved on: put its progress into the report as build_report would
+        (the recording fields and the pending finding) without re-reading the samples."""
+        rep = dict(rep)
+        n = rec.get("px4_ulog_bytes")
+        rec["px4_ulog_bytes"] = int(n) if n is not None and not isinstance(n, bool) else None
+        for k in ("px4_ulog_download_s", "px4_ulog_rate_Bps"):
+            rec[k] = _f(rec.get(k)) if rec.get(k) is not None and not isinstance(rec.get(k), bool) else None
+        rep["recording"] = rec
+        new_f = _ulog_pending_finding(rec["px4_ulog_bytes"], rec.get("px4_ulog_error"))
+        findings = list(rep.get("findings") or [])
+        for i, f in enumerate(findings):
+            if isinstance(f, dict) and f.get("code") == new_f["code"]:
+                if rep.get("headline") == f.get("title"):
+                    rep["headline"] = new_f["title"]
+                findings[i] = new_f
+        rep["findings"] = findings
+        self._atomic_write_text(f"{target_id}.report.json", json.dumps(rep, indent=2) + "\n")
+        return rep
+
     def sync_onboard_flight(
         self,
         drone,
@@ -2136,16 +2235,16 @@ class FlightStore:
         events_fn=None,
         version=None,
         preferred_id=None,
+        claimed_ids=(),
     ):
-        """Merge onboard samples and/or stamp `.ulg` SHA-256 into `FlightStore`, rewriting atomically."""
+        """Merge onboard samples and/or stamp `.ulg` SHA-256 into `FlightStore`, rewriting atomically.
+        claimed_ids: see find_matching_flight_id."""
         oid = (onboard_entry or {}).get("id")
         if not _is_safe_id(oid):
             raise ValueError(f"invalid onboard flight id: {oid!r}")
-        target_id = self.find_matching_flight_id(drone, onboard_entry, preferred_id=preferred_id) or oid
+        target_id = self.find_matching_flight_id(drone, onboard_entry, preferred_id=preferred_id,
+                                                 claimed_ids=claimed_ids) or oid
         existing_rep = self.get_report(target_id)
-        existing_samples = self.read_samples(target_id)
-        if extra_cloud_samples:
-            existing_samples = list(existing_samples) + list(extra_cloud_samples)
 
         ulog_file = onboard_entry.get("px4_ulog_file")
         ulog_sha = onboard_entry.get("px4_ulog_sha256")
@@ -2215,6 +2314,12 @@ class FlightStore:
             if resumed_gap is not None:
                 rec["resumed_after_gap"] = resumed_gap
             rec.setdefault("onboard_flight_id", oid)
+            old_rec = existing_rep.get("recording") if isinstance(existing_rep.get("recording"), dict) else {}
+            changed = {k for k in set(rec) | set(old_rec) if rec.get(k) != old_rec.get(k)}
+            if (changed and changed <= set(ULOG_PROGRESS_KEYS) and ver == (existing_rep.get("version") or {})
+                    and rec.get("px4_ulog_status") == "pending"):
+                return self._stamp_ulog_progress(target_id, existing_rep, rec)
+            existing_samples = self.read_samples(target_id)
             t0 = _f(existing_rep.get("start_time"), _f(existing_samples[0].get("t"), time.time()) if existing_samples else time.time())
             t1 = _f(existing_rep.get("end_time"), _f(existing_samples[-1].get("t"), t0) if existing_samples else t0)
             evs = existing_rep.get("events") if isinstance(existing_rep.get("events"), list) else []
@@ -2222,6 +2327,9 @@ class FlightStore:
             self._atomic_write_text(f"{target_id}.report.json", json.dumps(updated_rep, indent=2) + "\n")
             return updated_rep
 
+        existing_samples = self.read_samples(target_id)
+        if extra_cloud_samples:
+            existing_samples = list(existing_samples) + list(extra_cloud_samples)
         merged, backfilled_n = merge_flight_samples(
             existing_samples,
             onboard_samples,
@@ -2340,7 +2448,7 @@ def _candidate_ulog_roots(drone=None):
         if val:
             roots.append(Path(val).expanduser())
     px4_dir_env = (os.environ.get("PX4_DIR") or "").strip()
-    px4_root = Path(px4_dir_env).expanduser() if px4_dir_env else (Path.home() / "PX4-Autopilot")
+    px4_root = Path(px4_dir_env).expanduser() if px4_dir_env else (Path.home() / "PX4-Autopilot-1.18")  # PX4 v1.18.0 SITL
     sitl_base = px4_root / "build" / "px4_sitl_default" / "rootfs"
     if isinstance(drone, str) and drone.startswith("drone") and drone[5:].isdigit():
         inst = max(0, int(drone[5:]) - 1)

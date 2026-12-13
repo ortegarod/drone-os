@@ -218,6 +218,53 @@ def test_offline_and_failures_logged(env):
     assert c.post("/api/v1/drones/drone1/fly_to_moon", headers=R).status_code == 404
 
 
+def test_offline_drone_is_never_shown_with_its_last_values_as_current(env, monkeypatch):
+    # the real fleet: drone_state stops (containers stopped) -> offline after STALE_AFTER, with its age
+    rf = fleetmod.RosFleet("unused", 0)
+    t = [1000.0]
+    monkeypatch.setattr(fleetmod.time, "monotonic", lambda: t[0])
+    rf._on_state("d", {**flying_at(3.0, 4.0, -0.1), "arming_state": "DISARMED", "gps_fix_type": "3D",
+                       "global_position_valid": True, "can_arm": True, "battery_remaining": 0.8,
+                       "critical_failures": [], "px4_data_problem": "", "px4_data_age_s": 0.2})
+    state, online, _ = rf.snapshot("d")
+    live = fleetmod.summarize("d", state, online, seen_age_s=rf.seen_age("d"))
+    assert online and live["stale"] is False and live["stale_reason"] is None
+    assert live["gps"]["fix"] == "3D" and live["health"]["can_arm"] is True and live["px4_data_age_s"] == 0.2
+    t[0] += fleetmod.STALE_AFTER + 0.5
+    state, online, _ = rf.snapshot("d")
+    v = fleetmod.summarize("d", state, online, seen_age_s=rf.seen_age("d"))
+    assert not online and v["stale"] is True and v["last_seen_s"] == 3.5
+    assert v["stale_reason"] == "no status from d's onboard node for 4 s (last values are not current)"
+    assert v["health"]["can_arm"] is None and v["health"]["failures"] == [v["stale_reason"]]
+    assert v["gps"]["fix"] == "UNKNOWN" and v["gps"]["valid"] is False and v["gps"]["satellites"] is None
+    assert v["mode"] == "UNKNOWN" and v["landed_state"] == "UNKNOWN"
+    assert v["battery"]["percent"] is None and v["battery"]["warning"] == "UNKNOWN"
+    assert v["position"]["valid"] is False
+    assert v["gps"]["lat"] == state["latitude"]   # kept only as where it was last seen
+    # through the API (REST and telemetry) and pre-flight
+    f, c = env
+    f.states["drone1"].update({"gps_fix_type": "3D", "can_arm": True})
+    f.online["drone1"] = False
+    d = c.get("/api/v1/drones/drone1", headers=R).json()
+    assert d["stale"] is True and d["health"]["can_arm"] is None and d["gps"]["fix"] == "UNKNOWN"
+    assert d["mode"] == "UNKNOWN"
+    assert next(x for x in c.get("/api/v1/drones", headers=R).json() if x["name"] == "drone1")["stale"] is True
+    with c.websocket_connect("/api/v1/telemetry?token=tr") as ws:
+        tele = next(x for x in ws.receive_json()["drones"] if x["name"] == "drone1")
+    assert tele["stale"] is True and tele["health"]["can_arm"] is None and tele["gps"]["fix"] == "UNKNOWN"
+
+
+def test_px4_data_stale_on_a_running_drone_is_shown_with_drone_cores_reason():
+    problem = "PX4 data stale: vehicle_status 2.4 s old (uXRCE-DDS link to PX4 down?)"
+    v = fleetmod.summarize("d", {"nav_state": "UNKNOWN", "can_arm": False, "gps_fix_type": "NONE",
+                                 "critical_failures": [problem], "px4_data_problem": problem,
+                                 "px4_data_age_s": 2.43}, True, seen_age_s=0.1)
+    assert v["online"] and v["stale"] is True and v["stale_reason"] == problem and v["px4_data_age_s"] == 2.4
+    assert v["health"]["can_arm"] is False and problem in v["health"]["failures"]
+    # an older drone_core without the field: no claim either way
+    assert fleetmod.summarize("d", {"can_arm": True}, True)["stale"] is False
+
+
 def test_validation(env):
     f, c = env
     assert c.post("/api/v1/drones/drone1/takeoff", json={"altitude": 500}, headers=R).status_code == 422
@@ -1945,7 +1992,7 @@ def test_live_flight_snapshots_takeoff_manifest_and_rally_points_into_bundle(tmp
     rf._caps = {
         "drone1": {
             "modes": [],
-            "px4_firmware_version": "1.15.4",
+            "px4_firmware_version": "1.18.0",
             "px4_git_sha": "99c40407ff",
             "drone_core_git_sha": "3e9825784c02",
             "px4_params": {
@@ -1954,10 +2001,10 @@ def test_live_flight_snapshots_takeoff_manifest_and_rally_points_into_bundle(tmp
                 "GF_MAX_VER_DIST": 50.0, "RTL_TYPE": 0, "RTL_RETURN_ALT": 30.0,
                 "RTL_MIN_DIST": 10.0, "RTL_CONE_ANG": 45,
                 "EKF2_HGT_REF": 1, "EKF2_BARO_CTRL": 1, "EKF2_BARO_NOISE": 3.5,
-                "EKF2_NOAID_TOUT": 5000000, "COM_ARM_WO_GPS": 0, "COM_POSCTL_NAVL": 1,
-                "COM_POS_FS_EPH": 5.0, "COM_POS_FS_DELAY": 1, "MPC_LAND_SPEED": 0.7,
+                "EKF2_NOAID_TOUT": 5000000, "COM_ARM_WO_GPS": 0, "COM_DLL_EXCEPT": 0,
+                "COM_POS_FS_EPH": 5.0, "MPC_LAND_SPEED": 0.7,
                 "MPC_XY_VEL_MAX": 8.0, "MPC_ACC_HOR": 3.0, "MPC_JERK_AUTO": 4.0,
-                "MPC_Z_VEL_MAX_UP": 3.0, "MPC_ACC_DOWN_MAX": 3.0, "GF_PREDICT": 0,
+                "MPC_Z_VEL_MAX_UP": 3.0, "MPC_ACC_DOWN_MAX": 3.0,
                 "NAV_TRAFF_AVOID": 1, "NAV_TRAFF_A_HOR": 610, "NAV_TRAFF_A_VER": 76,
                 "NAV_TRAFF_COLL_T": 45, "SENS_BARO_QNH": 1013.25,
                 "UXRCE_DDS_PTCFG": 1, "CBRK_USB_CHK": 0,

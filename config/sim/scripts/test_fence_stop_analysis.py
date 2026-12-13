@@ -330,6 +330,31 @@ def test_loader_extracts_arrays_and_detects_non_geofence_failsafe():
     assert "gcs_connection_lost" in dirty_loaded["other_failsafes"]
 
 
+def test_loader_drops_invalid_global_positions_px4_v1_18():
+    # PX4 v1.18 also logs vehicle_global_position while invalid (lat_lon_valid / alt_valid false); such rows are
+    # not positions and must not reach the crossing analysis.
+    reader = _make_fake_ulog()
+    for ds in reader.data_list:
+        if ds.name == "vehicle_global_position":
+            ds.data["timestamp"] = [500_000] + ds.data["timestamp"]
+            ds.data["lat"] = [_latlon_from_ne(500.0, 0.0)[0]] + ds.data["lat"]
+            ds.data["lon"] = [0.0] + ds.data["lon"]
+            ds.data["alt"] = [999.0] + ds.data["alt"]
+            ds.data["lat_lon_valid"] = [0, 1, 1, 1]
+            ds.data["alt_valid"] = [0, 1, 1, 1]
+    loaded = fsa.load_ulog(reader)
+    assert loaded["gp_t"][0] == pytest.approx(1.0)
+    assert max(loaded["gp_alt_agl"]) == pytest.approx(30.0)
+    square = _poly_latlon([(-100.0, -100.0), (100.0, -100.0), (100.0, 100.0), (-100.0, 100.0)])
+    assert fsa.analyze_horizontal(loaded, px4_fence_latlon=square, property_latlon=square)["t_cross"] == pytest.approx(2.0)
+
+    for ds in reader.data_list:
+        if ds.name == "vehicle_global_position":
+            ds.data["lat_lon_valid"] = [0, 0, 0, 0]
+    with pytest.raises(ValueError, match="no valid vehicle_global_position"):
+        fsa.load_ulog(reader)
+
+
 def test_loader_uses_time_matched_home_alt_ignoring_post_disarm_update():
     reader = _make_fake_ulog()
     # Replace global alt & add home_position that shifts +1.5 m after disarm (t = 5.0 s)

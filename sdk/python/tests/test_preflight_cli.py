@@ -16,11 +16,11 @@ class FakeClient:
         if path.endswith("/preflight"):
             return {"drone": "drone1", "ready": self.ready, "bvlos_mode": True, "failing": [] if self.ready else ["px4_params"],
                     "manifest": {"release": "frozen-abc1234", "hash": "0123456789ab"},
-                    "checks": [{"id": "software", "ok": True, "detail": "PX4 1.15.4"},
+                    "checks": [{"id": "software", "ok": True, "detail": "PX4 1.18.0"},
                                {"id": "px4_params", "ok": self.ready, "detail": "17 pinned" if self.ready else "drifted: NAV_DLL_ACT=0 (needs 2)"}]}
         if path == "/api/v1/bvlos" and method == "GET":
             return {"enabled": False, "by": None, "updated": None, "frozen": False, "attested": [],
-                    "manifest": {"release": "bvlos-dev", "hash": "aa", "px4_firmware_version": "1.15.4", "px4_params": {"A": 1}}}
+                    "manifest": {"release": "bvlos-dev", "hash": "aa", "px4_firmware_version": "1.18.0", "px4_params": {"A": 1}}}
         return {"ok": True, "method": method, "path": path, "body": body}
 
 

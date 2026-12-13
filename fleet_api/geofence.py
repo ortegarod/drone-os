@@ -10,14 +10,15 @@ enforces is the flight geography inside it (boundary inset by `horizontal_m`, ex
 `horizontal_m`, ceiling lowered by `vertical_m`), computed deterministically from the active release
 manifest. Everything DroneOS plans is checked against the flight geography.
 
-PX4 v1.15.4 references:
-  - Fence polygons & ceiling: `src/modules/mavlink/mavlink_mission.cpp:940-969, 1174-1200, 1498-1501`,
-    `src/modules/dataman/dataman.h:85` (`DM_KEY_FENCE_POINTS_MAX = 64`), `GF_MAX_VER_DIST`, `GF_ACTION = 3`.
-  - Hold braking-stop point: `src/modules/navigator/navigator_main.cpp:1476-1490`,
-    `src/lib/mathlib/math/TrajMath.hpp:107-111` (`HOLD_STOP_DELAY_S = 0.6`).
+PX4 v1.18.0 references:
+  - Fence polygons & ceiling: `src/modules/mavlink/mavlink_mission.cpp:1254-1282, 1622-1626`,
+    `src/modules/dataman/dataman.h:73` (`DM_KEY_FENCE_POINTS_MAX = 64`), `GF_MAX_VER_DIST`, `GF_ACTION = 3`.
+  - Hold braking-stop point: `Navigator::preproject_stop_point`, `src/modules/navigator/navigator_main.cpp:1619-1633`,
+    `src/lib/mathlib/math/TrajMath.hpp:107-111` (`HOLD_STOP_DELAY_S = 0.6`). (GF_PREDICT, the experimental
+    pre-breach trigger, was removed in v1.18; the fence acts after the crossing.)
   - Rally points (`MAV_MISSION_TYPE_RALLY`, `MAV_CMD_NAV_RALLY_POINT = 5100`, `frame = 3`):
-    `src/modules/mavlink/mavlink_mission.cpp:972-975, 1204-1208, 1510-1521`, `dataman.h:83`
-    (`DM_KEY_SAFE_POINTS_MAX = 32`), `src/modules/navigator/rtl.cpp:54-55, 452-550` (`alt_m` is ground
+    `src/modules/mavlink/mavlink_mission.cpp:1284-1288, 1634-1636`, `dataman.h:71`
+    (`DM_KEY_SAFE_POINTS_MAX = 32`), `src/modules/navigator/rtl.cpp:54, 422-475, 565-590, 601-640` (`alt_m` is ground
     elevation relative to Home; return climb ceiling is `rtl_position.alt + RTL_RETURN_ALT`).
 """
 
@@ -38,7 +39,7 @@ PAD_RADIUS_M = 10.0          # vertical pad cylinder around Home & Rally Points;
 RTL_CEILING_MARGIN_M = 5.0   # headroom below flight-area ceiling so PX4's strict fence never trips on RTL climb
 MAX_FENCE_ITEMS = 64         # PX4 dataman DM_KEY_FENCE_POINTS_MAX
 MAX_RALLY_POINTS = 32        # PX4 dataman DM_KEY_SAFE_POINTS_MAX
-HOLD_STOP_DELAY_S = 0.6      # PX4 navigator braking-stop delay (navigator_main.cpp:1476-1490, TrajMath.hpp:107-111)
+HOLD_STOP_DELAY_S = 0.6      # PX4 navigator braking-stop delay (navigator_main.cpp:1619-1633, TrajMath.hpp:107-111)
 G = 9.80665                  # standard gravity (m/s^2) for SORA multirotor kinetic-energy altitude term V0^2/(2g)
 EXCL_CORNER_SEGMENTS = 4     # quarter-circle segments (<= 8 per corner; chord-safe via 1/cos(pi/(4*N)))
 _QUANT_PAD_M = 0.05          # keeps rounded 7-decimal lat/lon vertices strictly >= whole-metre margin

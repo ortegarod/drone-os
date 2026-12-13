@@ -146,7 +146,7 @@ const DEFAULT_PX4_PARAMS: Record<string, number> = {
   GF_MAX_HOR_DIST: 150,
   GF_MAX_VER_DIST: 120,
   COM_FLT_TIME_MAX: -1,
-  COM_FLTT_LOW_ACT: 3,
+  COM_DLL_EXCEPT: 0,
   COM_DISARM_LAND: 2,
   MPC_XY_CRUISE: 5,
   NAV_TRAFF_AVOID: 1,
@@ -167,14 +167,20 @@ const LOW_BAT_ACTIONS: Record<number, [string, string]> = {
   1: ['Return', 'Return at critical'],
   2: ['Land', 'Land at critical'],
   3: ['Return', 'Return at critical, land at emergency'],
+  5: ['Return', 'Return at critical, land at emergency'],
 };
-const FLTT_LOW_ACTIONS: Record<number, string> = { 0: 'None', 1: 'Warning', 3: 'Return' };
+// COM_LOW_BAT_ACT values that return on a low remaining flight time (PX4 v1.18; others only warn)
+const LOW_BAT_REMAINING_TIME: Record<number, string> = { 3: 'Return' };
+// COM_RCL_EXCEPT / COM_DLL_EXCEPT bits (PX4 v1.18)
+const LINK_EXCEPT_BITS = [[1, 'Mission'], [2, 'Auto modes'], [4, 'Offboard'], [8, 'External modes'], [16, 'Altitude Cruise']] as const;
+const exceptModes = (mask: number | null) =>
+  LINK_EXCEPT_BITS.filter(([bit]) => mask != null && (mask & bit) !== 0).map(([, m]) => m);
 const FAILSAFE_PARAMS: Record<string, string[]> = {
-  link_loss: ['NAV_DLL_ACT', 'COM_DL_LOSS_T', 'COM_FAIL_ACT_T'],
+  link_loss: ['NAV_DLL_ACT', 'COM_DL_LOSS_T', 'COM_FAIL_ACT_T', 'COM_DLL_EXCEPT'],
   rc_loss: ['COM_RC_IN_MODE', 'NAV_RCL_ACT', 'COM_RCL_EXCEPT', 'COM_FAIL_ACT_T'],
   low_battery: ['COM_LOW_BAT_ACT', 'BAT_LOW_THR', 'BAT_CRIT_THR', 'BAT_EMERGEN_THR'],
   geofence: ['GF_ACTION', 'GF_MAX_HOR_DIST', 'GF_MAX_VER_DIST', 'COM_FAIL_ACT_T'],
-  flight_time: ['COM_FLT_TIME_MAX', 'COM_FLTT_LOW_ACT'],
+  flight_time: ['COM_FLT_TIME_MAX', 'COM_LOW_BAT_ACT'],
 };
 
 const g = (v: number) => String(Number(v.toPrecision(6)));
@@ -211,10 +217,12 @@ export function px4FailsafesFor(p: Px4Params): Px4Failsafe[] {
     const a = NAV_LOSS_ACTIONS[act];
     const lossT = val('COM_DL_LOSS_T');
     const failT = val('COM_FAIL_ACT_T');
-    const text =
+    let text =
       lossT != null && failT != null
         ? `No GCS heartbeat for ${g(lossT)} s (COM_DL_LOSS_T)${actionSteps(a, `NAV_DLL_ACT=${g(act)}`, failT)}; not while landing`
         : '';
+    const dllModes = exceptModes(val('COM_DLL_EXCEPT'));
+    if (text && dllModes.length) text += `; not in ${dllModes.join(', ')} (COM_DLL_EXCEPT=${g(val('COM_DLL_EXCEPT')!)})`;
     add('link_loss', a, text, ['COM_DL_LOSS_T', ...(['Hold', 'Terminate', 'Disarm'].includes(a) ? [] : ['COM_FAIL_ACT_T'])]);
   }
 
@@ -224,7 +232,9 @@ export function px4FailsafesFor(p: Px4Params): Px4Failsafe[] {
   if (mode == null) add('rc_loss', null, '', ['COM_RC_IN_MODE', ...(act == null ? ['NAV_RCL_ACT'] : [])]);
   else if (mode === 4) add('rc_loss', 'None', 'No RC configured (COM_RC_IN_MODE=4)', []);
   else if (act == null) add('rc_loss', null, '', ['NAV_RCL_ACT']);
-  else if (act === 0 || !(act in NAV_LOSS_ACTIONS)) {
+  else if (act === 7) {
+    add('rc_loss', 'Hold', `RC signal lost in a manual mode (COM_RC_IN_MODE=${g(mode)}) → switch to Hold, no failsafe (NAV_RCL_ACT=7)`, []);
+  } else if (act === 0 || !(act in NAV_LOSS_ACTIONS)) {
     add('rc_loss', 'None', `Disabled: PX4 does nothing on RC loss (NAV_RCL_ACT=${g(act)})`, []);
   } else {
     const a = NAV_LOSS_ACTIONS[act];
@@ -233,9 +243,7 @@ export function px4FailsafesFor(p: Px4Params): Px4Failsafe[] {
     if (failT != null) {
       text = `RC signal lost (COM_RC_IN_MODE=${g(mode)})${actionSteps(a, `NAV_RCL_ACT=${g(act)}`, failT)}`;
       const exc = val('COM_RCL_EXCEPT');
-      const modes = ([[1, 'Mission'], [2, 'Hold'], [4, 'Offboard']] as const)
-        .filter(([bit]) => exc != null && (exc & bit) !== 0)
-        .map(([, m]) => m);
+      const modes = exceptModes(exc);
       if (modes.length) text += `; not in ${modes.join(', ')} (COM_RCL_EXCEPT=${g(exc!)})`;
     }
     add('rc_loss', a, text, ['Hold', 'Terminate', 'Disarm'].includes(a) ? [] : ['COM_FAIL_ACT_T']);
@@ -280,8 +288,9 @@ export function px4FailsafesFor(p: Px4Params): Px4Failsafe[] {
 
   // Flight time
   const tmax = val('COM_FLT_TIME_MAX');
-  const low = val('COM_FLTT_LOW_ACT');
-  if (tmax == null || low == null) add('flight_time', null, '', ['COM_FLT_TIME_MAX', 'COM_FLTT_LOW_ACT']);
+  const low = val('COM_LOW_BAT_ACT');
+  if (tmax == null || low == null)
+    add('flight_time', null, '', ['COM_FLT_TIME_MAX', 'COM_LOW_BAT_ACT'].filter(n => val(n) == null));
   else {
     const head =
       tmax > 0
@@ -290,7 +299,7 @@ export function px4FailsafesFor(p: Px4Params): Px4Failsafe[] {
     add(
       'flight_time',
       tmax > 0 ? 'Return' : 'None',
-      `${head}; remaining flight time low → ${FLTT_LOW_ACTIONS[low] ?? 'None'} (COM_FLTT_LOW_ACT=${g(low)})`,
+      `${head}; remaining flight time low → ${LOW_BAT_REMAINING_TIME[low] ?? 'Warning'} (COM_LOW_BAT_ACT=${g(low)})`,
       []
     );
   }
@@ -372,7 +381,7 @@ function makeCannedDrone(
       drone_core_build: 'mock-sha-1e42acf',
       ...({
         drone_core_git_sha: '1e42acf12345',
-        px4_firmware_version: 'v1.15.4',
+        px4_firmware_version: '1.18.0',
         onboard_logger_ok: true,
         remote_id: { status_ok: true, com_arm_odid: 1 },
         px4_params: { ...px4Params },

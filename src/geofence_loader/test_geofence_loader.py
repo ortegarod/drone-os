@@ -306,7 +306,8 @@ def test_px4_link_wire_protocol_rally_and_int32_params():
 
         def mission_request_int_send(self, sysid, comp, seq, mission_type):
             _s, frame, cmd, x, y, z, mt = self.p.rx[seq]
-            # Mirror PX4 format_mavlink_mission_item (:1723-1725): frame=3 stored on upload returns as frame=6 in _int_mode
+            # Mirror PX4 format_mavlink_mission_item (v1.18 mavlink_mission.cpp:1898-1904): frame=3 stored on upload
+            # returns as frame=6 in _int_mode
             dl_frame = M.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT if frame == M.MAV_FRAME_GLOBAL_RELATIVE_ALT else frame
             self.p.q.append(_Msg("MISSION_ITEM_INT", seq=seq, frame=dl_frame, command=cmd, x=x, y=y, z=z, mission_type=mt))
 
@@ -414,7 +415,7 @@ def test_mavlink_hub_multiplexes_static_and_dynamic_peers_without_contention():
 
 
 def test_px4_navigator_rejection_is_reported_not_verified(monkeypatch, tmp_path):
-    # PX4 v1.15.4 keeps the upload in dataman (read-back matches) but navigator/geofence.cpp:281-288 drops a polygon
+    # PX4 keeps the upload in dataman (read-back matches) but navigator/geofence.cpp:309-320 (v1.18) drops a polygon
     # that misses Home / the flying vehicle and only says so in STATUSTEXT.
     monkeypatch.setenv("DRONEOS_STATE_DIR", str(tmp_path))
     link = _FakePx4Link()
@@ -447,6 +448,15 @@ def test_fence_rejection_waits_from_call_and_ignores_stale_texts(monkeypatch):
     link.texts = [(99.0, "Geofence invalid, doesn't contain Home position")]
     clock[0] = 102.0
     assert link.fence_rejection(100.0, wait=1.0) is None   # stale text before since is never blamed
+
+
+def test_fence_rejection_reports_px4_v1_18_fence_load_failure(monkeypatch):
+    # PX4 v1.18 clears the whole fence when it can't read it back from dataman (navigator/geofence.cpp:226-231)
+    link = gl.Px4Link("udpin:127.0.0.1:1", 1, _FakeLog())
+    monkeypatch.setattr(gl.time, "monotonic", lambda: 100.0)
+    link.texts = [(100.5, "Geofence load failed, fence is not active")]
+    link._recv = lambda types, timeout: None
+    assert link.fence_rejection(100.0, wait=0.0) == "Geofence load failed, fence is not active"
 
 
 def test_home_violations_match_px4_polygon_drop():

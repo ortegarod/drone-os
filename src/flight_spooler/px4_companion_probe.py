@@ -4,15 +4,19 @@
 Feeds drone_core's /<drone>/capabilities through /<drone>/px4_companion_status (std_msgs/String JSON,
 RELIABLE + TRANSIENT_LOCAL) and, optionally, <state_dir>/px4_companion_<drone>.json.
 
-PX4 v1.15.4 references:
-  - AUTOPILOT_VERSION (#148) on MAV_CMD_REQUEST_MESSAGE: src/modules/mavlink/mavlink_main.cpp:1078-1087.
-    flight_sw_version = px4_firmware_version() -> major/minor/patch in bytes 3/2/1, type in byte 0.
-    flight_custom_version = little-endian px4_firmware_version_binary() (git hash); the low 3 bytes may
-    carry the vendor version. Reversed bytes = git hash prefix.
-  - PARAM_VALUE int32 params are encoded bytewise in the float field (MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_BYTEWISE,
-    mavlink_parameters.cpp:481-488).
-  - SDLOG_MODE (logger/params.c:56-68): -1 disables the PX4 logger.
-  - OPEN_DRONE_ID_ARM_STATUS (#12915) is not emitted by PX4 v1.15.4 itself; used if a Remote ID module sends it.
+PX4 v1.18.0 references (paths under src/ of the v1.18.0 tree):
+  - AUTOPILOT_VERSION (#148) on MAV_CMD_REQUEST_MESSAGE: modules/mavlink/mavlink_main.cpp:1304-1347.
+    flight_sw_version = px4_firmware_version() -> major/minor/patch in bytes 3/2/1, type in byte 0 (:1338).
+    flight_custom_version = little-endian px4_firmware_version_binary() (git hash); the low 3 bytes
+    carry the vendor version (:1342-1347). Reversed bytes = git hash prefix.
+  - PARAM_VALUE int32 params are copied bytewise into the float field (MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_BYTEWISE,
+    modules/mavlink/mavlink_parameters.cpp:609-616).
+  - Logger: v1.18 has no SDLOG_MODE=-1 any more (modules/logger/module.yaml:16-31); the logger is started unless
+    SDLOG_BACKEND = 0 (module.yaml:32-44; ROMFS/px4fmu_common/init.d/rc.logging:37-58), and a stored SDLOG_MODE=-1
+    is migrated to SDLOG_BACKEND=0 (lib/parameters/param_translation.cpp:154-165). SD-card logging is
+    SDLOG_BACKEND bit 0, which the ULog download needs.
+  - OPEN_DRONE_ID_ARM_STATUS (#12915) is streamed at 1 Hz in Onboard mode (mavlink_main.cpp:1790) but PX4 only
+    relays one that a DroneCAN Remote ID module publishes (drivers/uavcan/remoteid.cpp:370-376); used when present.
 
 Connects to the local mavlink_hub as an ad-hoc udpout client (the hub --listen port registers it as a dynamic
 peer). Never sends HEARTBEAT, so it cannot mask GCS datalink loss (NAV_DLL_ACT) or offboard loss.
@@ -25,27 +29,31 @@ import struct
 import threading
 import time
 
-# Wire contract: 47 safety-critical params (covers every key pinned in config/bvlos_release.json, plus the
-# values drone_core, fleet_api and the Command Center use instead of their own constants).
+# Wire contract: 44 safety-critical params (covers every key pinned in config/bvlos_release.json, plus the
+# values drone_core, fleet_api and the Command Center use instead of their own constants). PX4 v1.18 removed
+# GF_PREDICT, COM_POSCTL_NAVL, COM_POS_FS_DELAY and COM_FLTT_LOW_ACT (a removed param is never answered).
 CONTRACT_PARAMS = (
     "NAV_DLL_ACT", "COM_DL_LOSS_T", "COM_FAIL_ACT_T", "COM_OBL_RC_ACT", "COM_LOW_BAT_ACT",
-    "GF_ACTION", "GF_MAX_HOR_DIST", "GF_MAX_VER_DIST", "GF_PREDICT", "RTL_TYPE", "RTL_RETURN_ALT",
+    "GF_ACTION", "GF_MAX_HOR_DIST", "GF_MAX_VER_DIST", "RTL_TYPE", "RTL_RETURN_ALT",
     "RTL_MIN_DIST", "RTL_CONE_ANG", "RTL_DESCEND_ALT", "RTL_LAND_DELAY",
     "EKF2_HGT_REF", "EKF2_BARO_CTRL", "EKF2_BARO_NOISE", "EKF2_NOAID_TOUT",
-    "COM_ARM_WO_GPS", "COM_POSCTL_NAVL", "COM_POS_FS_EPH", "COM_POS_FS_DELAY", "MPC_LAND_SPEED",
+    "COM_ARM_WO_GPS", "COM_POS_FS_EPH", "MPC_LAND_SPEED",
     "MPC_XY_VEL_MAX", "MPC_ACC_HOR", "MPC_JERK_AUTO", "MPC_Z_VEL_MAX_UP", "MPC_ACC_DOWN_MAX",
     "NAV_TRAFF_AVOID", "NAV_TRAFF_A_HOR", "NAV_TRAFF_A_VER", "NAV_TRAFF_COLL_T", "SENS_BARO_QNH", "COM_ARM_ODID",
-    # RC loss (commander_params.c:181, :668) and the auto-disarm delay after landing (:209)
+    # data link loss exceptions (v1.18 commander_params.yaml:454): modes in which NAV_DLL_ACT is not applied
+    "COM_DLL_EXCEPT",
+    # RC loss (commander_params.yaml:62, :416, :437) and the auto-disarm delay after landing (:92)
     "COM_RC_IN_MODE", "NAV_RCL_ACT", "COM_RCL_EXCEPT", "COM_DISARM_LAND",
-    # battery_status.warning thresholds (battery_params_common.c:55, :71, :87)
+    # battery_status.warning thresholds (lib/battery/module.yaml:146, :160, :175)
     "BAT_LOW_THR", "BAT_CRIT_THR", "BAT_EMERGEN_THR",
-    # flight time limit (commander_params.c:923, :1046) and auto-mode cruise speed (multicopter_autonomous_params.c:46)
-    "COM_FLT_TIME_MAX", "COM_FLTT_LOW_ACT", "MPC_XY_CRUISE",
+    # flight time limit (commander_params.yaml:642) and auto-mode cruise speed (multicopter_autonomous_params.yaml:49).
+    # The remaining-flight-time Return is COM_LOW_BAT_ACT=3 on v1.18 (commander_params.yaml:156-171).
+    "COM_FLT_TIME_MAX", "MPC_XY_CRUISE",
     # companion DDS participant scope (uxrce_dds_client) and the USB-attached arming check (circuit breaker)
     "UXRCE_DDS_PTCFG", "CBRK_USB_CHK",
 )
-# Read for health only (not published in px4_params).
-HEALTH_PARAMS = ("SDLOG_MODE",)
+# Read for health only (not published in px4_params). SDLOG_MODE is still reported (px4_sdlog_mode) for drone_core.
+HEALTH_PARAMS = ("SDLOG_MODE", "SDLOG_BACKEND")
 WATCHED_TYPES = ["HEARTBEAT", "AUTOPILOT_VERSION", "PARAM_VALUE", "OPEN_DRONE_ID_ARM_STATUS"]
 
 MAVLINK_MSG_ID_AUTOPILOT_VERSION = 148
@@ -221,6 +229,7 @@ class CompanionState:
         writable = dir_writable(self.spool_dir)
         stale = self.link_stale()
         sdlog = None if stale else self.health_params.get("SDLOG_MODE")
+        backend = None if stale else self.health_params.get("SDLOG_BACKEND")
 
         if not writable:
             logger_ok = False
@@ -231,12 +240,12 @@ class CompanionState:
         elif stale:
             logger_ok = False
             logger_reason = "no PX4 data received" if self.last_rx_mono is None else "PX4 link stale"
-        elif sdlog is None:
+        elif backend is None:
             logger_ok = False
-            logger_reason = "PX4 SDLOG_MODE unknown"
-        elif int(sdlog) < 0:
+            logger_reason = "PX4 SDLOG_BACKEND unknown"
+        elif not int(backend) & 1:
             logger_ok = False
-            logger_reason = f"PX4 logger disabled (SDLOG_MODE={int(sdlog)})"
+            logger_reason = f"PX4 SD card logging disabled (SDLOG_BACKEND={int(backend)})"
         else:
             logger_ok = True
             logger_reason = ""
@@ -250,6 +259,7 @@ class CompanionState:
             "onboard_logger_reason": logger_reason,
             "onboard_disk_free_mb": disk,
             "px4_sdlog_mode": sdlog,
+            "px4_sdlog_backend": backend,
             "com_arm_odid": None if stale or "COM_ARM_ODID" not in self.params else int(self.params["COM_ARM_ODID"]),
             "px4_params": (
                 None

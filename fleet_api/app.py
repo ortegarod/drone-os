@@ -584,7 +584,8 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
         """Log once when PX4 moves Home while the drone flies (COM_HOME_IN_AIR, DO_SET_HOME): heights and N/E
         from Home follow it from then on. A change = a new update_count with Home somewhere else (the count
         alone restarts with the MAVLink Home source). PX4 itself sets Home at arming and at takeoff detection
-        (Commander.cpp:616, 2103), so changes within HOME_SETTLE_S of either are not reported."""
+        (PX4 v1.18 Commander.cpp:728-735 when landed and not mid-mission, :2325-2335), so changes within
+        HOME_SETTLE_S of either are not reported."""
         now = time.monotonic() if now is None else now
         home = fleetmod.home_of_state(state)
         armed = state.get("arming_state") == "ARMED"
@@ -671,8 +672,10 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
         state, online, _ = snap
         caps = getattr(fleet, "capabilities", None)
         cap = caps(name) if caps else None
+        seen_age = getattr(fleet, "seen_age", None)
         view = fleetmod.summarize(name, state, online, control.holder(name),
-                                  px4_params=cap.get("px4_params") if isinstance(cap, dict) else None)
+                                  px4_params=cap.get("px4_params") if isinstance(cap, dict) else None,
+                                  seen_age_s=seen_age(name) if seen_age else None)
         view["capabilities"] = cap
         dets = getattr(fleet, "detections", None)
         # object detector, if one runs for this drone; objects get a ground position when the camera geometry is known
@@ -774,8 +777,8 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
 
     @app.put("/api/v1/geofence")
     def put_geofence(body: dict = Body(...), op: str = Depends(admin)):
-        # PX4 v1.15.4 silently drops a polygon that doesn't contain Home (or, in flight, the drone) and then
-        # enforces no polygon at all (navigator/geofence.cpp _updateFence). So: change fences on the ground only,
+        # PX4 (v1.18 navigator/geofence.cpp:309-320, 334-371) silently drops a polygon that doesn't contain Home (or,
+        # in flight, the drone) and then enforces no polygon at all. So: change fences on the ground only,
         # and never with a drone's Home outside the flight area or inside a grown exclusion.
         try:
             inc_preview = geomod._poly((body or {}).get("inclusion") if isinstance(body, dict) else None, "inclusion")
@@ -1358,7 +1361,7 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
         return {"drone": name, "command": command, "ok": True, "message": message}
 
     gps_alerted = {}   # drone -> the GPS problems last announced (empty = healthy)
-    GPS_FAILSAFES = ("global_position_invalid", "local_position_invalid", "local_position_accuracy_low")
+    GPS_FAILSAFES = ("global_position_invalid", "local_position_invalid", "position_accuracy_low", "gnss_lost")
 
     def gps_problems(s):
         p = []
@@ -1423,6 +1426,8 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
                     now_p.append(m.get("problem") or f"{m.get('name')} not in force in PX4")
             if isinstance(lz, dict) and lz.get("registered") is False:
                 now_p.append(lz.get("registration_problem") or "LZ_CHECK mode not in force in PX4")
+            if isinstance(lz, dict) and lz.get("daa_check_registered") is False:
+                now_p.append(lz.get("daa_check_problem") or "DAA_LANDING DAA arming check not in force in PX4")
             now_p += [p for p in caps.get("onboard_nodes_lost") or [] if p not in now_p]
             now_p = now_p if armed else []
             prev = onboard_alerted.get(name, [])

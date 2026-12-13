@@ -1,22 +1,46 @@
 #include "drone_core/drone_state.hpp"
+#include "drone_core/utils/px4_topic.hpp"
+#include <cstring>
 #include <chrono> // For chrono_literals
 #include <cmath>  // For std::abs, std::sqrt, M_PI
 #include <algorithm>
 
 using namespace std::chrono_literals;
+using drone_core::px4_topic;
 
 // Max PX4 position error estimate (1 sigma, meters) for global position to count as valid
 static constexpr float HORIZONTAL_ACCURACY_THRESHOLD = 5.0f;
 static constexpr float VERTICAL_ACCURACY_THRESHOLD = 10.0f;
 
-// Worse of battery_status.warning (string) and failsafe_flags.battery_warning (BatteryStatus levels 0-3)
-static std::string worst_battery_warning(const std::string& current, uint8_t flags_level) {
-    static const char* names[] = {"NONE", "LOW", "CRITICAL", "EMERGENCY"};
+// Battery warning names by severity. BatteryStatus.msg (PX4 v1.18 msg/versioned/BatteryStatus.msg:45-51):
+// WARNING_NONE=0 .. WARNING_EMERGENCY=3, WARNING_FAILED=4, STATE_UNHEALTHY=6, STATE_CHARGING=7 (no warning: PX4's
+// low-battery check only fires for 1-3, batteryCheck.cpp:207-213).
+static const char* const kBatteryWarningNames[] = {"NONE", "LOW", "CRITICAL", "EMERGENCY", "UNHEALTHY", "FAILED"};
+static constexpr int kBatteryUnhealthyRank = 4;
+
+static int battery_level_rank(uint8_t level) {
+    using px4_msgs::msg::BatteryStatus;
+    switch (level) {
+        case BatteryStatus::WARNING_NONE:
+        case BatteryStatus::STATE_CHARGING: return 0;
+        case BatteryStatus::WARNING_LOW: return 1;
+        case BatteryStatus::WARNING_CRITICAL: return 2;
+        case BatteryStatus::WARNING_EMERGENCY: return 3;
+        case BatteryStatus::STATE_UNHEALTHY: return kBatteryUnhealthyRank;
+        case BatteryStatus::WARNING_FAILED: return 5;
+        default: return -1;
+    }
+}
+
+// Worse of battery_status.warning (string) and failsafe_flags.{battery_warning, battery_unhealthy}. PX4 sets
+// battery_unhealthy for a battery fault, a FAILED warning, a missing or stale battery (batteryCheck.cpp:254-261).
+static std::string worst_battery_warning(const std::string& current, uint8_t flags_level, bool flags_unhealthy) {
     int cur = -1;
-    for (int i = 0; i < 4; ++i) if (current == names[i]) cur = i;
-    const int lvl = flags_level <= 3 ? flags_level : -1;
+    for (int i = 0; i < 6; ++i) if (current == kBatteryWarningNames[i]) cur = i;
+    int lvl = battery_level_rank(flags_level);
+    if (flags_unhealthy) lvl = std::max(lvl, kBatteryUnhealthyRank);
     const int worst = std::max(cur, lvl);
-    return worst < 0 ? current : names[worst];
+    return worst < 0 ? current : kBatteryWarningNames[worst];
 }
 
 DroneState::DroneState(rclcpp::Node* node, const std::string& ns, const std::string& name)
@@ -32,21 +56,21 @@ DroneState::DroneState(rclcpp::Node* node, const std::string& ns, const std::str
     current_arming_state_.store(ArmingState::UNKNOWN, relaxed);
 
     // Initialize Subscriptions
-    std::string status_topic = ns_ + "out/vehicle_status";
+    std::string status_topic = px4_topic<px4_msgs::msg::VehicleStatus>(ns_, "out/vehicle_status");
     status_sub_ = node_->create_subscription<px4_msgs::msg::VehicleStatus>(
         status_topic,
         rclcpp::QoS(1).best_effort(),
         [this](const px4_msgs::msg::VehicleStatus::SharedPtr msg) { this->vehicle_status_callback(msg); });
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %s", name_.c_str(), status_topic.c_str());
 
-    std::string global_pos_topic = ns_ + "out/vehicle_global_position";
+    std::string global_pos_topic = px4_topic<px4_msgs::msg::VehicleGlobalPosition>(ns_, "out/vehicle_global_position");
     global_pos_sub_ = node_->create_subscription<px4_msgs::msg::VehicleGlobalPosition>(
         global_pos_topic,
         rclcpp::QoS(1).best_effort(),
         [this](const px4_msgs::msg::VehicleGlobalPosition::SharedPtr msg) { this->vehicle_global_position_callback(msg); });
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %s", name_.c_str(), global_pos_topic.c_str());
 
-    std::string local_pos_topic = ns_ + "out/vehicle_local_position";
+    std::string local_pos_topic = px4_topic<px4_msgs::msg::VehicleLocalPosition>(ns_, "out/vehicle_local_position");
     local_pos_sub_ = node_->create_subscription<px4_msgs::msg::VehicleLocalPosition>(
         local_pos_topic,
         rclcpp::QoS(1).best_effort(),
@@ -56,61 +80,113 @@ DroneState::DroneState(rclcpp::Node* node, const std::string& ns, const std::str
     // VehicleAttitude subscription removed - using heading from VehicleLocalPosition instead
 
     // Additional telemetry subscriptions
-    std::string battery_topic = ns_ + "out/battery_status";
+    std::string battery_topic = px4_topic<px4_msgs::msg::BatteryStatus>(ns_, "out/battery_status");
     battery_sub_ = node_->create_subscription<px4_msgs::msg::BatteryStatus>(
         battery_topic,
         rclcpp::QoS(1).best_effort(),
         [this](const px4_msgs::msg::BatteryStatus::SharedPtr msg) { this->battery_status_callback(msg); });
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %s", name_.c_str(), battery_topic.c_str());
 
-    // PX4 v1.15.4 bridges SensorGps as out/vehicle_gps_position (dds_topics.yaml:62-63); out/sensor_gps does not exist.
-    std::string gps_topic = ns_ + "out/vehicle_gps_position";
+    // PX4 bridges SensorGps as out/vehicle_gps_position (v1.18 dds_topics.yaml:80-82); out/sensor_gps does not exist.
+    std::string gps_topic = px4_topic<px4_msgs::msg::SensorGps>(ns_, "out/vehicle_gps_position");
     gps_sub_ = node_->create_subscription<px4_msgs::msg::SensorGps>(
         gps_topic,
         rclcpp::QoS(1).best_effort(),
         [this](const px4_msgs::msg::SensorGps::SharedPtr msg) { this->sensor_gps_callback(msg); });
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %s", name_.c_str(), gps_topic.c_str());
 
-    std::string failsafe_topic = ns_ + "out/failsafe_flags";
+    std::string failsafe_topic = px4_topic<px4_msgs::msg::FailsafeFlags>(ns_, "out/failsafe_flags");
     failsafe_sub_ = node_->create_subscription<px4_msgs::msg::FailsafeFlags>(
         failsafe_topic,
         rclcpp::QoS(1).best_effort(),
         [this](const px4_msgs::msg::FailsafeFlags::SharedPtr msg) { this->failsafe_flags_callback(msg); });
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %s", name_.c_str(), failsafe_topic.c_str());
 
+    // External arming checks: PX4's periodic request mask, registrations (PX4's reply), unregistrations and the
+    // checks' replies to PX4 (dds_topics.yaml:8-12, :131-132, :140-141). Read-only here, for naming why PX4 refuses
+    // arming (external_checks_), including checks registered before drone_core started and pruning checks PX4 silently
+    // dropped on timeout (externalChecks.cpp:279-283, :309-318).
+    auto ext_name = [](const auto& chars) {
+        return std::string(reinterpret_cast<const char*>(chars.data()), strnlen(reinterpret_cast<const char*>(chars.data()), chars.size()));
+    };
+    auto ext_now_ns = []() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    static constexpr int64_t kExtRegisterGraceNs = 3500000000LL;  // matches RegistrationWatch::kRegisterGraceS (3.5 s)
+    ext_request_sub_ = node_->create_subscription<px4_msgs::msg::ArmingCheckRequest>(
+        px4_topic<px4_msgs::msg::ArmingCheckRequest>(ns_, "out/arming_check_request"), rclcpp::QoS(10).best_effort(),
+        [this, ext_now_ns](const px4_msgs::msg::ArmingCheckRequest::SharedPtr m) {
+            const int64_t now_ns = ext_now_ns();
+            std::lock_guard<std::mutex> lock(health_mutex_);
+            ext_valid_mask_ = m->valid_registrations_mask;
+            ext_mask_seen_ = true;
+            for (auto it = external_checks_.begin(); it != external_checks_.end();) {
+                const int id = it->first;
+                const bool in_mask = id >= 0 && id < 32 && ((m->valid_registrations_mask >> id) & 1u) != 0;
+                if (in_mask) {
+                    it->second.mask_seen = true;
+                    ++it;
+                } else if (it->second.mask_seen || now_ns - it->second.registered_ns >= kExtRegisterGraceNs) {
+                    it = external_checks_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        });
+    ext_register_sub_ = node_->create_subscription<px4_msgs::msg::RegisterExtComponentReply>(
+        px4_topic<px4_msgs::msg::RegisterExtComponentReply>(ns_, "out/register_ext_component_reply"), rclcpp::QoS(10).best_effort(),
+        [this, ext_name, ext_now_ns](const px4_msgs::msg::RegisterExtComponentReply::SharedPtr m) {
+            if (!m->success || m->arming_check_id < 0) return;
+            std::lock_guard<std::mutex> lock(health_mutex_);
+            const int id = m->arming_check_id;
+            const bool in_mask = ext_mask_seen_ && id < 32 && ((ext_valid_mask_ >> id) & 1u) != 0;
+            external_checks_[id] = ExternalCheck{ext_name(m->name), false, true, in_mask, ext_now_ns()};
+        });
+    ext_unregister_sub_ = node_->create_subscription<px4_msgs::msg::UnregisterExtComponent>(
+        px4_topic<px4_msgs::msg::UnregisterExtComponent>(ns_, "in/unregister_ext_component"), rclcpp::QoS(10).best_effort(),
+        [this, ext_name](const px4_msgs::msg::UnregisterExtComponent::SharedPtr m) {
+            std::lock_guard<std::mutex> lock(health_mutex_);
+            auto it = external_checks_.find(m->arming_check_id);
+            if (it != external_checks_.end() && it->second.name == ext_name(m->name)) external_checks_.erase(it);
+        });
+    ext_reply_sub_ = node_->create_subscription<px4_msgs::msg::ArmingCheckReply>(
+        px4_topic<px4_msgs::msg::ArmingCheckReply>(ns_, "in/arming_check_reply"), rclcpp::QoS(10).best_effort(),
+        [this, ext_now_ns](const px4_msgs::msg::ArmingCheckReply::SharedPtr m) {
+            std::lock_guard<std::mutex> lock(health_mutex_);
+            auto it = external_checks_.find(m->registration_id);
+            if (it == external_checks_.end()) {
+                if (m->registration_id >= 32) return;
+                if (ext_mask_seen_ && ((ext_valid_mask_ >> m->registration_id) & 1u) == 0) return;
+                external_checks_[m->registration_id] = ExternalCheck{
+                    "#" + std::to_string(m->registration_id), true, m->can_arm_and_run, ext_mask_seen_, ext_now_ns()};
+                return;
+            }
+            it->second.replied = true;
+            it->second.can_arm = m->can_arm_and_run;
+        });
+
     // attitude (dds_topics.yaml:50) and EKF status flags (dds_topics.yaml:26)
     attitude_sub_ = node_->create_subscription<px4_msgs::msg::VehicleAttitude>(
-        ns_ + "out/vehicle_attitude", rclcpp::QoS(1).best_effort(),
+        px4_topic<px4_msgs::msg::VehicleAttitude>(ns_, "out/vehicle_attitude"), rclcpp::QoS(1).best_effort(),
         [this](const px4_msgs::msg::VehicleAttitude::SharedPtr msg) { this->vehicle_attitude_callback(msg); });
     estimator_flags_sub_ = node_->create_subscription<px4_msgs::msg::EstimatorStatusFlags>(
-        ns_ + "out/estimator_status_flags", rclcpp::QoS(1).best_effort(),
+        px4_topic<px4_msgs::msg::EstimatorStatusFlags>(ns_, "out/estimator_status_flags"), rclcpp::QoS(1).best_effort(),
         [this](const px4_msgs::msg::EstimatorStatusFlags::SharedPtr msg) { this->estimator_flags_callback(msg); });
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %sout/vehicle_attitude, %sout/estimator_status_flags",
                 name_.c_str(), ns_.c_str(), ns_.c_str());
 
-    // Landed state source. PX4 v1.15.4 does not bridge vehicle_land_detected (dds_topics.yaml); its landed bit
-    // reaches us as estimator_status_flags.cs_in_air. PX4 v1.18 bridges vehicle_land_detected (dds_topics.yaml:61).
-    if (!node_->has_parameter("landed_source")) {
-        node_->declare_parameter<std::string>("landed_source", "estimator_status_flags");
-    }
-    std::string source = node_->get_parameter("landed_source").as_string();
-    if (source != "estimator_status_flags" && source != "vehicle_land_detected") {
-        RCLCPP_WARN(node_->get_logger(), "[%s][State] landed_source '%s' unknown; using estimator_status_flags",
-                    name_.c_str(), source.c_str());
-        source = "estimator_status_flags";
-    }
-    landed_source_ = source;
-    if (landed_source_ == "vehicle_land_detected") {
-        land_detected_sub_ = node_->create_subscription<px4_msgs::msg::VehicleLandDetected>(
-            ns_ + "out/vehicle_land_detected", rclcpp::QoS(1).best_effort(),
-            [this](const px4_msgs::msg::VehicleLandDetected::SharedPtr msg) { on_in_air(!msg->landed); });
-    }
-    RCLCPP_INFO(node_->get_logger(), "[%s][State] Landed state from %sout/%s", name_.c_str(), ns_.c_str(),
-                landed_source_.c_str());
+    // Landed state: PX4's land detector output, bridged since PX4 v1.18 (dds_topics.yaml:61-63; published on every
+    // change and at least once a second, LandDetector.cpp:144-170).
+    land_detected_sub_ = node_->create_subscription<px4_msgs::msg::VehicleLandDetected>(
+        px4_topic<px4_msgs::msg::VehicleLandDetected>(ns_, "out/vehicle_land_detected"), rclcpp::QoS(1).best_effort(),
+        [this](const px4_msgs::msg::VehicleLandDetected::SharedPtr msg) { on_in_air(!msg->landed); });
+    RCLCPP_INFO(node_->get_logger(), "[%s][State] Landed state from %s", name_.c_str(),
+                land_detected_sub_->get_topic_name());
 
-    // out/telemetry_status and out/wind are not bridged on PX4 v1.15.4 (dds_topics.yaml); fields stay 0 (deprecated).
+    // out/telemetry_status is not bridged out (PX4 v1.18 has only in/telemetry_status, dds_topics.yaml:170); out/wind
+    // is (:107-109) but drone_core doesn't use it: those DroneState fields stay 0 (deprecated).
 
-    std::string triplet_topic = ns_ + "out/position_setpoint_triplet";  // dds_topics.yaml:38
+    std::string triplet_topic = px4_topic<px4_msgs::msg::PositionSetpointTriplet>(ns_, "out/position_setpoint_triplet");  // dds_topics.yaml:44
     triplet_sub_ = node_->create_subscription<px4_msgs::msg::PositionSetpointTriplet>(
         triplet_topic,
         rclcpp::QoS(1).best_effort(),
@@ -135,23 +211,38 @@ DroneState::DroneState(rclcpp::Node* node, const std::string& ns, const std::str
         });
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %s", name_.c_str(), triplet_topic.c_str());
 
-    // PX4 Home: same topic and type as PX4 v1.18's bridge (dds_topics.yaml:103); home_publisher on v1.15.4
-    std::string home_topic = ns_ + "out/home_position";
+    // PX4 Home, bridged as out/home_position_v1 (dds_topics.yaml:103-105). Commander publishes it only when Home
+    // changes (HomePosition.cpp:136-137) and the bridge keeps no sample for late joiners (its writer has history
+    // depth 0, uxrce_dds_client/utilities.hpp:78-83; checked in SITL: a new transient-local reader gets nothing), so a
+    // drone_core started after the last change would have no Home until PX4 moved it. Until PX4's own topic has
+    // said something, Home comes from home_publisher (geofence_loader), which re-publishes PX4's MAVLink
+    // HOME_POSITION (0.5 Hz in onboard mode, mavlink_main.cpp:1785) every second on the unversioned
+    // out/home_position; from PX4's first message on, only PX4's topic counts (its update_count is PX4's own).
+    std::string home_topic = px4_topic<px4_msgs::msg::HomePosition>(ns_, "out/home_position");
     home_sub_ = node_->create_subscription<px4_msgs::msg::HomePosition>(
         home_topic, rclcpp::QoS(1).best_effort(),
-        [this](const px4_msgs::msg::HomePosition::SharedPtr msg) { this->home_position_callback(msg); });
-    RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %s", name_.c_str(), home_topic.c_str());
+        [this](const px4_msgs::msg::HomePosition::SharedPtr msg) {
+            px4_home_seen_.store(true);
+            this->home_position_callback(msg);
+        });
+    home_fallback_sub_ = node_->create_subscription<px4_msgs::msg::HomePosition>(
+        ns_ + "out/home_position", rclcpp::QoS(1).best_effort(),
+        [this](const px4_msgs::msg::HomePosition::SharedPtr msg) {
+            if (!px4_home_seen_.load()) this->home_position_callback(msg);
+        });
+    RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscribed to %s (and %sout/home_position until then)",
+                name_.c_str(), home_topic.c_str(), ns_.c_str());
 
     // Mode completion events (dds_topics.yaml:17) re-published as /<drone>/mode_completed
     mode_completed_pub_ = node_->create_publisher<drone_interfaces::msg::ModeCompleted>(
         "/" + name_ + "/mode_completed", rclcpp::QoS(10).reliable());
-    std::string mc_topic = ns_ + "out/mode_completed";
+    std::string mc_topic = px4_topic<px4_msgs::msg::ModeCompleted>(ns_, "out/mode_completed");
     mode_completed_sub_ = node_->create_subscription<px4_msgs::msg::ModeCompleted>(
         mc_topic, rclcpp::QoS(10).best_effort(),
         [this](const px4_msgs::msg::ModeCompleted::SharedPtr msg) {
-            // PX4 v1.15.4 Land::on_active() (src/modules/navigator/land.cpp:93-96) calls mode_completed(AUTO_LAND) on
-            // every navigator cycle while land_detected.landed, without the "!finished" guard Takeoff has
-            // (takeoff.cpp:67), so one landing arrives as ~40 copies (~20 Hz until auto-disarm). Forward only the
+            // PX4 v1.18 Land::on_active() (src/modules/navigator/land.cpp:93-122) calls mode_completed(AUTO_LAND) on
+            // every navigator cycle once landed, and so does an RTL that has landed (rtl_direct.cpp:120-122), so one
+            // landing arrives as a burst of copies until auto-disarm. Forward only the
             // first of a burst: same nav_state + result with < 0.5 s (PX4 time) since the previous copy is a repeat.
             // The gap rolls forward with every copy, so a long burst stays one event; a later landing is new.
             const bool same = msg->nav_state == last_mc_nav_state_ && msg->result == last_mc_result_;
@@ -204,11 +295,21 @@ DroneState::~DroneState() {
     battery_sub_.reset();
     gps_sub_.reset();
     failsafe_sub_.reset();
+    ext_request_sub_.reset();
+    ext_register_sub_.reset();
+    ext_unregister_sub_.reset();
+    ext_reply_sub_.reset();
     triplet_sub_.reset();
     home_sub_.reset();
     mode_completed_sub_.reset();
     RCLCPP_INFO(node_->get_logger(), "[%s][State] Subscriptions released.", name_.c_str());
 }
+
+namespace {
+int64_t steady_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
 
 // --- Callbacks ---
 
@@ -241,6 +342,7 @@ void DroneState::vehicle_status_callback(const px4_msgs::msg::VehicleStatus::Sha
 
     {
         std::lock_guard<std::mutex> lock(health_mutex_);
+        status_rx_ns_.store(steady_now_ns());
         health_.status_valid = true;
         health_.failsafe = msg->failsafe;                              // VehicleStatus.msg:100
         health_.pre_flight_checks_pass = msg->pre_flight_checks_pass;  // VehicleStatus.msg:138
@@ -262,15 +364,19 @@ void DroneState::vehicle_status_callback(const px4_msgs::msg::VehicleStatus::Sha
         const LandingState before = compute_landing_state(now);
         if (was_armed && !armed) {
             const uint8_t r = msg->latest_disarming_reason;
-            const bool forced_stop = r == DISARM_KILL_SWITCH || r == DISARM_LOCKDOWN || r == DISARM_FAILURE_DETECTOR;
+            // PX4 v1.18 writes Commander's arm_disarm_reason_t, equal to VehicleStatus ARM_DISARM_REASON_*
+            // (static_asserts Commander.cpp:617-637). Forced stops: kill switch, and a failsafe disarm (e.g. the
+            // failure detector's or termination's Action::Disarm). v1.15.4's LOCKDOWN/FAILURE_DETECTOR values are gone.
+            using VS = px4_msgs::msg::VehicleStatus;
+            const bool forced_stop = r == VS::ARM_DISARM_REASON_KILL_SWITCH || r == VS::ARM_DISARM_REASON_FAILSAFE;
             disarmed = true;
             last_disarm_reason_ = disarm_reason_name(r);
             reason = last_disarm_reason_;
-            // PX4 refuses a normal disarm in the air (Commander.cpp:625-650), so this is a forced one. The disarm
+            // PX4 refuses a normal disarm in the air (Commander.cpp:756-773), so this is a forced one. The disarm
             // itself makes the land detector say "landed" (landed = !armed); if that reached us first, "in air"
-            // a moment ago still counts (not for AUTO_DISARM_LAND, which PX4 only does COM_DISARM_LAND after landing).
+            // a moment ago still counts (not for LANDING, which PX4 only does COM_DISARM_LAND after landing).
             const bool just_in_air = in_air_true_ns_ != 0 && now - in_air_true_ns_ <= DISARM_IN_AIR_WINDOW_NS &&
-                                     r != DISARM_AUTO_DISARM_LAND;
+                                     r != VS::ARM_DISARM_REASON_LANDING;
             latched = before == LandingState::AIRBORNE || just_in_air ||
                       (before == LandingState::UNKNOWN && forced_stop);
             disarmed_in_air_ = latched;
@@ -292,12 +398,21 @@ void DroneState::vehicle_status_callback(const px4_msgs::msg::VehicleStatus::Sha
 }
 
 std::string DroneState::disarm_reason_name(uint8_t reason) {
-    // Indexed by Px4DisarmReason (PX4 v1.15.4 arm_disarm_reason_t, src/lib/events/enums.json)
-    static const char* names[] = {"TRANSITION_TO_STANDBY", "RC_STICK", "RC_SWITCH", "COMMAND_INTERNAL",
-                                  "COMMAND_EXTERNAL", "MISSION_START", "AUTO_DISARM_LAND", "AUTO_DISARM_PREFLIGHT",
-                                  "KILL_SWITCH", "LOCKDOWN", "FAILURE_DETECTOR", "SHUTDOWN", "UNIT_TEST",
-                                  "RC_BUTTON"};
-    return reason < sizeof(names) / sizeof(names[0]) ? names[reason] : "REASON_" + std::to_string(reason);
+    // VehicleStatus ARM_DISARM_REASON_* names (PX4 v1.18 msg/versioned/VehicleStatus.msg:16-25)
+    using VS = px4_msgs::msg::VehicleStatus;
+    switch (reason) {
+        case VS::ARM_DISARM_REASON_STICK_GESTURE: return "STICK_GESTURE";
+        case VS::ARM_DISARM_REASON_RC_SWITCH: return "RC_SWITCH";
+        case VS::ARM_DISARM_REASON_COMMAND_INTERNAL: return "COMMAND_INTERNAL";
+        case VS::ARM_DISARM_REASON_COMMAND_EXTERNAL: return "COMMAND_EXTERNAL";
+        case VS::ARM_DISARM_REASON_MISSION_START: return "MISSION_START";
+        case VS::ARM_DISARM_REASON_LANDING: return "LANDING";
+        case VS::ARM_DISARM_REASON_PREFLIGHT_INACTION: return "PREFLIGHT_INACTION";
+        case VS::ARM_DISARM_REASON_KILL_SWITCH: return "KILL_SWITCH";
+        case VS::ARM_DISARM_REASON_RC_BUTTON: return "RC_BUTTON";
+        case VS::ARM_DISARM_REASON_FAILSAFE: return "FAILSAFE";
+        default: return "REASON_" + std::to_string(reason);
+    }
 }
 
 bool DroneState::disarmed_in_air() const {
@@ -322,7 +437,7 @@ void DroneState::on_in_air(bool in_air) {
 }
 
 LandingState DroneState::compute_landing_state(int64_t now_ns) const {
-    if (!status_rx_) return LandingState::UNKNOWN;
+    if (!status_rx_ || !px4_fresh(status_rx_ns_.load(), now_ns)) return LandingState::UNKNOWN;
     if (!status_armed_) return LandingState::LANDED;
     if (in_air_rx_ns_ == 0 || now_ns - in_air_rx_ns_ > LANDED_STATE_STALE_NS) return LandingState::UNKNOWN;
     if (in_air_) return LandingState::AIRBORNE;
@@ -331,11 +446,17 @@ LandingState DroneState::compute_landing_state(int64_t now_ns) const {
 
 std::string DroneState::landed_problem_locked(int64_t now_ns) const {
     if (!status_rx_) return "PX4 landed state unknown: no vehicle_status received";
+    if (!px4_fresh(status_rx_ns_.load(), now_ns)) {
+        char buf[120];
+        std::snprintf(buf, sizeof(buf), "PX4 landed state unknown: vehicle_status stale (%.1f s old)",
+                      (now_ns - status_rx_ns_.load()) / 1e9);
+        return buf;
+    }
     if (!status_armed_) return "";
-    if (in_air_rx_ns_ == 0) return "PX4 landed state unknown: no " + landed_source_ + " received";
+    if (in_air_rx_ns_ == 0) return "PX4 landed state unknown: no vehicle_land_detected received";
     if (now_ns - in_air_rx_ns_ > LANDED_STATE_STALE_NS) {
         char buf[160];
-        std::snprintf(buf, sizeof(buf), "PX4 landed state unknown: %s stale (%.1f s old)", landed_source_.c_str(),
+        std::snprintf(buf, sizeof(buf), "PX4 landed state unknown: vehicle_land_detected stale (%.1f s old)",
                       (now_ns - in_air_rx_ns_) / 1e9);
         return buf;
     }
@@ -377,10 +498,11 @@ void DroneState::update_landing_state() {
 void DroneState::vehicle_global_position_callback(const px4_msgs::msg::VehicleGlobalPosition::SharedPtr msg) {
     static constexpr auto relaxed = std::memory_order_relaxed;
 
-    // Global position is only valid when PX4's accuracy estimate is good enough and it is not dead-reckoning.
-    // (px4_msgs for PX4 v1.15 has no lat_lon_valid/alt_valid fields; those arrive in v1.16.)
-    const bool lat_lon_ok = !msg->dead_reckoning && msg->eph < HORIZONTAL_ACCURACY_THRESHOLD;
-    const bool alt_ok = !msg->dead_reckoning && msg->epv < VERTICAL_ACCURACY_THRESHOLD;
+    // Global position is only valid when PX4 says so, its accuracy estimate is good enough and it is not
+    // dead-reckoning. PX4 v1.18 publishes vehicle_global_position also while invalid, with lat_lon_valid/alt_valid
+    // (EKF2.cpp:1326-1341, msg/versioned/VehicleGlobalPosition.msg); v1.15.4 published it only while valid.
+    const bool lat_lon_ok = msg->lat_lon_valid && !msg->dead_reckoning && msg->eph < HORIZONTAL_ACCURACY_THRESHOLD;
+    const bool alt_ok = msg->alt_valid && !msg->dead_reckoning && msg->epv < VERTICAL_ACCURACY_THRESHOLD;
     latest_eph_.store(msg->eph, relaxed);
     latest_epv_.store(msg->epv, relaxed);
     latest_dead_reckoning_.store(msg->dead_reckoning, relaxed);
@@ -663,8 +785,8 @@ std::string DroneState::nav_state_name(uint8_t raw) const {
 
 
 PositionFixState DroneState::msg_to_position_fix_state(const px4_msgs::msg::VehicleGlobalPosition& msg) {
-    const bool lat_lon_ok = !msg.dead_reckoning && msg.eph < HORIZONTAL_ACCURACY_THRESHOLD;
-    const bool alt_ok = !msg.dead_reckoning && msg.epv < VERTICAL_ACCURACY_THRESHOLD;
+    const bool lat_lon_ok = msg.lat_lon_valid && !msg.dead_reckoning && msg.eph < HORIZONTAL_ACCURACY_THRESHOLD;
+    const bool alt_ok = msg.alt_valid && !msg.dead_reckoning && msg.epv < VERTICAL_ACCURACY_THRESHOLD;
     if (lat_lon_ok && alt_ok) return PositionFixState::BOTH_VALID;
     if (lat_lon_ok) return PositionFixState::LAT_LON_VALID;
     if (alt_ok) return PositionFixState::ALT_VALID;
@@ -689,26 +811,14 @@ void DroneState::battery_status_callback(const px4_msgs::msg::BatteryStatus::Sha
     battery_data_.time_remaining = msg->time_remaining_s;
     battery_data_.temperature = msg->temperature;
 
-    // Convert warning level
-    switch (msg->warning) {
-        case px4_msgs::msg::BatteryStatus::BATTERY_WARNING_NONE:
-            battery_data_.warning = "NONE";
-            break;
-        case px4_msgs::msg::BatteryStatus::BATTERY_WARNING_LOW:
-            battery_data_.warning = "LOW";
-            break;
-        case px4_msgs::msg::BatteryStatus::BATTERY_WARNING_CRITICAL:
-            battery_data_.warning = "CRITICAL";
-            break;
-        case px4_msgs::msg::BatteryStatus::BATTERY_WARNING_EMERGENCY:
-            battery_data_.warning = "EMERGENCY";
-            break;
-        default:
-            battery_data_.warning = "UNKNOWN";
-    }
+    // Convert warning level; any fault bit makes PX4 call the battery unhealthy (batteryCheck.cpp:166-168, 254-261)
+    int rank = battery_level_rank(msg->warning);
+    if (msg->faults != 0) rank = std::max(rank, kBatteryUnhealthyRank);
+    battery_data_.warning = rank < 0 ? "UNKNOWN" : kBatteryWarningNames[rank];
 
     battery_data_.valid = true;
     battery_data_.timestamp = node_->get_clock()->now();
+    battery_rx_ns_.store(steady_now_ns());
 }
 
 void DroneState::sensor_gps_callback(const px4_msgs::msg::SensorGps::SharedPtr msg) {
@@ -722,9 +832,10 @@ void DroneState::sensor_gps_callback(const px4_msgs::msg::SensorGps::SharedPtr m
     gps_data_.vdop = clean(msg->vdop);
     gps_data_.accuracy_horizontal = clean(msg->eph);
     gps_data_.accuracy_vertical = clean(msg->epv);
-    // SensorGps.msg:32-42: JAMMING_STATE_WARNING=2, CRITICAL=3; SPOOFING_STATE_INDICATED=2, MULTIPLE=3
-    gps_data_.jamming_detected = (msg->jamming_state >= px4_msgs::msg::SensorGps::JAMMING_STATE_WARNING);
-    gps_data_.spoofing_detected = (msg->spoofing_state >= px4_msgs::msg::SensorGps::SPOOFING_STATE_INDICATED);
+    // SensorGps.msg:33-43 (PX4 v1.18): JAMMING_STATE_MITIGATED=2, DETECTED=3; SPOOFING_STATE_MITIGATED=2, DETECTED=3
+    // (v1.15.4 called the same values WARNING/CRITICAL and INDICATED/MULTIPLE). A mitigated one is still present.
+    gps_data_.jamming_detected = (msg->jamming_state >= px4_msgs::msg::SensorGps::JAMMING_STATE_MITIGATED);
+    gps_data_.spoofing_detected = (msg->spoofing_state >= px4_msgs::msg::SensorGps::SPOOFING_STATE_MITIGATED);
 
     gps_data_.valid = true;
     gps_data_.rx_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -745,11 +856,18 @@ void DroneState::failsafe_flags_callback(const px4_msgs::msg::FailsafeFlags::Sha
     double rc_mode = -1.0;
     const bool rc_mode_known = px4_param("COM_RC_IN_MODE", rc_mode);
     const bool manual_lost = msg->manual_control_signal_lost && !(rc_mode_known && rc_mode == 4.0);
+    // PX4 sets remote_id_unhealthy whenever no healthy Open Drone ID system reports (openDroneIDCheck.cpp:39-41), and
+    // acts on it as a failsafe only while armed with COM_ARM_ODID >= 3 (failsafe.cpp:633-636); 1-2 make it an arming
+    // warning/error, which PX4 reports through its arming checks (pre_flight_checks_pass), not as a failsafe.
+    double odid = -1.0;
+    const bool odid_known = px4_param("COM_ARM_ODID", odid);
+    const bool remote_id_failsafe = msg->remote_id_unhealthy && (!odid_known || (status_armed_ && odid >= 3.0));
 
-    // Active PX4 failsafe conditions, named after FailsafeFlags.msg fields (px4_msgs release/1.15 lines 25-57).
+    // Active PX4 failsafe conditions, named after FailsafeFlags.msg fields (PX4 v1.18 msg/FailsafeFlags.msg).
     // Filtered: manual_control_signal_lost only when live COM_RC_IN_MODE is 4 (stick input disabled: PX4 then always
-    // sets it and its failsafe ignores it, ManualControlSelector.cpp:73-86, failsafe.cpp:429-431);
-    // auto_mission_missing (we do not use PX4 Mission mode); offboard_control_signal_lost outside OFFBOARD.
+    // sets it and its failsafe ignores it, ManualControlSelector.cpp:71-95, failsafe.cpp:560-563);
+    // remote_id_unhealthy as above; auto_mission_missing (we do not use PX4 Mission mode);
+    // offboard_control_signal_lost outside OFFBOARD.
     std::vector<std::string> reasons;
     auto add = [&reasons](bool on, const char* name) { if (on) reasons.emplace_back(name); };
     add(msg->angular_velocity_invalid, "angular_velocity_invalid");
@@ -759,6 +877,7 @@ void DroneState::failsafe_flags_callback(const px4_msgs::msg::FailsafeFlags::Sha
     add(msg->local_position_invalid_relaxed, "local_position_invalid_relaxed");
     add(msg->local_velocity_invalid, "local_velocity_invalid");
     add(msg->global_position_invalid, "global_position_invalid");
+    add(msg->global_position_invalid_relaxed, "global_position_invalid_relaxed");
     add(msg->offboard_control_signal_lost && get_nav_state() == NavState::OFFBOARD, "offboard_control_signal_lost");
     add(msg->home_position_invalid, "home_position_invalid");
     add(manual_lost, "manual_control_signal_lost");
@@ -770,19 +889,26 @@ void DroneState::failsafe_flags_callback(const px4_msgs::msg::FailsafeFlags::Sha
     add(msg->mission_failure, "mission_failure");
     add(msg->wind_limit_exceeded, "wind_limit_exceeded");
     add(msg->flight_time_limit_exceeded, "flight_time_limit_exceeded");
-    add(msg->local_position_accuracy_low, "local_position_accuracy_low");
+    add(msg->position_accuracy_low, "position_accuracy_low");
+    add(msg->navigator_failure, "navigator_failure");
+    add(msg->parachute_unhealthy, "parachute_unhealthy");
+    add(remote_id_failsafe, "remote_id_unhealthy");
+    add(msg->gnss_lost, "gnss_lost");
     add(msg->fd_critical_failure, "fd_critical_failure");
     add(msg->fd_esc_arming_failure, "fd_esc_arming_failure");
     add(msg->fd_imbalanced_prop, "fd_imbalanced_prop");
     add(msg->fd_motor_failure, "fd_motor_failure");
+    add(msg->fd_alt_loss, "fd_alt_loss");
     {
         std::lock_guard<std::mutex> lock(health_mutex_);
+        flags_rx_ns_.store(steady_now_ns());
         health_.flags_valid = true;
         health_.failsafe_reasons = reasons;
         health_.local_position_invalid = msg->local_position_invalid;
         health_.global_position_invalid = msg->global_position_invalid;
         health_.home_position_invalid = msg->home_position_invalid;
         health_.battery_low_remaining_time = msg->battery_low_remaining_time;
+        health_.battery_unhealthy = msg->battery_unhealthy;
         health_.battery_warning = msg->battery_warning;
     }
 
@@ -814,7 +940,7 @@ void DroneState::failsafe_flags_callback(const px4_msgs::msg::FailsafeFlags::Sha
     if (msg->battery_low_remaining_time) failsafe_data_.active_warnings.push_back("Battery low remaining flight time");
     if (msg->wind_limit_exceeded) failsafe_data_.active_warnings.push_back("Wind limit exceeded");
     if (msg->flight_time_limit_exceeded) failsafe_data_.active_warnings.push_back("Flight time limit exceeded");
-    if (msg->local_position_accuracy_low) failsafe_data_.active_warnings.push_back("Position accuracy low");
+    if (msg->position_accuracy_low) failsafe_data_.active_warnings.push_back("Position accuracy low");
 
     if (manual_lost) {
         failsafe_data_.critical_failures.push_back(rc_mode_known ? "Manual control signal lost"
@@ -832,9 +958,84 @@ void DroneState::failsafe_flags_callback(const px4_msgs::msg::FailsafeFlags::Sha
     failsafe_data_.timestamp = node_->get_clock()->now();
 }
 
-DroneState::HealthData DroneState::get_health() const {
+std::vector<std::string> DroneState::external_check_refusals() const {
     std::lock_guard<std::mutex> lock(health_mutex_);
-    return health_;
+    std::vector<std::string> out;
+    for (const auto& [id, c] : external_checks_) {
+        if (!c.replied) {
+            out.push_back("External arming check " + c.name + " just registered: PX4 refuses arming until its first reply");
+        } else if (!c.can_arm) {
+            out.push_back("External arming check " + c.name + " refuses arming");
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> DroneState::estimator_arming_refusals() const {
+    std::lock_guard<std::mutex> lock(att_mutex_);
+    std::vector<std::string> out;
+    // EKF2 publishes the flags at >= 1 Hz (EKF2.cpp:1851-1852); only a fresh one says what PX4 checks now
+    if (!est_flags_valid_ || std::chrono::duration<double>(std::chrono::steady_clock::now() - est_rx_).count() >= 3.0) {
+        return out;
+    }
+    // estimatorCheck.cpp checkEstimatorStatusFlags. EKF2 sets both on an emergency yaw reset (gps_control.cpp
+    // tryYawEmergencyReset); mag_fault clears on a new compass sample stream or calibration (mag_control.cpp),
+    // gps_yaw_fault only when PX4 restarts.
+    if (est_mag_fault_) {
+        out.push_back("EKF2 compass fault: PX4 stopped using the compass and refuses arming (\"Compass needs "
+                      "calibration\": recalibrate the compass or restart PX4)");
+    }
+    if (est_gps_yaw_fault_) {
+        out.push_back("EKF2 GNSS heading fault: PX4 stopped using GNSS heading and refuses arming (restart PX4)");
+    }
+    return out;
+}
+
+DroneState::HealthData DroneState::get_health() const {
+    const int64_t now = steady_now_ns();
+    std::lock_guard<std::mutex> lock(health_mutex_);
+    HealthData h = health_;
+    if (!px4_fresh(status_rx_ns_.load(), now)) {
+        // the last vehicle_status no longer says what PX4 does: never report it as current (can_arm stays false)
+        h.status_valid = false;
+        h.failsafe = false;
+        h.pre_flight_checks_pass = false;
+        h.open_drone_id_system_present = false;
+        h.open_drone_id_system_healthy = false;
+        h.nav_state_user_intention = "UNKNOWN";
+    }
+    if (!px4_fresh(flags_rx_ns_.load(), now)) {
+        h.flags_valid = false;
+        h.failsafe_reasons.clear();
+    }
+    return h;
+}
+
+float DroneState::px4_data_age_s() const {
+    const int64_t rx = status_rx_ns_.load();
+    return rx == 0 ? -1.0f : static_cast<float>((steady_now_ns() - rx) / 1e9);
+}
+
+std::string DroneState::px4_data_problem() const {
+    const int64_t now = steady_now_ns();
+    std::string out;
+    auto check = [&](int64_t rx, const char* topic) {
+        if (px4_fresh(rx, now)) return;
+        char buf[160];
+        if (rx == 0) std::snprintf(buf, sizeof(buf), "no %s received", topic);
+        else std::snprintf(buf, sizeof(buf), "%s %.1f s old", topic, (now - rx) / 1e9);
+        out += out.empty() ? buf : std::string(", ") + buf;
+    };
+    check(status_rx_ns_.load(), "vehicle_status");
+    check(flags_rx_ns_.load(), "failsafe_flags");
+    if (!battery_fresh(battery_rx_ns_.load(), now)) {
+        const int64_t rx = battery_rx_ns_.load();
+        char buf[160];
+        if (rx == 0) std::snprintf(buf, sizeof(buf), "no battery_status received");
+        else std::snprintf(buf, sizeof(buf), "battery_status %.1f s old", (now - rx) / 1e9);
+        out += out.empty() ? buf : std::string(", ") + buf;
+    }
+    return out.empty() ? out : "PX4 data stale: " + out + " (uXRCE-DDS link to PX4 down?)";
 }
 
 void DroneState::home_position_callback(const px4_msgs::msg::HomePosition::SharedPtr msg) {
@@ -889,13 +1090,10 @@ DroneState::HomeData DroneState::get_home() const {
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     char buf[128];
+    (void)now;
     if (rx == 0) {
         h.valid = false;
         h.problem = "no home_position received";
-    } else if (now - rx > HOME_STALE_NS) {
-        h.valid = false;
-        std::snprintf(buf, sizeof(buf), "home_position stale (%.1f s old)", (now - rx) / 1e9);
-        h.problem = buf;
     } else if (!h.valid) {
         std::snprintf(buf, sizeof(buf), "PX4 Home not set (valid_hpos=%d, valid_alt=%d, valid_lpos=%d)",
                       hpos, alt_ok, lpos);
@@ -963,13 +1161,20 @@ bool DroneState::get_triplet_current(double& lat, double& lon, int64_t& rx_ns) c
 // Telemetry getters
 bool DroneState::get_battery_data(BatteryData& data) const {
     uint8_t flags_level = 0;
+    bool flags_unhealthy = false;
     {
         std::lock_guard<std::mutex> lock(health_mutex_);
         flags_level = health_.flags_valid ? health_.battery_warning : 0;
+        flags_unhealthy = health_.flags_valid && health_.battery_unhealthy;
     }
     std::lock_guard<std::mutex> lock(battery_mutex_);
     data = battery_data_;
-    data.warning = worst_battery_warning(data.warning, flags_level);
+    data.warning = worst_battery_warning(data.warning, flags_level, flags_unhealthy);
+    if (!battery_fresh(battery_rx_ns_.load(), steady_now_ns())) {
+        data.valid = false;
+        data.warning = "UNKNOWN";
+        return false;
+    }
     return battery_data_.valid;
 }
 
@@ -1000,6 +1205,10 @@ bool DroneState::get_gps_data(GpsData& data) const {
 bool DroneState::get_failsafe_data(FailsafeData& data) const {
     std::lock_guard<std::mutex> lock(failsafe_mutex_);
     data = failsafe_data_;
+    if (!px4_fresh(flags_rx_ns_.load(), steady_now_ns())) {
+        data = FailsafeData{};
+        return false;
+    }
     return failsafe_data_.valid;
 }
 
@@ -1072,6 +1281,11 @@ void DroneState::publish_state() {
     msg.velocity_z = finite_or_zero(vz);
 
     // State
+    const std::string px4_problem = px4_data_problem();
+    msg.px4_data_age_s = px4_data_age_s();
+    msg.px4_data_problem = px4_problem;
+    // nav_state and arming_state stay the last PX4 reported while px4_data_problem says they are not current: a
+    // drone that was flying is still treated as armed (alerts, emergency stop) until PX4 says otherwise
     msg.nav_state = raw_nav_state_.load() == 255 ? nav_state_enum_to_string(get_nav_state()) : nav_state_name(raw_nav_state_.load());
     msg.arming_state = arming_state_enum_to_string(get_arming_state());
     update_landing_state();
@@ -1138,6 +1352,27 @@ void DroneState::publish_state() {
     // PX4-native health
     const HealthData h = get_health();
     msg.can_arm = h.status_valid && h.pre_flight_checks_pass;  // VehicleStatus.msg:138
+    if (h.status_valid && !h.pre_flight_checks_pass) {
+        // PX4's refusal from an external check is in neither vehicle_status nor failsafe_flags: name it here.
+        for (auto& r : external_check_refusals()) {
+            if (std::find(msg.critical_failures.begin(), msg.critical_failures.end(), r) == msg.critical_failures.end()) {
+                msg.critical_failures.push_back(std::move(r));
+            }
+        }
+        // Nor are EKF2's latched faults that PX4's estimatorCheck turns into a refusal.
+        for (auto& r : estimator_arming_refusals()) {
+            msg.critical_failures.push_back(std::move(r));
+        }
+        // Most of PX4's pre-arm checks (sensors, calibration, ...) reach us only as this one bit: never show a
+        // refusal without a reason.
+        if (msg.critical_failures.empty() && msg.active_warnings.empty()) {
+            msg.critical_failures.push_back(
+                "PX4 pre-flight checks failing (PX4 reports which only to a ground station or its console)");
+        }
+    }
+    if (!px4_problem.empty()) {
+        msg.critical_failures.push_back(px4_problem);
+    }
     msg.failsafe = h.failsafe;
     msg.failsafe_reasons = h.failsafe_reasons;
     msg.nav_state_user_intention = h.nav_state_user_intention;
@@ -1159,7 +1394,7 @@ void DroneState::publish_state() {
     msg.pitch_deg = ah.pitch_deg;
     msg.position_trusted = ah.position_trusted;
     msg.estimator_warnings = ah.estimator_warnings;
-    // rc_signal_*, telemetry_link_quality, packet_loss_rate, wind_*: not bridged on PX4 v1.15.4, left 0 (deprecated)
+    // rc_signal_*, telemetry_link_quality, packet_loss_rate, wind_*: not used by drone_core, left 0 (deprecated)
 
     // Flight time
     msg.altitude_rate = finite_or_zero(vz);
@@ -1198,38 +1433,37 @@ void DroneState::vehicle_attitude_callback(const px4_msgs::msg::VehicleAttitude:
 }
 
 void DroneState::estimator_flags_callback(const px4_msgs::msg::EstimatorStatusFlags::SharedPtr m) {
-    // Field lines: px4_msgs release/1.15 msg/EstimatorStatusFlags.msg
+    // Field lines: PX4 v1.18 msg/EstimatorStatusFlags.msg. v1.18 no longer carries the per-observation innovation
+    // rejections (reject_*, removed by PX4 230276540f; they live in the estimator_aid_src_* topics, which PX4 doesn't
+    // bridge) nor fs_bad_acc_bias (legacy accel z bias check removed, PX4 5b0014cb06). What it reports instead is
+    // EKF2 declaring a source faulty and no longer fusing it: cs_gnss_fault, cs_gnss_hgt_fault, cs_baro_fault.
     std::vector<std::string> w;
     const bool dead_reckoning = m->cs_inertial_dead_reckoning || m->cs_wind_dead_reckoning;           // :36, :37
-    const bool aiding = m->cs_gps || m->cs_ev_pos || m->cs_opt_flow || m->cs_aux_gpos;              // :9, :19, :10, :45
-    const bool gps_rejected = m->cs_gps && (m->reject_hor_pos || m->reject_hor_vel);               // :67, :65
+    const bool aiding = m->cs_gnss_pos || m->cs_ev_pos || m->cs_opt_flow || m->cs_aux_gpos;         // :9, :19, :10, :45
     if (dead_reckoning) w.push_back("dead_reckoning");
     if (!aiding && !m->cs_fake_pos) w.push_back("no_position_aiding");
-    if (gps_rejected) w.push_back("gps_glitch");
-    if (m->reject_ver_pos) w.push_back("height_rejected");                                           // :68
+    if (m->cs_gnss_fault) w.push_back("gps_fault");                                                  // :52
+    if (m->cs_gnss_hgt_fault || m->cs_baro_fault) w.push_back("height_source_fault");               // :54, :50
     if (!m->cs_tilt_align) w.push_back("tilt_not_aligned");                                          // :7
     if (!m->cs_yaw_align) w.push_back("yaw_not_aligned");                                            // :8
-    if (m->reject_yaw) w.push_back("heading_rejected");                                              // :69
     if (m->cs_mag_fault) w.push_back("mag_fault");                                                   // :25
     if (m->cs_mag_field_disturbed) w.push_back("mag_interference");                                  // :23
     if (m->fs_bad_mag_x || m->fs_bad_mag_y || m->fs_bad_mag_z || m->fs_bad_hdg || m->fs_bad_mag_decl)
-        w.push_back("mag_fusion_error");                                                             // :49-53
-    if (m->fs_bad_acc_clipping) w.push_back("accel_clipping");                                       // :60
-    if (m->fs_bad_acc_bias) w.push_back("accel_bias");                                               // :58
-    if (m->fs_bad_acc_vertical) w.push_back("accel_vertical_bad");                                   // :59
-    if (m->cs_gps_yaw_fault) w.push_back("gps_yaw_fault");                                           // :34
+        w.push_back("mag_fusion_error");
+    if (m->fs_bad_acc_clipping) w.push_back("accel_clipping");
+    if (m->fs_bad_acc_vertical) w.push_back("accel_vertical_bad");
+    if (m->cs_gnss_yaw_fault) w.push_back("gps_yaw_fault");                                          // :34
     if (m->cs_rng_fault) w.push_back("rangefinder_fault");                                           // :35
     const bool ok = m->cs_tilt_align && m->cs_yaw_align && aiding && !m->cs_fake_pos && !dead_reckoning &&
-                    !m->reject_hor_pos;
+                    !m->cs_gnss_fault;
     {
         std::lock_guard<std::mutex> lock(att_mutex_);
         est_flags_valid_ = true;
         est_position_ok_ = ok;
         est_warnings_ = std::move(w);
+        est_mag_fault_ = m->cs_mag_fault;
+        est_gps_yaw_fault_ = m->cs_gnss_yaw_fault;
         est_rx_ = std::chrono::steady_clock::now();
-    }
-    if (landed_source_ == "estimator_status_flags") {
-        on_in_air(m->cs_in_air);                                                                     // :14
     }
 }
 

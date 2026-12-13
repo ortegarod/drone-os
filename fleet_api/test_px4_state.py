@@ -18,7 +18,7 @@ R = {"Authorization": "Bearer tr"}
 LIVE = {"NAV_DLL_ACT": 2, "COM_DL_LOSS_T": 10, "COM_FAIL_ACT_T": 5.0, "COM_RC_IN_MODE": 3, "NAV_RCL_ACT": 2,
         "COM_RCL_EXCEPT": 0, "COM_LOW_BAT_ACT": 3, "BAT_LOW_THR": 0.15, "BAT_CRIT_THR": 0.07, "BAT_EMERGEN_THR": 0.05,
         "GF_ACTION": 3, "GF_MAX_HOR_DIST": 300.0, "GF_MAX_VER_DIST": 50.0, "COM_FLT_TIME_MAX": -1,
-        "COM_FLTT_LOW_ACT": 3, "MPC_XY_CRUISE": 8.0}
+        "COM_DLL_EXCEPT": 0, "MPC_XY_CRUISE": 8.0}
 
 
 def _fs(params, trigger):
@@ -40,7 +40,7 @@ def test_px4_failsafe_summary_all_nav_dll_act_values():
     for val, (action, text) in want.items():
         e = _fs({**LIVE, "NAV_DLL_ACT": val}, "link_loss")
         assert (e["known"], e["action"], e["text"]) == (True, action, text), val
-        assert e["params"] == {"NAV_DLL_ACT": val, "COM_DL_LOSS_T": 10.0, "COM_FAIL_ACT_T": 5.0}
+        assert e["params"] == {"NAV_DLL_ACT": val, "COM_DL_LOSS_T": 10.0, "COM_FAIL_ACT_T": 5.0, "COM_DLL_EXCEPT": 0.0}
     # Not reported: unknown, never a guessed action
     for params in (None, {}, {k: v for k, v in LIVE.items() if k != "NAV_DLL_ACT"}):
         e = _fs(params, "link_loss")
@@ -92,7 +92,26 @@ def test_low_battery_geofence_and_flight_time_texts():
     assert ft["action"] == "None" and ft["text"].startswith("No PX4 flight-time limit (COM_FLT_TIME_MAX=-1)")
     ft2 = _fs({**LIVE, "COM_FLT_TIME_MAX": 900}, "flight_time")
     assert ft2["action"] == "Return" and ft2["text"].startswith("Return after 15 min of flight (COM_FLT_TIME_MAX)")
-    assert "remaining flight time low → Return (COM_FLTT_LOW_ACT=3)" in ft2["text"]
+    # PX4 v1.18 folds the old COM_FLTT_LOW_ACT into COM_LOW_BAT_ACT: 3 returns on low remaining time, 5 only warns
+    assert "remaining flight time low → Return (COM_LOW_BAT_ACT=3)" in ft2["text"]
+    assert ft2["params"] == {"COM_FLT_TIME_MAX": 900.0, "COM_LOW_BAT_ACT": 3.0}
+    ft5 = _fs({**LIVE, "COM_FLT_TIME_MAX": 900, "COM_LOW_BAT_ACT": 5}, "flight_time")
+    assert "remaining flight time low → Warning (COM_LOW_BAT_ACT=5)" in ft5["text"]
+    ft_unknown = _fs({k: v for k, v in LIVE.items() if k != "COM_LOW_BAT_ACT"}, "flight_time")
+    assert ft_unknown["known"] is False and ft_unknown["text"] == "PX4 parameter not reported: COM_LOW_BAT_ACT"
+
+
+def test_px4_v1_18_failsafe_enums():
+    bat5 = _fs({**LIVE, "COM_LOW_BAT_ACT": 5}, "low_battery")
+    assert bat5["known"] is True and bat5["action"] == "Return"
+    assert bat5["text"].startswith("Return at critical, land at emergency (COM_LOW_BAT_ACT=5)")
+    # COM_RCL_EXCEPT bit 1 is "Auto modes" on v1.18 (was Hold); bits 3/4 are new
+    e = _fs({**LIVE, "COM_RCL_EXCEPT": 2 | 8 | 16}, "rc_loss")
+    assert e["text"].endswith("; not in Auto modes, External modes, Altitude Cruise (COM_RCL_EXCEPT=26)")
+    hold = _fs({**LIVE, "NAV_RCL_ACT": 7}, "rc_loss")
+    assert hold["known"] is True and hold["action"] == "Hold" and "no failsafe (NAV_RCL_ACT=7)" in hold["text"]
+    dll = _fs({**LIVE, "COM_DLL_EXCEPT": 4}, "link_loss")
+    assert dll["action"] == "Return" and dll["text"].endswith("; not while landing; not in Offboard (COM_DLL_EXCEPT=4)")
 
 
 @pytest.fixture

@@ -4,6 +4,7 @@
  */
 
 #include "drone_core/offboard_control.hpp"
+#include "drone_core/utils/px4_topic.hpp"
 
 #include <cmath>
 #include <rmw/qos_profiles.h>
@@ -28,9 +29,9 @@ OffboardControl::OffboardControl(rclcpp::Node* node, const std::string& px4_name
         .durability(rclcpp::DurabilityPolicy::Volatile);
 
     offboard_control_mode_pub_ = node_->create_publisher<px4_msgs::msg::OffboardControlMode>(
-        ns_ + "in/offboard_control_mode", qos);
+        drone_core::px4_topic<px4_msgs::msg::OffboardControlMode>(ns_, "in/offboard_control_mode"), qos);
     trajectory_setpoint_pub_ = node_->create_publisher<px4_msgs::msg::TrajectorySetpoint>(
-        ns_ + "in/trajectory_setpoint", qos);
+        drone_core::px4_topic<px4_msgs::msg::TrajectorySetpoint>(ns_, "in/trajectory_setpoint"), qos);
     RCLCPP_INFO(
         node_->get_logger(),
         "[OffboardControl] Initialized publishers: %s, %s (QoS: BEST_EFFORT).",

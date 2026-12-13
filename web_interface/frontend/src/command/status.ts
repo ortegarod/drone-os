@@ -53,7 +53,6 @@ const REASONS: Record<string, string> = {
   global_position_invalid: 'no GPS position',
   global_position_invalid_relaxed: 'degraded GPS position',
   position_accuracy_low: 'position inaccurate',
-  local_position_accuracy_low: 'position inaccurate',
   local_altitude_invalid: 'no altitude',
   home_position_invalid: 'no home position',
   offboard_control_signal_lost: 'lost its command stream',
@@ -163,9 +162,11 @@ export function px4Failsafe(d: FleetDrone | undefined, trigger: Px4FailsafeTrigg
 
 // ---- Battery: severity only from PX4's own warning, never from the percentage alone ----
 
-const BATTERY_CRIT_WARNINGS = new Set(['CRITICAL', 'EMERGENCY', 'FAILED']);
+// UNHEALTHY: drone_core's name for PX4's battery fault (battery_status faults or STATE_UNHEALTHY,
+// failsafe_flags.battery_unhealthy), which PX4 treats as a failed battery.
+const BATTERY_CRIT_WARNINGS = new Set(['CRITICAL', 'EMERGENCY', 'FAILED', 'UNHEALTHY']);
 
-/** crit: PX4 warning CRITICAL / EMERGENCY / FAILED or not enough flight time left; warn: PX4 warning LOW. */
+/** crit: PX4 warning CRITICAL / EMERGENCY / FAILED / UNHEALTHY or not enough flight time left; warn: PX4 warning LOW. */
 export function batteryLevel(d: FleetDrone | undefined): 'crit' | 'warn' | 'ok' {
   const w = (d?.battery.warning || '').toUpperCase();
   if (d?.battery.low_remaining_time || BATTERY_CRIT_WARNINGS.has(w)) return 'crit';
@@ -466,6 +467,19 @@ export function evaluateDroneReadiness(
       railWord: 'OFF',
       borderColor: 'var(--status-offline)',
       summary: seen,
+    };
+  }
+
+  // drone_core runs but gets nothing from PX4: everything PX4-derived is unknown, never shown as current
+  if (d.stale) {
+    return {
+      kind: 'blocked',
+      sortRank: 0,
+      badgeState: 'crit',
+      badgeText: 'CRIT · NO PX4 DATA',
+      railWord: 'CRT',
+      borderColor: 'var(--status-danger-solid)',
+      summary: d.stale_reason || 'PX4 data stale',
     };
   }
 

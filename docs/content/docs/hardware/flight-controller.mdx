@@ -34,7 +34,7 @@ DroneOS sits above it and interacts through the existing software interfaces in 
 | `TELEM3` | ground telemetry radio, if fitted (57600) | — |
 | `USB` | bench only (QGroundControl, parameters, firmware); PX4 refuses to arm with it attached | `/dev/px4-usb` |
 
-The parameters are in `config/px4/x500_companion.params`. Wiring, device names and the bench checklist are in [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment).
+The firmware is the official PX4 v1.18.0 release (`px4_fmu-v6c_default.px4` for the Pixhawk 6C, from the [v1.18.0 release page](https://github.com/PX4/PX4-Autopilot/releases/tag/v1.18.0)); DroneOS does not patch it. The parameters are in `config/px4/x500_companion.params`. Wiring, device names and the bench checklist are in [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment).
 
 ## Practical rule
 

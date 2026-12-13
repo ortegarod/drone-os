@@ -33,8 +33,8 @@ docker logs drone_core_node       # Services registered?
 
 **Fix:**
 ```bash
-rm -rf PX4-Autopilot/rootfs/*/log/
-rm -rf PX4-Autopilot/rootfs/log/
+rm -rf ~/PX4-Autopilot-1.18/build/px4_sitl_default/rootfs/*/log/
+rm -rf ~/PX4-Autopilot-1.18/build/px4_sitl_default/rootfs/log/
 ```
 
 These logs can accumulate to 100+ GB in long simulation sessions.

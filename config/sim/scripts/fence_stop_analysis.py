@@ -45,11 +45,17 @@ NON_GEOFENCE_FAILSAFE_FIELDS = (
     "vtol_fixed_wing_system_failure",
     "wind_limit_exceeded",
     "flight_time_limit_exceeded",
-    "local_position_accuracy_low",
+    "global_position_invalid_relaxed",
+    "position_accuracy_low",
+    "navigator_failure",
+    "parachute_unhealthy",
+    "remote_id_unhealthy",
+    "gnss_lost",
     "fd_critical_failure",
     "fd_esc_arming_failure",
     "fd_imbalanced_prop",
     "fd_motor_failure",
+    "fd_alt_loss",
 )
 
 
@@ -464,7 +470,19 @@ def load_ulog(source):
 
     params = _extract_params(ulog)
 
-    gp_t_all = [float(t) * 1e-6 for t in gp_ds["timestamp"]]
+    # PX4 v1.18 publishes vehicle_global_position also while it is invalid, with the validity in lat_lon_valid /
+    # alt_valid (msg/versioned/VehicleGlobalPosition.msg:18-19, src/modules/ekf2/EKF2.cpp:1328-1342); v1.15.4
+    # published valid positions only. Keep the valid rows (logs without the flags are taken as they are).
+    gp_keep = range(len(gp_ds["timestamp"]))
+    if "lat_lon_valid" in gp_ds:
+        gp_keep = [
+            i for i in gp_keep
+            if int(gp_ds["lat_lon_valid"][i]) and ("alt_valid" not in gp_ds or int(gp_ds["alt_valid"][i]))
+        ]
+        if not gp_keep:
+            raise ValueError("no valid vehicle_global_position samples (lat_lon_valid/alt_valid never set)")
+    gp_t_all = [float(gp_ds["timestamp"][i]) * 1e-6 for i in gp_keep]
+    gp_alt_raw = [float(gp_ds["alt"][i]) for i in gp_keep]
     lp_t_all = [float(t) * 1e-6 for t in lp_ds["timestamp"]]
     ff_t_all = [float(t) * 1e-6 for t in ff_ds["timestamp"]]
     vs_t_all = [float(t) * 1e-6 for t in vs_ds["timestamp"]]
@@ -514,17 +532,17 @@ def load_ulog(source):
                 fallback_home_alt = ref_alt
         if fallback_home_alt is None:
             idx_gp0 = min(bisect.bisect_left(gp_t_all, t_start), len(gp_t_all) - 1)
-            fallback_home_alt = float(gp_ds["alt"][idx_gp0])
+            fallback_home_alt = gp_alt_raw[idx_gp0]
 
-    gp_lat_all = [float(v) for v in gp_ds["lat"]]
-    gp_lon_all = [float(v) for v in gp_ds["lon"]]
+    gp_lat_all = [float(gp_ds["lat"][i]) for i in gp_keep]
+    gp_lon_all = [float(gp_ds["lon"][i]) for i in gp_keep]
     if hp_valid_t:
         gp_alt_agl_all = [
-            float(v) - float(_active_value_at(hp_valid_t, hp_valid_alt, t_g))
-            for t_g, v in zip(gp_t_all, gp_ds["alt"])
+            v - float(_active_value_at(hp_valid_t, hp_valid_alt, t_g))
+            for t_g, v in zip(gp_t_all, gp_alt_raw)
         ]
     else:
-        gp_alt_agl_all = [float(v) - fallback_home_alt for v in gp_ds["alt"]]
+        gp_alt_agl_all = [v - fallback_home_alt for v in gp_alt_raw]
     gp_t, (gp_lat, gp_lon, gp_alt_agl) = _slice_continuous(
         gp_t_all, [gp_lat_all, gp_lon_all, gp_alt_agl_all], t_start, t_end
     )
@@ -558,6 +576,10 @@ def load_ulog(source):
             if fname == "offboard_control_signal_lost" and cur_nav != NAV_STATE_OFFBOARD:
                 continue
             if fname == "manual_control_signal_lost" and rc_disabled:
+                continue
+            # PX4 v1.18 sets remote_id_unhealthy whenever no Open Drone ID system reports and acts on it only while
+            # armed with COM_ARM_ODID >= 3 (openDroneIDCheck.cpp:39-41, failsafe.cpp:633-636).
+            if fname == "remote_id_unhealthy" and int(params.get("COM_ARM_ODID", 3)) < 3:
                 continue
             other_fs.add(fname)
 

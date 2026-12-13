@@ -91,30 +91,30 @@ bool next_valid                   # triplet.next.valid
 float64 next_lat
 float64 next_lon
 
-# --- Attitude (/fmu/out/vehicle_attitude, PX4 v1.15.4 dds_topics.yaml:50; q = FRD body -> NED) ---
+# --- Attitude (/fmu/out/vehicle_attitude, PX4 v1.18 dds_topics.yaml:65-67; q = FRD body -> NED) ---
 float32 roll_deg                  # deg, right wing down positive; NaN until the first sample
 float32 pitch_deg                 # deg, nose up positive
 
-# --- Position health (/fmu/out/estimator_status_flags, dds_topics.yaml:26; EKF2 publishes ~1 Hz or on change, EKF2.cpp:1851-1852) ---
-bool position_trusted             # EKF aligned, fusing a horizontal position source (GPS/EV/flow/aux), not dead-reckoning,
-                                  # horizontal position not rejected, not fake position, flags < 3 s old
-string[] estimator_warnings       # short names (EstimatorStatusFlags.msg line):
+# --- Position health (/fmu/out/estimator_status_flags, PX4 v1.18 dds_topics.yaml:29-31, at most 5 Hz) ---
+bool position_trusted             # EKF aligned, fusing a horizontal position source (GNSS/EV/flow/aux), not dead-reckoning,
+                                  # GNSS not declared faulty, not fake position, flags < 3 s old
+string[] estimator_warnings       # short names (PX4 v1.18 EstimatorStatusFlags.msg line):
 #   dead_reckoning      cs_inertial_dead_reckoning (:36) or cs_wind_dead_reckoning (:37)
-#   no_position_aiding  none of cs_gps (:9), cs_ev_pos (:19), cs_opt_flow (:10), cs_aux_gpos (:45) while not cs_fake_pos
-#   gps_glitch          cs_gps and reject_hor_pos (:67) or reject_hor_vel (:65): GNSS rejected by the EKF innovation gate
-#   height_rejected     reject_ver_pos (:68)
+#   no_position_aiding  none of cs_gnss_pos (:9), cs_ev_pos (:19), cs_opt_flow (:10), cs_aux_gpos (:45) while not cs_fake_pos
+#   gps_fault           cs_gnss_fault (:52): EKF2 declared the GNSS measurements faulty
+#   height_source_fault cs_gnss_hgt_fault (:54) or cs_baro_fault (:50)
 #   tilt_not_aligned    !cs_tilt_align (:7)     yaw_not_aligned  !cs_yaw_align (:8)
-#   heading_rejected    reject_yaw (:69)
 #   mag_fault           cs_mag_fault (:25)      mag_interference cs_mag_field_disturbed (:23)
-#   mag_fusion_error    fs_bad_mag_x/y/z, fs_bad_hdg, fs_bad_mag_decl (:49-53)
-#   accel_clipping      fs_bad_acc_clipping (:60)  accel_bias fs_bad_acc_bias (:58)  accel_vertical_bad fs_bad_acc_vertical (:59)
-#   gps_yaw_fault       cs_gps_yaw_fault (:34)  rangefinder_fault cs_rng_fault (:35)
+#   mag_fusion_error    fs_bad_mag_x/y/z, fs_bad_hdg, fs_bad_mag_decl
+#   accel_clipping      fs_bad_acc_clipping     accel_vertical_bad fs_bad_acc_vertical
+#   gps_yaw_fault       cs_gnss_yaw_fault (:34)  rangefinder_fault cs_rng_fault (:35)
+#   (v1.18 dropped the per-observation innovation rejections reject_* and fs_bad_acc_bias from this message.)
 #   estimator_stale     no estimator_status_flags for > 3 s
 
-# --- PX4 Home (<px4_namespace>out/home_position: PX4 v1.18 bridge, home_publisher on v1.15.4) ---
+# --- PX4 Home (<px4_namespace>out/home_position_v1, PX4 v1.18 dds_topics.yaml:103-105; published on change) ---
 # The point PX4 RTL, geofence distance/height limits and relative-altitude commands use. Moves with the
 # landed, disarmed vehicle. home_position_valid above is PX4's failsafe flag; home_valid is this data.
-bool home_valid                   # valid_hpos && valid_alt && valid_lpos and last message <= 5 s old
+bool home_valid                   # valid_hpos && valid_alt && valid_lpos
 float64 home_lat                  # deg WGS84 (last received; NaN before the first message)
 float64 home_lon                  # deg WGS84
 float32 home_alt_amsl             # m AMSL
@@ -130,11 +130,18 @@ float32 height_above_home         # m, up positive = home_z - local_z; NaN when 
 #   armed, on the ground after takeoff (waiting for auto-disarm) -> LANDED; armed with the land detector input
 #   missing or > 3 s old -> UNKNOWN; no vehicle_status yet -> UNKNOWN.
 bool landed_state_valid           # landing_state != UNKNOWN
-string landed_source              # estimator_status_flags (cs_in_air, PX4 v1.15.4) or vehicle_land_detected (v1.18)
+string landed_source              # PX4 topic of the landed state: vehicle_land_detected
 bool disarmed_in_air              # PX4 disarmed while its land detector said "in air" (or while the landed state was
-                                  # unknown, for a kill switch / lockdown / failure detector disarm); cleared on arm
+                                  # unknown, for a kill switch / failsafe disarm); cleared on arm
 string last_disarm_reason         # vehicle_status.latest_disarming_reason at the last disarm (e.g. KILL_SWITCH,
-                                  # AUTO_DISARM_LAND, COMMAND_EXTERNAL); "" until drone_core sees a disarm
+                                  # LANDING, COMMAND_EXTERNAL, FAILSAFE); "" until drone_core sees a disarm
 
 # --- Detect-and-avoid episode state (drone_core) ---
 string traffic_state              # "", "ALERT", "AVOIDING", "RECOVERING"
+
+# PX4 data freshness. When vehicle_status, failsafe_flags or battery_status stop arriving for more than 1.5 s
+# (PX4 sends each at least every 500 ms), the fields taken from them are reported UNKNOWN/invalid, can_arm is false
+# and px4_data_problem says which topic is how old (also added to critical_failures). nav_state and arming_state
+# keep the last values PX4 reported (so a drone that was flying still counts as armed), not current while this is set.
+float32 px4_data_age_s      # seconds since the last vehicle_status; -1 before the first one
+string px4_data_problem     # empty while PX4 data is current

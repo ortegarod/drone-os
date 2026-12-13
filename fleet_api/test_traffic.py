@@ -607,7 +607,7 @@ def test_dead_reckoning_escalates_tier_and_typed_feed_roundtrips_into_bridge():
 
     bridge = tb.TrafficBridge("drone1")
     bridge.on_own_state({"lat": LAT, "lon": LON, "valid": True, "own_hae_valid": True, "own_alt_hae_m": 270.0}, now=100.0)
-    bridge.on_px4_altitude(300.0, now=100.0)
+    bridge.on_px4_pressure(tb.dg.pressure_from_pressure_alt(300.0), now=100.0)  # SCALED_PRESSURE.press_abs (hPa)
     assert bridge.on_feed_msg(pubs[-1][1], now=100.0) is True
     sent = bridge.adsb_to_send(now=100.0)
     assert len(sent) == 1

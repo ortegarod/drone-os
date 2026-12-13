@@ -46,7 +46,7 @@ The exact integration details depend on your platform, but the architecture stay
 
 Before deploying DroneOS on the companion computer, you need:
 
-1. **Pixhawk flight controller running PX4 v1.15.4** (the X500 v2 kit ships a Pixhawk 6C).
+1. **Pixhawk flight controller running the official PX4 v1.18.0 release** (the X500 v2 kit ships a Pixhawk 6C). DroneOS does not patch the flight firmware. Download `px4_fmu-v6c_default.px4` from the [PX4 v1.18.0 release](https://github.com/PX4/PX4-Autopilot/releases/tag/v1.18.0) and flash it from QGroundControl (*Vehicle Setup > Firmware > Advanced settings > Custom firmware file*). The preflight check compares the version PX4 reports with `px4_firmware_version` (`"1.18.0"`) in `config/bvlos_release.json`.
 2. **Raspberry Pi 5 (Ubuntu 22.04+)** with Docker, Docker Compose and the VPN connected.
 3. **Two serial links** from the Pixhawk to the Pi, wired as below.
 4. **Serial permissions** on the Pi: `sudo usermod -a -G dialout $USER`, then log out and back in.
@@ -73,7 +73,7 @@ Both links are 3.3 V logic. If you only have adapters without RTS/CTS, the hub c
 
 ## PX4 Parameters
 
-Load [`config/px4/x500_companion.params`](https://github.com/ortegarod/drone-os/blob/main/config/px4/x500_companion.params) in QGroundControl over USB (*Vehicle Setup > Parameters > Tools > Load from file*) and reboot the flight controller. It sets:
+Load [`config/px4/x500_companion.params`](https://github.com/ortegarod/drone-os/blob/main/config/px4/x500_companion.params), the parameter baseline for PX4 v1.18.0, in QGroundControl over USB (*Vehicle Setup > Parameters > Tools > Load from file*) and reboot the flight controller. It sets:
 
 ```ini
 UXRCE_DDS_CFG   = 102     # uXRCE-DDS client on TELEM2
@@ -192,17 +192,18 @@ droneos land drone1
 
 Run this once per airframe, and again after rewiring or a PX4 upgrade. Props off, battery or bench supply connected, GPS lock for the log steps (PX4 dates its logs from GPS time). Record the measured values in the table at the end.
 
-1. **Wiring.** `TELEM2` and `TELEM1` each wired with TX, RX, CTS, RTS and GND to their adapter or Pi UART; the radio, if any, on `TELEM3`. Photograph the connectors.
-2. **Device names.** Run `scripts/hw/write_udev_rules.sh` as above. `ls -l /dev/px4-dds /dev/px4-mavlink` resolve. Unplug and replug both adapters: the names come back the same.
-3. **Parameters.** Load `config/px4/x500_companion.params` over USB and reboot. In QGroundControl check `MAV_0_CONFIG=101`, `MAV_0_MODE=2`, `SER_TEL1_BAUD=921600`, `UXRCE_DDS_CFG=102`, `SER_TEL2_BAUD=921600`, `UXRCE_DDS_PTCFG=1`, `CBRK_USB_CHK=0`. **Unplug USB.**
-4. **DDS link.** Start the stack. `docker logs micro_agent_service` shows the session established. In the MAVLink console (QGroundControl over the radio), `uxrce_dds_client status` shows the agent connected with few or no errors after 10 minutes. From the `rosbridge_server_prod` container, `ros2 topic hz /fmu/out/vehicle_odometry` stays steady for 10 minutes.
-5. **MAVLink link.** In the MAVLink console, `mavlink status` lists the `TELEM1` instance in Onboard mode with a 46080 B/s rate, **flow control on**, and no transmit errors after 10 minutes. `docker logs mavlink_router_service` shows `PX4 link ok` every 10 s. `mavlink_rx_age_s` in `/drone1/capabilities` stays under 1.5 s. Home becomes valid after GPS lock.
-6. **USB check.** With USB plugged in, arming is refused with "Flying with USB is not safe". With USB unplugged, arming works.
-7. **Flight log download.** Arm for 5 minutes (props off), then disarm. The flight record shows `px4_ulog_status` `pending` until the download finishes, then `ok`. Record `px4_ulog_size`, `px4_ulog_download_s` and `px4_ulog_rate_Bps`. Expect roughly 10-15 MB in 2.5-5 minutes at 921600 (about 50-70 kB/s of log data). Pull the same log from the SD card or with QGroundControl's log download and check its SHA-256 equals `px4_ulog_sha256`. If the measured rate is far below 45 kB/s, check flow control (step 5) before anything else.
-8. **Cable pull.** Disarmed, pull the `TELEM1` connector: within 5 s the preflight check fails with "PX4 MAVLink link stale" and Home goes invalid; plug it back in and both clear within 10 s. Pull the `TELEM2` connector: drone_core reports the PX4 link stale and QGroundControl (over the radio) shows the datalink lost.
-9. **Power cycle.** Reboot the Pi and the flight controller, in either order, three times. Both links come back without manual steps.
-10. **DDS stays on the drone.** On the Pi, `ss -ulpn | grep -E ':7[4-9][0-9]{2}\b'` shows DDS sockets only on `127.0.0.1` (and the `239.255.0.1` multicast group), none on `0.0.0.0`. `sudo timeout 120 tcpdump -ni <interface> 'udp and portrange 7400-7700'` captures 0 packets on Wi-Fi, cellular and VPN interfaces while the stack runs.
-11. **Faster TELEM1 (optional).** Repeat step 7 at `SER_TEL1_BAUD=1500000` and `3000000` and keep the higher rate only if `mavlink status` shows no errors for 30 minutes.
+1. **Firmware.** PX4 reports v1.18.0 (official release build): QGroundControl's *Analyze Tools > MAVLink Console* `ver all` shows `PX4 version: Release 1.18.0` (PX4 `src/systemcmds/ver/ver.cpp:214`). DroneOS's preflight compares the running PX4 version with `px4_firmware_version` `"1.18.0"` in `config/bvlos_release.json`.
+2. **Wiring.** `TELEM2` and `TELEM1` each wired with TX, RX, CTS, RTS and GND to their adapter or Pi UART; the radio, if any, on `TELEM3`. Photograph the connectors.
+3. **Device names.** Run `scripts/hw/write_udev_rules.sh` as above. `ls -l /dev/px4-dds /dev/px4-mavlink` resolve. Unplug and replug both adapters: the names come back the same.
+4. **Parameters.** Load `config/px4/x500_companion.params` over USB and reboot. In QGroundControl check `MAV_0_CONFIG=101`, `MAV_0_MODE=2`, `SER_TEL1_BAUD=921600`, `UXRCE_DDS_CFG=102`, `SER_TEL2_BAUD=921600`, `UXRCE_DDS_PTCFG=1`, `CBRK_USB_CHK=0`. **Unplug USB.**
+5. **DDS link.** Start the stack. `docker logs micro_agent_service` shows the session established. In the MAVLink console (QGroundControl over the radio), `uxrce_dds_client status` shows the agent connected with few or no errors after 10 minutes. From the `rosbridge_server_prod` container, `ros2 topic hz /fmu/out/vehicle_odometry` stays steady for 10 minutes.
+6. **MAVLink link.** In the MAVLink console, `mavlink status` lists the `TELEM1` instance in Onboard mode with a 46080 B/s rate, **flow control on**, and no transmit errors after 10 minutes. `docker logs mavlink_router_service` shows `PX4 link ok` every 10 s. `mavlink_rx_age_s` in `/drone1/capabilities` stays under 1.5 s. Home becomes valid after GPS lock.
+7. **USB check.** With USB plugged in, arming is refused with "Flying with USB is not safe". With USB unplugged, arming works.
+8. **Flight log download.** Arm for 5 minutes (props off), then disarm. The flight record shows `px4_ulog_status` `pending` until the download finishes, then `ok`. Record `px4_ulog_size`, `px4_ulog_download_s` and `px4_ulog_rate_Bps`. Expect roughly 10-15 MB in 2.5-5 minutes at 921600 (about 50-70 kB/s of log data). Pull the same log from the SD card or with QGroundControl's log download and check its SHA-256 equals `px4_ulog_sha256`. If the measured rate is far below 45 kB/s, check flow control (step 6) before anything else.
+9. **Cable pull.** Disarmed, pull the `TELEM1` connector: within 5 s the preflight check fails with "PX4 MAVLink link stale" and Home goes invalid; plug it back in and both clear within 10 s. Pull the `TELEM2` connector: drone_core reports the PX4 link stale and QGroundControl (over the radio) shows the datalink lost.
+10. **Power cycle.** Reboot the Pi and the flight controller, in either order, three times. Both links come back without manual steps.
+11. **DDS stays on the drone.** On the Pi, `ss -ulpn | grep -E ':7[4-9][0-9]{2}\b'` shows DDS sockets only on `127.0.0.1` (and the `239.255.0.1` multicast group), none on `0.0.0.0`. `sudo timeout 120 tcpdump -ni <interface> 'udp and portrange 7400-7700'` captures 0 packets on Wi-Fi, cellular and VPN interfaces while the stack runs.
+12. **Faster TELEM1 (optional).** Repeat step 8 at `SER_TEL1_BAUD=1500000` and `3000000` and keep the higher rate only if `mavlink status` shows no errors for 30 minutes.
 
 | Measured | Value |
 |---|---|

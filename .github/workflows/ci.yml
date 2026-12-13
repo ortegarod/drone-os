@@ -88,6 +88,10 @@ jobs:
         run: pip install pytest pyyaml
       - name: Run deployment config tests
         run: python -m pytest -q scripts/ci
+      - name: Run sim PX4 and gz model patch guards (SITL-only code, no check or param changes)
+        run: python -m pytest -q config/sim/scripts/test_px4_patches.py
+      - name: Run the sim Home pad spacing check (landing-check footprints >= 10 m apart)
+        run: python -m pytest -q config/sim/scripts/test_pad_spacing.py
 
   compose-check:
     name: VPS compose secrets

@@ -18,10 +18,11 @@ from test_app import FakeFleet, FakePlugins, SITE, _square, _ll
 ADMIN = {"Authorization": "Bearer tr"}
 PILOT = {"Authorization": "Bearer ta"}
 PARAMS = {"NAV_DLL_ACT": 2, "COM_DL_LOSS_T": 10, "COM_FAIL_ACT_T": 5.0, "COM_OBL_RC_ACT": 3, "COM_LOW_BAT_ACT": 3,
-          "GF_ACTION": 3, "GF_MAX_VER_DIST": 50.0, "GF_PREDICT": 0, "RTL_TYPE": 0, "RTL_RETURN_ALT": 30.0,
+          "COM_DLL_EXCEPT": 0,
+          "GF_ACTION": 3, "GF_MAX_VER_DIST": 50.0, "RTL_TYPE": 0, "RTL_RETURN_ALT": 30.0,
           "RTL_MIN_DIST": 10.0, "RTL_CONE_ANG": 45, "EKF2_HGT_REF": 1,
           "EKF2_BARO_CTRL": 1, "EKF2_BARO_NOISE": 3.5, "EKF2_NOAID_TOUT": 5000000, "COM_ARM_WO_GPS": 0,
-          "COM_POSCTL_NAVL": 1, "COM_POS_FS_EPH": 5.0, "COM_POS_FS_DELAY": 1, "MPC_LAND_SPEED": 0.7,
+          "COM_POS_FS_EPH": 5.0, "MPC_LAND_SPEED": 0.7,
           "MPC_XY_VEL_MAX": 8.0, "MPC_ACC_HOR": 3.0, "MPC_JERK_AUTO": 4.0,
           "MPC_Z_VEL_MAX_UP": 3.0, "MPC_ACC_DOWN_MAX": 3.0,
           "NAV_TRAFF_AVOID": 1, "NAV_TRAFF_A_HOR": 610, "NAV_TRAFF_A_VER": 76,
@@ -41,15 +42,15 @@ def g(tmp_path, monkeypatch):
                            gps_satellites_used=12, gps_hdop=0.7, battery_remaining=0.9, can_arm=True,
                            battery_time_remaining=1080.0)   # PX4: 90% of 5000 mAh at BAT_AVRG_CURRENT 15 A
     f.states["drone1"]["battery_remaining"] = 0.9
-    caps = {"px4_firmware_version": "1.15.4", "px4_git_sha": "99c40407ff", "drone_core_git_sha": "3e9825784c02",
+    caps = {"px4_firmware_version": "1.18.0", "px4_git_sha": "99c40407ff", "drone_core_git_sha": "3e9825784c02",
             "px4_params": dict(PARAMS), "onboard_logger_ok": True,
             "remote_id": {"status_ok": True, "error": "", "com_arm_odid": 2},
             "modes": [{"name": "PATROL", "nav_state": 23, "registered": True, "heartbeat_fresh": True, "version": None,
                        "daa_check_registered": True, "problem": ""}]}
     f.caps = {"drone1": json.loads(json.dumps(caps)), "drone2": json.loads(json.dumps(caps))}
     f.capabilities = lambda n: f.caps.get(n)
-    f.lz = {n: {"registered": True, "registration_problem": "", "state": "IDLE", "event_seq": 0, "message": "",
-                "pads_valid": True, "detector_ok": True}
+    f.lz = {n: {"registered": True, "registration_problem": "", "daa_check_registered": True, "daa_check_problem": "",
+                "state": "IDLE", "event_seq": 0, "message": "", "pads_valid": True, "detector_ok": True}
             for n in ("drone1", "drone2")}
     f.lz_status = lambda n: f.lz.get(n)
     pushed = {}
@@ -93,7 +94,7 @@ def test_preflight_baro_noise_default_passes(g):
 
     f, c, a = g
     bundled = json.loads((Path(preflight.BUNDLED)).read_text(encoding="utf-8"))
-    assert bundled["px4_params"]["EKF2_BARO_NOISE"] == 3.5          # PX4 v1.15.4 default (ekf2/module.yaml)
+    assert bundled["px4_params"]["EKF2_BARO_NOISE"] == 3.5          # PX4 v1.18 default (ekf2/params_barometer.yaml:33)
     f.caps["drone1"]["px4_params"]["EKF2_BARO_NOISE"] = 3.5
     assert pf(c)["ready"] is True
     f.caps["drone1"]["px4_params"]["EKF2_BARO_NOISE"] = 15.0
@@ -413,7 +414,9 @@ def test_gps_degradation_alerts_the_pilot_and_recovery_is_announced(g):
 
 
 def test_onboard_checks_fail_until_px4_has_the_registrations_again(g):
-    # PX4 v1.15.4 drops a registration silently when its node stops answering; the nodes report it until they have
+    import fleet as fleetmod
+
+    # PX4 v1.18 drops a registration silently when its node stops answering; the nodes report it until they have
     # registered again (on the ground). The pre-flight check fails for exactly that time.
     f, c, a = g
     assert pf(c)["ready"] is True
@@ -435,13 +438,52 @@ def test_onboard_checks_fail_until_px4_has_the_registrations_again(g):
     assert "drone_patrol not reporting" in next(x for x in pf(c)["checks"] if x["id"] == "onboard_checks")["detail"]
     f.caps["drone1"]["modes"] = [patrol]
 
+    # drone_landing stalled: drone_core says so within its 1 s, while the lz_status the fleet API last received is
+    # still inside LZ_STATUS_STALE_S and still says both registrations are in force.
+    f.caps["drone1"]["landing"] = {"heartbeat_fresh": False}
+    r = pf(c)
+    assert r["failing"] == ["onboard_checks"], r["checks"]
+    assert next(x for x in r["checks"] if x["id"] == "onboard_checks")["detail"] == \
+        "drone_landing heartbeat stale: onboard landing-spot check and DAA_LANDING arming check unknown"
+    f.caps["drone1"]["landing"] = {"heartbeat_fresh": True}
+    assert pf(c)["ready"] is True
+    rf = fleetmod.RosFleet("127.0.0.1", 9090)                         # the real RosFleet keeps the field
+    rf._on_caps("drone1", {"data": json.dumps({"modes": [], "landing": {"heartbeat_fresh": False}})})
+    assert rf.capabilities("drone1")["landing"] == {"heartbeat_fresh": False}
+
+
     f.lz["drone1"].update(registered=False, registration_problem="PX4 dropped the LZ_CHECK mode (unregistered or unresponsive)")
     r = pf(c)
     assert r["failing"] == ["onboard_checks"] and "LZ_CHECK" in next(x for x in r["checks"] if x["id"] == "onboard_checks")["detail"]
     f.lz["drone1"] = None
     assert "drone_landing not reporting" in next(x for x in pf(c)["checks"] if x["id"] == "onboard_checks")["detail"]
-    f.lz["drone1"] = {"registered": True, "registration_problem": "", "pads_valid": True, "detector_ok": True}
+    f.lz["drone1"] = {"registered": True, "registration_problem": "", "daa_check_registered": True,
+                      "daa_check_problem": "", "pads_valid": True, "detector_ok": True}
     assert pf(c)["ready"] is True
+
+
+def test_onboard_checks_fail_while_the_second_daa_check_is_lost(g):
+    # drone_landing's DAA_LANDING is the second DAA arming check (drone_patrol's DAA_PATROL the first). Losing either
+    # one fails pre-flight with the node's own reason, like PATROL and LZ_CHECK.
+    f, c, a = g
+    f.lz["drone1"].update(daa_check_registered=False,
+                          daa_check_problem="PX4 dropped the DAA_LANDING DAA arming check; registering it again")
+    r = pf(c)
+    assert r["ready"] is False and r["failing"] == ["onboard_checks"], r["checks"]
+    assert next(x for x in r["checks"] if x["id"] == "onboard_checks")["detail"] == \
+        "PX4 dropped the DAA_LANDING DAA arming check; registering it again"
+    f.lz["drone1"].update(daa_check_problem="")
+    assert next(x for x in pf(c)["checks"] if x["id"] == "onboard_checks")["detail"] == \
+        "DAA_LANDING DAA arming check not in force in PX4"
+    del f.lz["drone1"]["daa_check_registered"]                     # not reported: unknown, fails closed
+    assert pf(c)["failing"] == ["onboard_checks"]
+    f.lz["drone1"].update(daa_check_registered=True)
+    assert pf(c)["ready"] is True
+    # Both DAA checks lost: both reasons.
+    f.caps["drone1"]["modes"][0].update(daa_check_registered=False, problem="PX4 dropped the DAA_PATROL DAA arming check")
+    f.lz["drone1"].update(daa_check_registered=False, daa_check_problem="PX4 dropped the DAA_LANDING DAA arming check")
+    assert next(x for x in pf(c)["checks"] if x["id"] == "onboard_checks")["detail"] == \
+        "PX4 dropped the DAA_PATROL DAA arming check; PX4 dropped the DAA_LANDING DAA arming check"
 
 
 def test_onboard_registration_dropped_in_flight_alerts_the_pilot(g):
@@ -458,11 +500,14 @@ def test_onboard_registration_dropped_in_flight_alerts_the_pilot(g):
     f.lz["drone1"].update(registered=False, registration_problem="PX4 dropped the LZ_CHECK mode (unregistered or unresponsive)")
     a.state.onboard_check_tick()
     assert "LZ_CHECK" in _log(c, "onboard_check_lost")[0]["message"]
+    f.lz["drone1"].update(daa_check_registered=False, daa_check_problem="PX4 dropped the DAA_LANDING DAA arming check")
+    a.state.onboard_check_tick()
+    assert "DAA_LANDING" in _log(c, "onboard_check_lost")[0]["message"]
     # Landed and disarmed: the nodes register again; the episode just ends (pre-flight shows it meanwhile).
     f.states["drone1"].update(arming_state="DISARMED")
     a.state.onboard_check_tick()
     assert not _log(c, "onboard_check_restored")
-    assert len(_log(c, "onboard_check_lost")) == 2
+    assert len(_log(c, "onboard_check_lost")) == 3
 
 
 def test_preflight_never_waits_for_a_slow_adsb_fetch(g):
@@ -810,7 +855,7 @@ def test_preflight_rejects_live_mpc_xy_vel_max_above_pin(g):
     detail = next(x for x in r["checks"] if x["id"] == "px4_params")["detail"]
     assert "MPC_XY_VEL_MAX" in detail
 
-    # Speeds are "max" pins (lower values pass); accelerations, jerk and GF_PREDICT are exact pins.
+    # Speeds are "max" pins (lower values pass); accelerations and jerk are exact pins.
     f.caps["drone1"]["px4_params"].update(MPC_XY_VEL_MAX=6.0, MPC_Z_VEL_MAX_UP=2.0)
     assert pf(c)["ready"] is True
 
@@ -819,7 +864,7 @@ def test_preflight_rejects_live_mpc_xy_vel_max_above_pin(g):
         ("MPC_JERK_AUTO", 8.0),
         ("MPC_Z_VEL_MAX_UP", 4.0),
         ("MPC_ACC_DOWN_MAX", 2.0),
-        ("GF_PREDICT", 1),
+        ("COM_DLL_EXCEPT", 4),
     ):
         saved = f.caps["drone1"]["px4_params"][key]
         try:
@@ -838,7 +883,10 @@ def test_preflight_rejects_live_mpc_xy_vel_max_above_pin(g):
     assert sim_kv.get("MPC_JERK_AUTO") == 4
     assert sim_kv.get("MPC_Z_VEL_MAX_UP") == 3
     assert sim_kv.get("MPC_ACC_DOWN_MAX") == 3
-    assert sim_kv.get("GF_PREDICT") == 0
+    assert sim_kv.get("COM_DLL_EXCEPT") == 0
+    # PX4 v1.18 removed these params; "param set-default" on them would fail and a pin could never pass.
+    for removed in ("GF_PREDICT", "COM_POS_FS_DELAY", "COM_POSCTL_NAVL", "COM_FLTT_LOW_ACT"):
+        assert removed not in sim_kv, removed
 
 
 def test_max_speed_mps_reads_manifest_pin_and_warns_once_on_fallback(tmp_path, monkeypatch, caplog):
@@ -898,7 +946,7 @@ def test_software_fails_on_mavlink_age_over_5s(g):
     import fleet as fleetmod
 
     rf = fleetmod.RosFleet("127.0.0.1", 9090)
-    rf._on_caps("drone1", {"data": json.dumps({"px4_firmware_version": "1.15.4", "px4_link_ok": True})})
+    rf._on_caps("drone1", {"data": json.dumps({"px4_firmware_version": "1.18.0", "px4_link_ok": True})})
     rf._on_companion_status("drone1", {"data": json.dumps({"mavlink_rx_age_s": 0.6})})
     assert rf.capabilities("drone1")["mavlink_rx_age_s"] == 0.6
     # If px4_companion_status stops arriving for 4.6 s (e.g. spooler/probe stopped), age advances past 5 s
@@ -941,7 +989,9 @@ def test_uxrce_dds_ptcfg_and_cbrk_usb_chk_pins_enforced(g):
     baseline = run_sh[run_sh.index("  px4-baseline)"):]
     baseline = baseline[:baseline.index(";;\n")]
     assert "px4_params.txt" in baseline and "set-default" in baseline
-    assert "restart_module uxrce_dds_client" in baseline and "restart_module navigator" in baseline
+    # UXRCE_DDS_PTCFG is read at session setup, so the client restarts; PX4 v1.18's navigator re-reads NAV_TRAFF_* on
+    # every parameter update and is not restarted.
+    assert "restart_module uxrce_dds_client" in baseline and "restart_module navigator" not in baseline
     for script in ("sim_up.sh", "respawn_drone.sh"):
         assert "set-default" not in (scripts / script).read_text(encoding="utf-8"), script
 

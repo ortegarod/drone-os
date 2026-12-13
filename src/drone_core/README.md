@@ -155,10 +155,10 @@ ros2 service call /drone1/set_position drone_interfaces/srv/SetPosition "{x: 0.0
 ### Monitoring
 ```bash
 # View drone status
-ros2 topic echo /px4_1/fmu/out/vehicle_status
+ros2 topic echo /px4_1/fmu/out/vehicle_status_v4
 
 # Monitor position
-ros2 topic echo /px4_1/fmu/out/vehicle_local_position
+ros2 topic echo /px4_1/fmu/out/vehicle_local_position_v1
 ```
 
 ### Capabilities and Onboard Traffic Avoidance

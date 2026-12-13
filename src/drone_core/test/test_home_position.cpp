@@ -1,3 +1,4 @@
+#include "drone_core/utils/px4_topic.hpp"
 #include <gtest/gtest.h>
 #include <rclcpp/rclcpp.hpp>
 
@@ -16,7 +17,7 @@
 #include <drone_interfaces/srv/goto_location.hpp>
 #include <drone_interfaces/srv/orbit.hpp>
 #include <drone_interfaces/srv/takeoff.hpp>
-#include <px4_msgs/msg/estimator_status_flags.hpp>
+#include <px4_msgs/msg/vehicle_land_detected.hpp>
 #include <px4_msgs/msg/home_position.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <px4_msgs/msg/vehicle_command.hpp>
@@ -76,12 +77,44 @@ px4_msgs::msg::VehicleLocalPosition make_lpos(float z) {
 
 }  // namespace
 
-// Home is valid only with all three PX4 flags and a message <= 5 s old; stale -> invalid with a reason.
-TEST(DroneStateHomeTest, ValidOnlyWithAllFlagsAndFreshThenStale) {
+// Before PX4's home_position_v1 says anything (PX4 publishes it only on a change, with no sample for late joiners),
+// Home comes from home_publisher's unversioned out/home_position; from PX4's first message on, only PX4's counts.
+TEST(DroneStateHomeTest, Px4TopicWinsOverTheHomePublisherFallback) {
+    auto node = std::make_shared<rclcpp::Node>("test_home_fallback_node");
+    DroneState state(node.get(), "/t_hfb_px4/fmu/", "t_hfb");
+    auto px4_pub = node->create_publisher<px4_msgs::msg::HomePosition>(
+        "/t_hfb_px4/fmu/out/home_position" + drone_core::px4_topic_suffix<px4_msgs::msg::HomePosition>(),
+        rclcpp::QoS(1).best_effort());
+    auto fallback_pub = node->create_publisher<px4_msgs::msg::HomePosition>(
+        "/t_hfb_px4/fmu/out/home_position", rclcpp::QoS(1).best_effort());
+    ASSERT_NE(std::string(px4_pub->get_topic_name()), std::string(fallback_pub->get_topic_name()));
+
+    auto fb = make_home();
+    fb.update_count = 1;
+    ASSERT_TRUE(spin_nodes_until({node}, [&]() { fallback_pub->publish(fb); return state.get_home().valid; }));
+    EXPECT_EQ(state.get_home().update_count, 1u);
+
+    auto px4 = make_home();
+    px4.lat = 47.40;
+    px4.update_count = 7;
+    ASSERT_TRUE(spin_nodes_until({node}, [&]() { px4_pub->publish(px4); return state.get_home().update_count == 7u; }));
+    EXPECT_DOUBLE_EQ(state.get_home().lat, 47.40);
+
+    fb.valid_hpos = false;   // home_publisher's copy (stale, other counter) no longer counts
+    for (int k = 0; k < 5; ++k) {
+        fallback_pub->publish(fb);
+        spin_nodes_until({node}, [] { return false; }, 50ms);
+    }
+    EXPECT_TRUE(state.get_home().valid);
+    EXPECT_EQ(state.get_home().update_count, 7u);
+}
+
+// Home is valid only with all three PX4 flags; PX4 v1.18 publishes it only on a change, so its age doesn't count.
+TEST(DroneStateHomeTest, ValidOnlyWithAllFlagsAndStaysValidWithoutRepeats) {
     auto node = std::make_shared<rclcpp::Node>("test_home_valid_node");
     DroneState state(node.get(), "/t_home_px4/fmu/", "t_home");
     auto home_pub = node->create_publisher<px4_msgs::msg::HomePosition>(
-        "/t_home_px4/fmu/out/home_position", rclcpp::QoS(1).best_effort());
+        "/t_home_px4/fmu/out/home_position" + drone_core::px4_topic_suffix<px4_msgs::msg::HomePosition>(), rclcpp::QoS(1).best_effort());
 
     DroneState::HomeData h = state.get_home();
     EXPECT_FALSE(h.valid);
@@ -113,13 +146,12 @@ TEST(DroneStateHomeTest, ValidOnlyWithAllFlagsAndFreshThenStale) {
     EXPECT_FLOAT_EQ(h.z, -0.75f);
     EXPECT_EQ(h.update_count, 3u);
 
-    std::this_thread::sleep_for(4500ms);
-    EXPECT_TRUE(state.get_home().valid);   // 4.5 s old: still valid
-    std::this_thread::sleep_for(700ms);
+    // PX4 v1.18 publishes Home only when it changes (HomePosition.cpp:136-137): an old Home is still PX4's Home
+    std::this_thread::sleep_for(5200ms);
     h = state.get_home();
-    EXPECT_FALSE(h.valid);
-    EXPECT_NE(h.problem.find("home_position stale"), std::string::npos) << h.problem;
-    EXPECT_DOUBLE_EQ(h.lat, 47.3977419);   // last values kept, only marked invalid
+    EXPECT_TRUE(h.valid);
+    EXPECT_EQ(h.problem, "");
+    EXPECT_DOUBLE_EQ(h.lat, 47.3977419);
 }
 
 // DroneState carries the Home fields; height_above_home = home_z - local_z, NaN while Home is invalid.
@@ -127,9 +159,9 @@ TEST(DroneStateHomeTest, DroneStateMessageCarriesHomeAndHeightAboveHome) {
     auto node = std::make_shared<rclcpp::Node>("test_home_msg_node");
     DroneState state(node.get(), "/t_hmsg_px4/fmu/", "t_hmsg");
     auto home_pub = node->create_publisher<px4_msgs::msg::HomePosition>(
-        "/t_hmsg_px4/fmu/out/home_position", rclcpp::QoS(1).best_effort());
+        "/t_hmsg_px4/fmu/out/home_position" + drone_core::px4_topic_suffix<px4_msgs::msg::HomePosition>(), rclcpp::QoS(1).best_effort());
     auto lpos_pub = node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-        "/t_hmsg_px4/fmu/out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+        "/t_hmsg_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(1).best_effort());
     drone_interfaces::msg::DroneState latest;
     int count = 0;
     auto sub = node->create_subscription<drone_interfaces::msg::DroneState>(
@@ -184,15 +216,15 @@ protected:
                 if (emulate_modes) emulate_px4(req->request, res->reply);
             });
         status_pub = px4->create_publisher<px4_msgs::msg::VehicleStatus>(
-            "/t_hctl_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+            "/t_hctl_px4/fmu/out/vehicle_status" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
         gpos_pub = px4->create_publisher<px4_msgs::msg::VehicleGlobalPosition>(
-            "/t_hctl_px4/fmu/out/vehicle_global_position", rclcpp::QoS(1).best_effort());
+            "/t_hctl_px4/fmu/out/vehicle_global_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleGlobalPosition>(), rclcpp::QoS(1).best_effort());
         lpos_pub = px4->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-            "/t_hctl_px4/fmu/out/vehicle_local_position", rclcpp::QoS(1).best_effort());
+            "/t_hctl_px4/fmu/out/vehicle_local_position" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLocalPosition>(), rclcpp::QoS(1).best_effort());
         home_pub = px4->create_publisher<px4_msgs::msg::HomePosition>(
-            "/t_hctl_px4/fmu/out/home_position", rclcpp::QoS(1).best_effort());
-        flags_pub = px4->create_publisher<px4_msgs::msg::EstimatorStatusFlags>(
-            "/t_hctl_px4/fmu/out/estimator_status_flags", rclcpp::QoS(1).best_effort());
+            "/t_hctl_px4/fmu/out/home_position" + drone_core::px4_topic_suffix<px4_msgs::msg::HomePosition>(), rclcpp::QoS(1).best_effort());
+        flags_pub = px4->create_publisher<px4_msgs::msg::VehicleLandDetected>(
+            "/t_hctl_px4/fmu/out/vehicle_land_detected" + drone_core::px4_topic_suffix<px4_msgs::msg::VehicleLandDetected>(), rclcpp::QoS(1).best_effort());
         goto_cli = px4->create_client<drone_interfaces::srv::GotoLocation>("/t_hctl/goto_location");
         orbit_cli = px4->create_client<drone_interfaces::srv::Orbit>("/t_hctl/orbit");
         state_cli = px4->create_client<drone_interfaces::srv::GetState>("/t_hctl/get_state");
@@ -220,11 +252,12 @@ protected:
         vs.takeoff_time = sim_armed ? sim_takeoff_time : 0;
         status_pub->publish(vs);
         if (sim_flags) {
-            px4_msgs::msg::EstimatorStatusFlags f{};
-            f.cs_in_air = sim_in_air;   // PX4 land detector (EKF2 copies !landed into cs_in_air)
+            px4_msgs::msg::VehicleLandDetected f{};
+            f.landed = !sim_in_air;   // PX4 land detector
             flags_pub->publish(f);
         }
         px4_msgs::msg::VehicleGlobalPosition g{};
+        g.lat_lon_valid = g.alt_valid = true;   // PX4 v1.18 publishes invalid ones too
         g.lat = 47.3979;
         g.lon = 8.5456;
         g.alt = 503.0f;
@@ -285,7 +318,7 @@ protected:
     rclcpp::Publisher<px4_msgs::msg::VehicleGlobalPosition>::SharedPtr gpos_pub;
     rclcpp::Publisher<px4_msgs::msg::VehicleLocalPosition>::SharedPtr lpos_pub;
     rclcpp::Publisher<px4_msgs::msg::HomePosition>::SharedPtr home_pub;
-    rclcpp::Publisher<px4_msgs::msg::EstimatorStatusFlags>::SharedPtr flags_pub;
+    rclcpp::Publisher<px4_msgs::msg::VehicleLandDetected>::SharedPtr flags_pub;
     bool sim_in_air = true;
     bool sim_armed = true;
     bool sim_flags = true;
@@ -321,16 +354,6 @@ TEST_F(HomeControllerTest, GotoAndOrbitWithAltitudeRefusedWhileHomeInvalid) {
     auto orr = of.get();
     EXPECT_FALSE(orr->success);
     EXPECT_NE(orr->message.find("PX4 Home not valid"), std::string::npos) << orr->message;
-
-    // Stale Home (valid flags, but none for > 5 s) is refused the same way, with the age as the reason.
-    home_pub->publish(make_home());
-    ASSERT_TRUE(spin([&]() { return probe->get_home().valid; }));
-    spin([&]() { publish_airborne(); return false; }, 5200ms);   // vehicle telemetry flows, Home ages
-    gf = goto_cli->async_send_request(g);
-    ASSERT_TRUE(wait(gf));
-    gr = gf.get();
-    EXPECT_FALSE(gr->success);
-    EXPECT_NE(gr->message.find("home_position stale"), std::string::npos) << gr->message;
 
     EXPECT_TRUE(commands(px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_REPOSITION).empty());
     EXPECT_TRUE(commands(px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_ORBIT).empty());

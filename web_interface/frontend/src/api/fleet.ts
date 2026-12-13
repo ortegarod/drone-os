@@ -35,7 +35,14 @@ export interface LandingCheck {
 export interface FleetDrone {
   name: string;
   online: boolean;
-  armed: boolean;
+  // stale: the status is not current. Offline (no drone_state): every field is unknown, gps lat/lon only where it
+  // was last seen. Online with PX4 data stale (drone_core gets nothing from PX4): PX4-derived fields are unknown,
+  // can_arm false. stale_reason says which; missing from older fleet APIs.
+  stale?: boolean;
+  stale_reason?: string | null;
+  last_seen_s?: number | null;     // seconds since the last drone_state
+  px4_data_age_s?: number | null;  // seconds since drone_core's last PX4 vehicle_status (-1: none yet)
+  armed: boolean;                  // the last known value while stale (a drone that was flying still counts as armed)
   mode: string | null;
   // LANDED (also armed after touchdown, until PX4 disarms) | ON_GROUND (armed, not taken off) | AIRBORNE | UNKNOWN
   landed_state: string | null;
@@ -55,7 +62,7 @@ export interface FleetDrone {
   battery: {
     percent: number | null;
     voltage: number | null;
-    warning: string | null;   // PX4 battery_status.warning: NONE | LOW | CRITICAL | EMERGENCY | FAILED
+    warning: string | null;   // PX4 battery_status.warning: NONE | LOW | CRITICAL | EMERGENCY | UNHEALTHY | FAILED
     low_remaining_time?: boolean;
     // live BAT_LOW_THR / BAT_CRIT_THR / BAT_EMERGEN_THR as fractions 0..1; null = not reported
     thresholds?: { low: number | null; crit: number | null; emergency: number | null };

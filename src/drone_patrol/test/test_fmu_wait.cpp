@@ -1,3 +1,4 @@
+#include <px4_ros2/utils/message_version.hpp>
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -23,7 +24,7 @@ TEST_F(FmuWaitTest, ReturnsOnVehicleStatusAndTimesOutWithout) {
 
   auto px4 = std::make_shared<rclcpp::Node>("fake_px4");
   auto pub = px4->create_publisher<px4_msgs::msg::VehicleStatus>(
-    "/fmu_wait_test_px4/fmu/out/vehicle_status", rclcpp::QoS(1).best_effort());
+    "/fmu_wait_test_px4/fmu/out/vehicle_status" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleStatus>(), rclcpp::QoS(1).best_effort());
   std::atomic<bool> stop{false};
   std::thread publisher([&]() {
       while (!stop) {pub->publish(px4_msgs::msg::VehicleStatus{}); std::this_thread::sleep_for(50ms);}

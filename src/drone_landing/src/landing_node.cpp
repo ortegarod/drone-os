@@ -1,6 +1,6 @@
 // drone_landing: onboard landing-spot check, "LZ_CHECK" PX4 external mode + the watcher that engages it.
 //
-// Built on px4-ros2-interface-lib 1.4.0, PX4 v1.15.4. PX4 RTL stays in charge (cone, pad choice, failsafes). Every
+// Built on px4-ros2-interface-lib release/1.18, PX4 v1.18.0. PX4 RTL stays in charge (cone, pad choice, failsafes). Every
 // Return pauses RTL_DESCEND_ALT above the pad's ground for RTL_LAND_DELAY s (both pinned in the release manifest).
 // When the watcher sees that pause (nav_state AUTO_RTL, over a pad, in the descend band, not moving vertically) it
 // switches PX4 to LZ_CHECK (VEHICLE_CMD_SET_NAV_STATE: a user takeover that sticks even in a datalink-loss Return,
@@ -12,15 +12,20 @@
 // PX4 also drops LZ_CHECK after ~1 s without replies (a stalled node) and tells nobody; the node sees it in
 // failsafe_flags (drone_patrol/registration_watch.hpp), reports it in LzStatus and registers again once disarmed.
 //
-// In : <ns>out/vehicle_status, vehicle_local_position, home_position (home_publisher on v1.15.4),
-//      estimator_status_flags; /<drone>/landing_pads (fence loader), /<drone>/lz_assessment (lz_assessor),
+// In : <ns>out/vehicle_status, vehicle_local_position, home_position, vehicle_land_detected, failsafe_flags (PX4
+//      v1.18 topic names with their _v<N> version suffix); /<drone>/landing_pads (fence loader), /<drone>/lz_assessment (lz_assessor),
 //      /<drone>/px4_companion_status (live RTL_DESCEND_ALT).
+// Also registers the second onboard DAA arming check (drone_patrol/daa_arming_check.hpp; drone_patrol has the first),
+// so PX4 keeps refusing arming on a DAA failure while drone_patrol stalls or registers again. Reads /<drone>/traffic/status,
+// /<drone>/capabilities, /<drone>/bvlos_mode and the bool parameter bvlos_mode, as drone_patrol does.
 // Out: /<drone>/lz_status (2 Hz + on change), <ns>in/vehicle_command (mode switches).
 // Srv: /<drone>/lz_command (land now, divert to a pad, cancel), accepted only while the check runs.
 #include <rclcpp/rclcpp.hpp>
+#include <px4_ros2/utils/message_version.hpp>
 #include <px4_ros2/components/mode.hpp>
-#include <px4_ros2/control/setpoint_types/goto.hpp>
-#include <px4_msgs/msg/estimator_status_flags.hpp>
+#include <px4_ros2/components/message_compatibility_check.hpp>
+#include <px4_ros2/control/setpoint_types/multicopter/goto.hpp>
+#include <px4_msgs/msg/vehicle_land_detected.hpp>
 #include <px4_msgs/msg/failsafe_flags.hpp>
 #include <px4_msgs/msg/home_position.hpp>
 #include <px4_msgs/msg/vehicle_command.hpp>
@@ -34,6 +39,7 @@
 #include <yaml-cpp/yaml.h>
 #include <Eigen/Core>
 #include "drone_landing/lz_logic.hpp"
+#include "drone_patrol/daa_arming_check.hpp"
 #include "drone_patrol/fmu_wait.hpp"
 #include "drone_patrol/graceful_stop.hpp"
 #include "drone_patrol/registration_watch.hpp"
@@ -71,7 +77,7 @@ public:
 
 private:
   LandingNode & _owner;
-  std::shared_ptr<px4_ros2::GotoSetpointType> _goto;
+  std::shared_ptr<px4_ros2::MulticopterGotoSetpointType> _goto;
 };
 
 class LandingNode : public rclcpp::Node
@@ -81,6 +87,7 @@ public:
   : Node("drone_landing")
   {
     _drone = declare_parameter<std::string>("drone_name", "drone1");
+    declare_parameter<bool>("bvlos_mode", false);   // read by the DAA check, as drone_patrol's
     _ns = declare_parameter<std::string>("px4_namespace", "/fmu/");   // same param as drone_core
     _prefix = _ns.size() >= 4 && _ns.compare(_ns.size() - 4, 4, "fmu/") == 0 ? _ns.substr(0, _ns.size() - 4) : _ns;
     if (_prefix.empty()) {_prefix = "/";}
@@ -90,15 +97,24 @@ public:
     _check = dl::LzCheck(cc);
 
     const auto px4_qos = rclcpp::QoS(1).best_effort();
-    _status_sub = create_subscription<px4_msgs::msg::VehicleStatus>(_ns + "out/vehicle_status", px4_qos,
+    _daa = std::make_unique<drone_patrol::DaaArmingCheck>(*this, _drone, _prefix, "DAA_LANDING");
+    _status_sub = create_subscription<px4_msgs::msg::VehicleStatus>(_ns + "out/vehicle_status" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleStatus>(), px4_qos,
         [this](px4_msgs::msg::VehicleStatus::SharedPtr m) {onVehicleStatus(*m);});
-    _lpos_sub = create_subscription<px4_msgs::msg::VehicleLocalPosition>(_ns + "out/vehicle_local_position", px4_qos,
+    _lpos_sub = create_subscription<px4_msgs::msg::VehicleLocalPosition>(_ns + "out/vehicle_local_position" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleLocalPosition>(),
+        px4_qos,
         [this](px4_msgs::msg::VehicleLocalPosition::SharedPtr m) {_lpos = *m; _lpos_t = mono();});
-    _home_sub = create_subscription<px4_msgs::msg::HomePosition>(_ns + "out/home_position", px4_qos,
-        [this](px4_msgs::msg::HomePosition::SharedPtr m) {onHome(*m);});
-    _flags_sub = create_subscription<px4_msgs::msg::EstimatorStatusFlags>(_ns + "out/estimator_status_flags",
-        px4_qos, [this](px4_msgs::msg::EstimatorStatusFlags::SharedPtr m) {_in_air = m->cs_in_air; _in_air_t = mono();});
-    _failsafe_sub = create_subscription<px4_msgs::msg::FailsafeFlags>(_ns + "out/failsafe_flags", px4_qos,
+    // PX4 publishes Home only when it changes (HomePosition.cpp:136-137) and the bridge keeps no sample for late
+    // joiners (uxrce_dds_client/utilities.hpp:78-83): until PX4's topic says something, Home comes from
+    // home_publisher's MAVLink copy on the unversioned out/home_position, as in drone_core (DroneState).
+    _home_sub = create_subscription<px4_msgs::msg::HomePosition>(
+        _ns + "out/home_position" + px4_ros2::getMessageNameVersion<px4_msgs::msg::HomePosition>(), px4_qos,
+        [this](px4_msgs::msg::HomePosition::SharedPtr m) {_px4_home_seen = true; onHome(*m);});
+    _home_fallback_sub = create_subscription<px4_msgs::msg::HomePosition>(_ns + "out/home_position", px4_qos,
+        [this](px4_msgs::msg::HomePosition::SharedPtr m) {if (!_px4_home_seen) {onHome(*m);}});
+    _land_sub = create_subscription<px4_msgs::msg::VehicleLandDetected>(
+        _ns + "out/vehicle_land_detected" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleLandDetected>(),
+        px4_qos, [this](px4_msgs::msg::VehicleLandDetected::SharedPtr m) {_in_air = !m->landed; _in_air_t = mono();});
+    _failsafe_sub = create_subscription<px4_msgs::msg::FailsafeFlags>(_ns + "out/failsafe_flags" + px4_ros2::getMessageNameVersion<px4_msgs::msg::FailsafeFlags>(), px4_qos,
         [this](px4_msgs::msg::FailsafeFlags::SharedPtr m) {
           if (_registered) {_mode_watch.px4Flag(drone_patrol::px4_mode_missing(m->mode_req_other, _mode->id()), mono());}
         });
@@ -115,7 +131,7 @@ public:
     _companion_sub = create_subscription<std_msgs::msg::String>("/" + _drone + "/px4_companion_status", latched,
         [this](std_msgs::msg::String::SharedPtr m) {onCompanion(m->data);});
 
-    _cmd_pub = create_publisher<px4_msgs::msg::VehicleCommand>(_ns + "in/vehicle_command", rclcpp::QoS(10));
+    _cmd_pub = create_publisher<px4_msgs::msg::VehicleCommand>(_ns + "in/vehicle_command" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleCommand>(), rclcpp::QoS(10));
     _lz_status_pub = create_publisher<LzStatus>("/" + _drone + "/lz_status", rclcpp::QoS(10).reliable());
     _srv = create_service<LzCommand>("/" + _drone + "/lz_command",
         [this](const LzCommand::Request::SharedPtr req, LzCommand::Response::SharedPtr res) {onCommand(*req, *res);});
@@ -155,7 +171,7 @@ public:
     logEvent();
   }
 
-  void modeStep(px4_ros2::GotoSetpointType & go)
+  void modeStep(px4_ros2::MulticopterGotoSetpointType & go)
   {
     if (!samplePosition()) {return;}   // no position: PX4's own mode requirement takes it out of LZ_CHECK
     const dl::Request req = _check.step(input());
@@ -173,7 +189,8 @@ public:
       static_cast<float>(_home_y + _hold_sp.pos.e), static_cast<float>(_home_z - _hold_sp.up)};
     std::optional<float> heading;
     if (_hold_sp.heading_rad) {
-      heading = static_cast<float>(dl::px4ReachableHeading(_heading, *_hold_sp.heading_rad));
+      // PX4 v1.18 turns the shortest way to it (HeadingSmoothing.cpp:36-62).
+      heading = static_cast<float>(dl::wrapPi(*_hold_sp.heading_rad));
     }
     go.update(target, heading, 5.0f, 2.0f, 0.785f);
   }
@@ -199,7 +216,14 @@ private:
       return;
     }
     _mode = std::make_unique<LzCheckMode>(*this, *this, _prefix);
-    if (!_mode->doRegister()) {
+    bool ok = false;
+    try {
+      // The lib caches its own check's result once per process (mode.cpp:414-420): run it on every attempt.
+      ok = px4_ros2::messageCompatibilityCheck(*this, {ALL_PX4_ROS2_MESSAGES}, _prefix) && _mode->doRegister();
+    } catch (const std::exception & e) {   // release/1.18 throws when PX4 doesn't confirm a setpoint type (mode.cpp:281)
+      RCLCPP_ERROR(get_logger(), "Registration of %s threw: %s", kModeName, e.what());
+    }
+    if (!ok) {
       RCLCPP_ERROR(get_logger(), "Registration of %s with PX4 failed; retrying in 5 s", kModeName);
       _mode.reset();
       _register_timer = create_wall_timer(5s, [this]() {tryRegister();});
@@ -427,6 +451,9 @@ private:
     s.registered = _registered && _mode_watch.inForce();
     s.registration_problem = _mode_watch.problem();
     s.nav_state = _registered ? _mode->id() : 0;
+    const auto daa = _daa->state();
+    s.daa_check_registered = daa.in_force;
+    s.daa_check_problem = daa.problem;
     s.pads_valid = _site.valid;
     s.state = dl::phaseName(_check.phase());
     if (const dl::Pad * p = _check.pad()) {s.pad_id = p->id; s.pad_name = p->name;}
@@ -458,6 +485,7 @@ private:
 
   std::string _drone, _ns, _prefix;
   std::unique_ptr<LzCheckMode> _mode;
+  std::unique_ptr<drone_patrol::DaaArmingCheck> _daa;
   bool _registered{false};
   drone_patrol::RegistrationWatch _mode_watch{"LZ_CHECK mode"};
   bool _drop_reported{false};
@@ -489,8 +517,9 @@ private:
 
   rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr _status_sub;
   rclcpp::Subscription<px4_msgs::msg::VehicleLocalPosition>::SharedPtr _lpos_sub;
-  rclcpp::Subscription<px4_msgs::msg::HomePosition>::SharedPtr _home_sub;
-  rclcpp::Subscription<px4_msgs::msg::EstimatorStatusFlags>::SharedPtr _flags_sub;
+  rclcpp::Subscription<px4_msgs::msg::HomePosition>::SharedPtr _home_sub, _home_fallback_sub;
+  bool _px4_home_seen{false};
+  rclcpp::Subscription<px4_msgs::msg::VehicleLandDetected>::SharedPtr _land_sub;
   rclcpp::Subscription<px4_msgs::msg::FailsafeFlags>::SharedPtr _failsafe_sub;
   rclcpp::Subscription<LandingPads>::SharedPtr _pads_sub;
   rclcpp::Subscription<LzAssessment>::SharedPtr _assess_sub;
@@ -502,9 +531,14 @@ private:
 };
 
 LzCheckMode::LzCheckMode(rclcpp::Node & node, LandingNode & owner, const std::string & prefix)
-: ModeBase(node, Settings{kModeName, false}, prefix), _owner(owner)
+: ModeBase(node, Settings{kModeName}, prefix), _owner(owner)
 {
-  _goto = std::make_shared<px4_ros2::GotoSetpointType>(*this);
+  // The node runs its own FMU wait and message check before each attempt (LandingNode::tryRegister).
+  setSkipMessageCompatibilityCheck();
+  // The lib's 4 s watchdog would shut the whole process down (and the DAA check with it) once PX4 stops asking or
+  // flags LZ_CHECK invalid (lib health_and_arming_checks.cpp:50-60, :86-101); registration_watch.hpp handles a drop.
+  disableWatchdogTimer();
+  _goto = std::make_shared<px4_ros2::MulticopterGotoSetpointType>(*this);
   // Like PX4's own RTL and Land: selectable in flight, never armed into.
   modeRequirements().prevent_arming = true;
 }

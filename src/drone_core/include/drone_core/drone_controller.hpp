@@ -202,6 +202,13 @@ private:
     void onboard_node_watch();
     double patrol_age_s() const;    // since drone_patrol's last status (since drone_core started if never)
     double landing_age_s() const;   // same for drone_landing's lz_status
+    // drone_landing's lz_status (2 Hz) judged like drone_patrol's heartbeat: fresh if < PATROL_HEARTBEAT_TIMEOUT_S old.
+    // PX4 drops its LZ_CHECK mode and DAA_LANDING check about 1 s into a stall (3 missed 300 ms requests).
+    bool landing_fresh(bool* seen = nullptr) const;
+    // Freshness the last published capabilities carried (publish_capabilities sets them): onboard_node_watch publishes
+    // when it differs, whichever timer published the previous state.
+    bool patrol_fresh_last_{false};
+    bool landing_fresh_last_{false};
 
     // --- /<drone>/capabilities (std_msgs/String, JSON, transient_local) ---
     using CompanionStatus = drone_core::safety::CompanionData;
@@ -258,6 +265,7 @@ private:
     std::chrono::steady_clock::time_point traffic_surveillance_lost_since_{};
     bool traffic_surveillance_alert_sent_{false};
     bool traffic_surveillance_rtl_sent_{false};
+    bool traffic_px4_unknown_logged_{false};  // "episode kept, PX4 landed state unknown" logged for this outage
     bool geofence_floor_known_{false};
     float geofence_floor_m_{NAN};
     bool bvlos_mode_topic_{false};
@@ -266,17 +274,28 @@ private:
     void on_geofence_status_json(const std::string& raw);
     void traffic_periodic_check();
     void clear_traffic_episode(const char* why);
+    std::string landed_state_unknown(LandingState landing) const;  // why the landed state is UNKNOWN, "" if known
+    static std::string episode_end_on_ground(bool armed, LandingState landing);
     void publish_traffic_avoidance(uint8_t phase, uint8_t action, uint8_t result,
                                    float target_alt_amsl_m, const std::string& reason,
                                    const TrafficCommandContext& ctx);
     void send_traffic_manoeuvre(uint64_t gen, uint8_t phase, uint8_t action,
                                 float target_alt_amsl_m, const TrafficCommandContext& ctx,
                                 const std::string& reason);
+    void fail_or_escalate_traffic_manoeuvre(uint64_t gen, uint8_t phase, uint8_t action,
+                                            float report_target, const TrafficCommandContext& ctx,
+                                            const std::string& reason, uint8_t fail_res,
+                                            const std::string& fail_desc);
     void setup_capabilities();
     void refresh_px4_params();
     void apply_companion_json(const std::string& raw, bool from_file = false, double wall_now_s = 0.0);
     void log_companion_reject_throttled(const std::string& reason, std::chrono::steady_clock::time_point now_steady);
-    std::string capabilities_json(bool with_stamp, bool fingerprint_mode = false) const;
+    struct OnboardFreshness {
+        bool patrol = false;
+        bool landing = false;
+        bool landing_seen = false;
+    };
+    std::string capabilities_json(const OnboardFreshness& fresh, bool with_stamp, bool fingerprint_mode = false) const;
     void publish_capabilities(bool force);
     // one job per drone; empty when a new mission (upload/START) may replace the current one
     std::string busy_reason(const char* what) const;
