@@ -1,102 +1,110 @@
 ---
 title: "droneos CLI"
 order: 3
-description: "Command-line interface for DroneOS flight and fleet operations."
+description: "Command-line interface for flying drones, running plugin jobs, managing operators, and inspecting logs."
 ---
-`droneos` is the command-line interface for issuing commands to DroneOS-connected aircraft.
+The `droneos` CLI (`sdk/python/droneos/cli.py`) controls DroneOS fleets from any terminal or shell script through the **Fleet API (`:8090`)**. Human operators, automation scripts, and AI agents all use the exact same subcommands.
 
-It is useful when you want a fast terminal workflow without writing code.
+## Setup
 
-## What It Is For
-
-Use the CLI to:
-
-- inspect fleet status
-- query a specific drone
-- send direct control commands
-- test workflows quickly from the terminal
-- integrate simple shell-based automations
-
-If you want a programmable interface in Python, use [drone_control.py](/docs/sdk-reference/drone-control).
-
-## Common Commands
+Install `./sdk/python` and configure your Fleet API URL and operator token:
 
 ```bash
-# Fleet overview
-droneos --fleet-status
-
-# Query a single drone
-droneos --drone drone1 --get-state
-
-# Basic control
-droneos --drone drone1 --set-offboard
-droneos --drone drone1 --arm
-droneos --drone drone1 --set-position 20 0 -10
-droneos --drone drone1 --land
-droneos --drone drone1 --rtl
+pip install ./sdk/python
+mkdir -p ~/.config/droneos
+echo '{"api": "http://127.0.0.1:8090", "token": "<your-operator-token>"}' > ~/.config/droneos/client.json
+chmod 600 ~/.config/droneos/client.json
 ```
 
-## Typical Workflow
+Environment variables `DRONEOS_API` and `DRONEOS_TOKEN` override `~/.config/droneos/client.json`. On error, `droneos` prints `error: <reason>` and exits non-zero.
 
-A basic terminal-driven workflow usually looks like this:
+## Fleet, Status & Audit Log
 
-1. inspect the fleet
-2. select a drone
-3. query its current state
-4. send the next command
-5. monitor state again as needed
+```bash
+droneos drones [--json]                     # summary of all discovered drones
+droneos status drone1 [--json]              # single drone state
+droneos me                                  # caller operator name and role (admin, pilot, viewer)
+droneos log [--drone drone1] [-n 20]        # audited command log (chronological)
+```
 
-That makes the CLI useful both for manual testing and for learning how DroneOS control flows work.
+## Flight & Pilot Control
 
-## Main Command Categories
+Positions (`north`, `east`) are meters from **PX4 Home**, and `--alt` is positive meters above **PX4 Home**. By default, `takeoff`, `goto`, `land`, `home`, and `patrol` wait for completion; pass `--no-wait` to return as soon as the command is accepted.
 
-### Fleet commands
+```bash
+droneos takeoff drone1 [--alt 10] [--no-wait]
+droneos goto drone1 NORTH EAST [--alt A] [--heading DEG] [--speed S] [--no-wait]
+droneos hold drone1                         # stop and hover in place (PX4 Hold)
+droneos orbit drone1 NORTH EAST [--radius 20] [--speed 3] [--alt A] [--ccw]
+droneos land drone1 [--force] [--no-wait]   # --force overrides an occupied landing-zone check
+droneos home drone1 [--no-wait]             # return to PX4 Home (AUTO_RTL) and land
+droneos arm drone1
+droneos disarm drone1
+droneos kill drone1 --yes                   # EMERGENCY: PX4 force-disarm (motors stop immediately)
 
-- `--fleet-status` — inspect available drones and their status
+# Pilot control lock
+droneos control drone1 take [--force]       # claim control (--force takes over from another pilot/job)
+droneos control drone1 release              # release control so others can fly
+```
 
-### State queries
+## Jobs, Routes & Plugins
 
-- `--get-state` — read the state of a selected drone
+Run autonomous missions from the 5 bundled plugins (`patrol`, `inspect`, `search`, `follow`, `dispatch`) or any installed plugin:
 
-### Flight commands
+```bash
+# Onboard Patrol job (flies route in PX4 PATROL mode, then returns home and lands)
+droneos patrol drone1 "40,0 40,30 -10,30" [--alt 30] [--loops 1] [--speed 5] [--hold 0] [--no-wait]
+droneos patrol drone1 map [--alt 30] [--loops 1]
 
-- `--set-offboard`
-- `--arm`
-- `--takeoff`
-- `--set-position`
-- `--land`
-- `--rtl`
-- `--disarm`
+# View, set, or clear the shared patrol route shown on the Command Center map
+droneos route drone1
+droneos route drone1 "40,0 40,30 -10,30"
+droneos route drone1 clear
 
-## Output and Conventions
+# Dispatch demo job & generic plugin starter (numbers auto-convert to float/int)
+droneos dispatch drone1 INCIDENT_ID [--alt 50]
+droneos start drone1 inspect north=20 east=30 radius=20 minutes=1
 
-The CLI is designed to be easy to use interactively and easy to call from scripts.
+# Inspect active and completed jobs
+droneos job drone1
+droneos jobs [--drone drone1] [-n 10]
 
-State output gives you the fields you need to understand whether a drone is:
+# List, live-install/update, or remove plugins (install/remove require admin role)
+droneos plugins
+droneos plugins install droneos-plugin.json [--rotate-token]
+droneos plugins remove PLUGIN_ID
+```
 
-- armed or disarmed
-- in offboard or another navigation state
-- at the expected position
-- healthy enough for the next step
+## Operator Accounts (Admins)
 
-## When to Use the CLI vs Python
+Manage token-authenticated `admin`, `pilot`, and `viewer` accounts directly from the CLI (tokens are displayed once on creation or rotation and stored hashed on the server):
 
-Use the CLI when you want:
+```bash
+droneos operators
+droneos operators add alice --role pilot    # roles: admin | pilot | viewer (default: pilot)
+droneos operators role alice viewer
+droneos operators token alice               # rotate token (revokes previous token)
+droneos operators remove alice              # revoke account and release held drones
+```
 
-- quick manual control
-- debugging from a shell
-- lightweight automation
-- a simple interface for demos or experiments
+## Pre-Flight, BVLOS, Geofence & Flight Reports
 
-Use Python when you want:
+Dedicated BVLOS readiness, geofence management, and FAA post-flight export subcommands are documented in detail on [BVLOS CLI commands](/docs/sdk-reference/bvlos-cli):
 
-- reusable application logic
-- custom workflows
-- deeper integration with other software
-- an orchestration layer above direct commands
+```bash
+droneos preflight drone1 [--json]
+droneos bvlos [status|on|off|freeze|unfreeze] [--json]
+droneos bvlos attest drone1 MODULE SERIAL
+droneos geofence [status|set-floor 25 [--rtl 30]|set-rally "R1=LAT,LON[,ALT] ..."|sync] [--wait 10] [--json]
+droneos flights [--drone drone1] [-n 20] [--json]
+droneos flights ID [--json|--csv|--raw] [-o FILE]
+droneos flights bundle ID [ID ...] [-o DIR]
+```
 
 ## Related Pages
 
-- [drone_control.py](/docs/sdk-reference/drone-control)
-- [drone_core (C++)](/docs/sdk-reference/drone-core)
+- [Python SDK (`droneos`)](/docs/sdk-reference/drone-control)
+- [BVLOS CLI commands](/docs/sdk-reference/bvlos-cli)
+- [Writing a Plugin](/docs/sdk-reference/plugins)
+- [`drone_core` (C++)](/docs/sdk-reference/drone-core)
 - [System Overview](/docs/architecture/system-overview)

@@ -20,7 +20,7 @@ Tracks drone state through PX4 topic subscriptions:
 | Field | Type | Description |
 |-------|------|-------------|
 | `home_position_valid` | `bool` | PX4's `failsafe_flags.home_position_invalid`, inverted. |
-| `home_valid` | `bool` | Last `home_position` has `valid_hpos`, `valid_alt` and `valid_lpos` and is at most 5 s old. |
+| `home_valid` | `bool` | Latched `true` once a `HomePosition` message has been received with `valid_hpos`, `valid_alt`, and `valid_lpos` all `true` (no age expiry, as PX4 v1.18 publishes `home_position_v1` on change rather than periodically). |
 | `home_lat`, `home_lon` | `float64` | Home, degrees WGS84 (last received; `NaN` before the first message). |
 | `home_alt_amsl` | `float32` | Home altitude, m AMSL. |
 | `home_x`, `home_y`, `home_z` | `float32` | Home in the local NED frame (m from the EKF origin: north, east, down). |
@@ -68,31 +68,49 @@ Nothing is clamped: an out-of-range request is refused with the reason.
 ### DroneAgent (`drone_agent.hpp`)
 
 Handles PX4 command communication:
-- Manages MAVLink system ID targeting
-- Sends `VehicleCommand` messages
-- Routes commands to the correct PX4 instance
+- Manages MAVLink system ID (`mav_sys_id`) targeting
+- Publishes `VehicleCommand` messages to `<px4_namespace>in/vehicle_command`
+- Correlates `VehicleCommandAck` responses and state-effect checks without blocking the ROS 2 executor
 
-### DroneController (`drone_controller.hpp`)
+### OffboardControl (`offboard_control.hpp`)
 
-High-level control logic combining state tracking and command execution.
+Position-only offboard setpoint streamer (`OffboardControlMode.position = true`):
+- Publishes 10 Hz `OffboardControlMode` and local-NED position + yaw `TrajectorySetpoint` messages while active, plus an immediate update on `set_target_position()`
+- Automatically stopped by `DroneController` if PX4 leaves `OFFBOARD`, if local position goes stale (`> 1 s`) in flight, or after `5 s` disarmed so `drone_core` never fights PX4 modes or failsafes
 
-### DroneNode (`drone_node.hpp`)
+### MissionManager (`mission_manager.hpp`)
 
-The ROS 2 node that exposes drone control as services:
+Validates uploaded `Waypoint[]` missions (`MAV_FRAME_LOCAL_NED`) and coordinates execution with the onboard `PATROL` external mode (`drone_patrol`) over `/{drone}/patrol/plan` and `/{drone}/patrol/status`.
 
-| Service | Description |
-|---------|-------------|
-| `/{drone}/arm` | Arm motors |
-| `/{drone}/disarm` | Disarm motors |
-| `/{drone}/kill` | Emergency stop: PX4 force-disarm (motors stop at once; if flying the drone falls; recoverable by arming again). Replies only after PX4 accepts and vehicle_status shows DISARMED; otherwise the reason. |
-| `/{drone}/flight_termination` | PX4 flight termination (DO_FLIGHTTERMINATION): irreversible until reboot; not used by the fleet API. |
-| `/{drone}/takeoff` | Autonomous takeoff |
-| `/{drone}/land` | Land at current position |
-| `/{drone}/return_to_launch` | RTL |
-| `/{drone}/set_offboard` | Enter offboard mode |
-| `/{drone}/set_position` | Fly to position (NED) |
-| `/{drone}/traffic_override` | Clear an active onboard traffic-avoidance lockout episode and hold position (`std_srvs/srv/Trigger`) |
-| `/{drone}/get_state` | Full telemetry snapshot (including `altitude_ellipsoid`, `traffic_state`, `compass_heading_valid`, and all `SensorGps` fix types) |
+### DroneController (`drone_controller.hpp`, `drone_controller.cpp`, `drone_controller_px4.cpp`)
+
+High-level control logic combining state tracking, safety validation, `/{drone}/capabilities` publication, and onboard cooperative traffic avoidance.
+
+### DroneNode (`drone_node.hpp`) & ROS 2 Services
+
+Loads `drone_name` (default `"drone1"`), `px4_namespace` (default `"/fmu/"`), and `mav_sys_id` (default `1`), exposing all **19** ROS 2 services under `/{drone}/`:
+
+| Service | Type | Behavior |
+|---------|------|----------|
+| `/{drone}/arm` | `std_srvs/srv/Trigger` | Leaves non-armable PX4 modes into Hold if needed, then arms (`VEHICLE_CMD_COMPONENT_ARM_DISARM`) |
+| `/{drone}/disarm` | `std_srvs/srv/Trigger` | Normal disarm (`VEHICLE_CMD_COMPONENT_ARM_DISARM`) |
+| `/{drone}/kill` | `std_srvs/srv/Trigger` | **Emergency stop**: PX4 force-disarm (`param2=21196`, motors stop at once; if flying the drone falls; recoverable by arming again). Replies `success=true` only after PX4 accepts and `vehicle_status` confirms `DISARMED` |
+| `/{drone}/flight_termination` | `std_srvs/srv/Trigger` | PX4 `VEHICLE_CMD_DO_FLIGHTTERMINATION` (irreversible until reboot; not exposed by the Fleet API) |
+| `/{drone}/takeoff_to` | `drone_interfaces/srv/Takeoff` | PX4-native takeoff (`VEHICLE_CMD_NAV_TAKEOFF` + arm) to `altitude` m above PX4 Home (`2–120 m`, checked against live `GF_MAX_VER_DIST`) |
+| `/{drone}/takeoff` | `std_srvs/srv/Trigger` | Offboard climb to 10 m above current local NED position (requires armed/offboard readiness) |
+| `/{drone}/land` | `std_srvs/srv/Trigger` | Stops active mission/offboard stream and commands PX4 Land (`VEHICLE_CMD_NAV_LAND`); refused on ground so disarmed vehicles aren't parked in Land mode |
+| `/{drone}/return_to_launch` | `std_srvs/srv/Trigger` | Stops active mission/offboard stream and commands PX4 RTL (`VEHICLE_CMD_NAV_RETURN_TO_LAUNCH`; exposed as `return_home` in the Fleet API) |
+| `/{drone}/hold` | `std_srvs/srv/Trigger` | Pauses any running mission, stops offboard setpoints, and switches PX4 to Hold (`AUTO_LOITER`) |
+| `/{drone}/goto_location` | `drone_interfaces/srv/GotoLocation` | PX4-native reposition (`VEHICLE_CMD_DO_REPOSITION`) in `FRAME_LOCAL` (N/E from Home) or `FRAME_GLOBAL` (lat/lon) |
+| `/{drone}/orbit` | `drone_interfaces/srv/Orbit` | PX4-native orbit (`VEHICLE_CMD_DO_ORBIT`) around a local N/E or global lat/lon center |
+| `/{drone}/set_offboard` | `std_srvs/srv/Trigger` | Streams current pose for 1.1 s, then switches PX4 to `OFFBOARD` mode |
+| `/{drone}/set_position_mode` | `std_srvs/srv/Trigger` | Switches PX4 to `POSCTL` (Position mode) |
+| `/{drone}/set_position` | `drone_interfaces/srv/SetPosition` | Updates target local-NED `(x, y, z)` and `yaw` setpoint in `OffboardControl` |
+| `/{drone}/get_state` | `drone_interfaces/srv/GetState` | Snapshot of pose, velocity, nav/arming/landing states, Home, GPS (`altitude_ellipsoid` and all `SensorGps` fix types), battery, `compass_heading_valid`, and `traffic_state` |
+| `/{drone}/upload_mission` | `drone_interfaces/srv/UploadMission` | Validates and stores a `Waypoint[]` mission and `cruise_speed` |
+| `/{drone}/mission_control` | `drone_interfaces/srv/MissionControl` | `START`, `PAUSE`, `RESUME`, `STOP`, or `CLEAR` the stored mission via `PATROL` mode |
+| `/{drone}/get_mission_status` | `drone_interfaces/srv/GetMissionStatus` | Returns loaded mission status, active/paused/failed flags, and waypoint progress |
+| `/{drone}/traffic_override` | `std_srvs/srv/Trigger` | Pilot override clearing an active onboard traffic-avoidance lockout episode and holding position |
 
 ## Capabilities, Companion Probe Input, and Onboard Traffic Avoidance
 
@@ -135,19 +153,21 @@ The ROS 2 node that exposes drone control as services:
 2. **Escalation**: If PX4 rejects or does not acknowledge `DESCEND_HOLD`, `drone_core` escalates `DESCEND_HOLD → HOLD → LAND` (`PHASE_ESCALATED`).
 3. **Lockout, override, recovery, and surveillance loss**: During an active episode (`DroneState.traffic_state` in `"AVOIDING"` or `"RECOVERING"`), `drone_core` refuses `goto_location`, `orbit`, `takeoff`, `mission_control` (`START`/`RESUME`), `set_offboard`, and `set_position` until cleared via `/{drone}/traffic_override` or until `20 s` clear (`traffic.clear_s`) with opening range rate triggers `PHASE_CLEARED` + `AUTO_RTL`. If `TrafficStatus` is missing/stale (`> 1.5 s`) or `surveillance_ok == false` in flight, `drone_core` publishes `PHASE_ALERT_ONLY` and, in BVLOS mode, commands `AUTO_RTL` after `10 s` (`traffic.lost_grace_s`).
 
-## Building
+## Building & Testing
 
-Inside the `drone_core` Docker container:
+From the workspace root (or inside the `drone_core` container):
+
 ```bash
-cd /root/ws_droneOS && colcon build && source install/setup.bash
+colcon build --packages-select drone_core && source install/setup.bash
+colcon test --packages-select drone_core && colcon test-result --verbose
 ```
 
 ## Running Additional Instances
 
-For multi-drone setups, run additional `drone_core` instances with different parameters:
+In simulation, `docker/dev/docker-compose.drone2.yml` and `docker/dev/docker-compose.drone3.yml` run dedicated `drone2` and `drone3` containers. When invoking the binary directly, pass distinct node, drone, PX4 namespace, and `mav_sys_id` parameters:
 
 ```bash
-ros2 run drone_core drone_core --ros-args \
+install/drone_core/lib/drone_core/drone_core --ros-args \
     -r __node:=drone2 \
     -p drone_name:=drone2 \
     -p px4_namespace:=/px4_1/fmu/ \
@@ -156,19 +176,28 @@ ros2 run drone_core drone_core --ros-args \
 
 ## Source
 
-```
+```text
 src/drone_core/
+├── cmake/
+│   └── GenerateGitVersion.cmake    # Embeds DRONE_CORE_GIT_SHA on every build
 ├── include/drone_core/
-│   ├── drone_agent.hpp
-│   ├── drone_controller.hpp
-│   ├── drone_node.hpp
-│   ├── drone_state.hpp
-│   ├── offboard_control.hpp
-│   └── utils/state_enums.hpp
-├── src/
-│   ├── drone_core/
-│   ├── main.cpp
+│   ├── drone_agent.hpp             # PX4 VehicleCommand publisher and ack tracker
+│   ├── drone_controller.hpp        # High-level ROS 2 services, capabilities, and DAA executor
+│   ├── drone_node.hpp              # ROS 2 node wrapper and parameter loader
+│   ├── drone_state.hpp             # Consolidated PX4 state and telemetry tracker
+│   ├── mission_manager.hpp         # Waypoint mission validation and PATROL mode delegation
+│   ├── offboard_control.hpp        # 10 Hz offboard position-and-yaw setpoint streamer
+│   ├── safety_helpers.hpp          # Pure safety, companion status, and DAA decision helpers
 │   └── utils/
+│       ├── px4_topic.hpp           # Versioned PX4 uXRCE-DDS topic suffix helper
+│       └── state_enums.hpp         # Navigation, arming, landing, and position-fix enums
+├── src/
+│   ├── drone_core/                 # Component implementations (incl. drone_controller_px4.cpp)
+│   ├── main.cpp                    # Node entry point
+│   └── utils/
+│       └── state_enums.cpp         # Enum string conversions
+├── test/                           # GoogleTest unit suites (controller, state, home, mission, offboard, safety)
 ├── CMakeLists.txt
+├── LICENSE
 └── package.xml
 ```
