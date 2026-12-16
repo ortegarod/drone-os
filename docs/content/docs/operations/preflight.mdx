@@ -67,7 +67,7 @@ DroneOS does **not** rely on RC override alone. Autonomous flights are protected
 - **Companion onboard autonomy safeguards:**
   - **Cooperative detect-and-avoid (`traffic_bridge` + `drone_core`):** executes `HOLD`, `DESCEND_HOLD`, or `LAND` onboard during ADS-B traffic warnings and triggers Return if BVLOS surveillance stays unhealthy for `10 s`.
   - **Landing-spot occupancy check (`drone_landing` + `lz_assessor`):** inspects Home and backup rally pads from a standoff during Return (`LZ_CHECK`) and diverts away from occupied pads.
-- **Operator intervention:** at any point with a working link (or local RC), the pilot can issue `droneos hold <drone>`, `droneos home <drone>`, `droneos land <drone>`, `droneos kill <drone>`, use the Command Center emergency controls, or take manual RC control.
+- **Operator intervention:** at any point with a working link (or local RC), the pilot can issue `droneos hold <drone>`, `droneos home <drone>`, `droneos land <drone>`, `droneos kill <drone> --yes`, use the Command Center emergency controls, or take manual RC control.
 
 ## Post-Flight
 

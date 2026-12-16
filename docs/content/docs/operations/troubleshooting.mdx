@@ -92,7 +92,7 @@ docker logs camera_proxy_node
 ```
 
 **Fix:**
-- In the 3-drone `config/sim/` stack, ensure `droneos-bridge@droneos.service` is active (`systemctl --user status droneos-bridge@droneos`) and `sim_camera_node` is running (`docker compose -f docker/dev/docker-compose.dev.yml up -d sim_camera`).
+- In the 3-drone `config/sim/` stack, ensure `droneos-bridge@main.service` is active (`systemctl --user status droneos-bridge@main`) and `sim_camera_node` is running (`docker compose -f docker/dev/docker-compose.dev.yml up -d sim_camera`).
 - On a remote Command Center VPS, verify `SIM_HOST` (`CAMERA_UPSTREAM_HOST`) points to the simulation or companion VPN IP and restart `camera_proxy`.
 
 ## `rosbridge` or Fleet API Disconnected
