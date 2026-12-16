@@ -33,7 +33,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/UploadMission.srv"
   "srv/MissionControl.srv"
   "srv/GetMissionStatus.srv"
-  "srv/ExecuteAIAgent.srv"
   "srv/Takeoff.srv"
   "srv/GotoLocation.srv"
   "srv/Orbit.srv"
