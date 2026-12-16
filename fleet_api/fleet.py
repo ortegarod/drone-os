@@ -802,7 +802,7 @@ class RosFleet:
 
     def _get_flight_store(self):
         if self._flight_store is None:
-            fdir = os.environ.get("FLEET_API_FLIGHTS", "/var/lib/droneos/flights")
+            fdir = os.environ.get("FLEET_API_FLIGHTS", "~/.local/state/droneos/flights")
             self._flight_store = flightsmod.FlightStore(fdir)
         return self._flight_store
 

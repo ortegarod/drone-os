@@ -13,6 +13,7 @@ import hashlib
 import io
 import itertools
 import json
+import logging
 import math
 import os
 import re
@@ -21,6 +22,8 @@ import time
 from pathlib import Path
 
 import geofence as geomod
+
+log = logging.getLogger("droneos.flights")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SAFE_FLIGHT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -1973,8 +1976,8 @@ class FlightStore:
         self.dir = Path(directory or os.environ.get("FLEET_API_FLIGHTS", "~/.local/state/droneos/flights")).expanduser()
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            log.warning("cannot create flights directory %s: %s", self.dir, exc)
         self._sync_memo = {}   # needs_onboard_sync answers
         self._report_summaries = {}   # list_reports: file name -> (stat, report without its series)
         self._report_names = (None, [])   # list_reports: (directory stat, report paths newest first)
