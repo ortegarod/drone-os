@@ -1,6 +1,6 @@
 # DroneOS Python SDK + CLI
 
-Python package and `droneos` command for flying DroneOS drones. Everything goes through the **fleet API** (`fleet_api/`); nothing here talks ROS. Operators, scripts and the AI agent all use the same commands.
+Python package and `droneos` command for flying DroneOS drones. Everything goes through the **fleet API** ([fleet_api/README.md](../../fleet_api/README.md)); nothing here talks ROS. Operators, scripts and the AI agent all use the same commands.
 
 ## Setup
 ```bash
@@ -36,4 +36,4 @@ with Drone("drone1") as d:      # releases control on exit
 
 ## Plugins
 `droneos.plugin` turns one function into a plugin (a job type operators can start from the Command Center, the CLI or
-Python): `pip install './sdk/python[plugin]'`. Guide: [docs/plugins.md](../../docs/plugins.md); example: `plugins/inspect/service.py`.
+Python): `pip install './sdk/python[plugin]'`. Guide: [docs/plugins.md](../../docs/plugins.md); example: [plugins/inspect/service.py](../../plugins/inspect/service.py).

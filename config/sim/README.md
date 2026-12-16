@@ -102,8 +102,8 @@ The script backs up the current geofence (mode `600`) to `~/.local/state/droneos
 
 ## Layout
 
-- `scripts/`: sim_up / sim_down / run.sh (unit entry point) / spawn_targets / rtf / prepare_assets / fence_stop_drill / fence_stop_analysis
-- `systemd/`: unit templates `droneos-{gz,gui,px4,bridge,walker,geofence}@.service` (installed by install.sh)
+- `scripts/`: sim_up / sim_down / run.sh (unit entry point) / respawn_drone / restart_px4_clients / spawn_targets / place_target / rtf / prepare_assets / fence_stop_drill / fence_stop_analysis
+- `systemd/`: 10 unit templates `droneos-{bridge,geofence,gui,gz,home,mavhub,px4,spooler,traffic,walker}@.service` (installed by `install.sh`)
 - `models/`: x500_mono_cam_hd + mono_cam_hd (HD 45 deg camera), baylands_fixed (sdf + DAE patches)
 - `worlds/`: `*.env` per world, `sdf/baylands.sdf`, `set_world_origin.py`, `local/` (gitignored)
 - `walker/`: walking person for Follow tests; `px4_models/`: 640x480 camera patch for PX4's x500_mono_cam (optional)
