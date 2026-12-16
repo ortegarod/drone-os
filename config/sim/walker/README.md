@@ -1,24 +1,13 @@
 # Walking person for Follow tests
 
-A static Fuel person model (`Casual female`, spawned as `walker` by `~/sim/spawn_targets.sh`) is moved along a
-closed loop near drone1's home in baylands by `walker_mover.py` (user unit `sim-walker.service`): set_pose on
-`/world/baylands/set_pose` at ~20 Hz, position from **sim time** (`/world/baylands/clock`), so the speed is
-1.2 m/s in sim time at any RTF. Yaw follows the direction of travel. It glides (no walking animation).
+A static Gazebo Fuel person model (`Casual female`, spawned as `walker` by [config/sim/scripts/spawn_targets.sh](../scripts/spawn_targets.sh)) is moved along a closed loop near `drone1`'s Home in `baylands` by `walker_mover.py` (systemd user template [config/sim/systemd/droneos-walker@.service](../systemd/droneos-walker@.service), launched via `config/sim/scripts/run.sh walker`): it calls `/world/<world>/set_pose` at ~20 Hz using **sim time** (`/world/<world>/clock`), maintaining `1.2 m/s` in sim time at any real-time factor (RTF). Yaw follows the direction of travel; the static mesh glides without skeletal animation.
 
-- Loop (N/E metres from drone1 home, NED): -12/-18 -> -28/-18 -> -28/-24 -> -12/-24 (44 m, ~37 s sim per lap).
-  Centre N -20 E -21, ~29 m from home along heading 227; open ground, >= 4 m from the tree islands, >= 6 m from
-  the parked SUV and the standing people. gz ENU = (0.98 + E, 0.01 + N). Edit `LOOP_NE` in walker_mover.py.
-- Install: `cp sim-walker.service ~/.config/systemd/user/ && systemctl --user daemon-reload &&
-  systemctl --user enable --now sim-walker`. It survives sim restarts on its own: while the world or the model is
-  missing it waits (1 s retries) and resumes once sim_up has respawned the model.
-- Do **not** add `After=`/`Wants=gz-baylands.service`: gz-baylands is a transient unit (systemd-run in sim_up);
-  a reference keeps the stopped unit loaded and the next `systemd-run --unit gz-baylands` fails ("already exists").
-- Env: WALKER_SPEED (1.2), WALKER_HZ (20), WALKER_YAW_OFFSET (rad), WALKER_WORLD, WALKER_MODEL.
-- The first version was a gz `<actor>` (Fuel Mingfei/actor walk.dae); SSD found it in
-  only 20 % of messages from 30 m, and gz-sim 8 /remove does not remove actors. Replaced by this.
+- **Default loop** (N/E metres from `drone1` Home, NED): `-12/-18 -> -28/-18 -> -28/-24 -> -12/-24` (44 m perimeter, ~37 s sim time per lap). Centre `N -20 E -21` (~29 m from Home along heading `227`), over open ground (`>= 4 m` from tree islands, `>= 6 m` from the parked SUV and standing people). Gazebo ENU = `(0.98 + E, 0.01 + N)`. World files (`config/sim/worlds/*.env`) set `WALKER_LOOP_NE` and `HOME_GZ_X`/`HOME_GZ_Y`; if a world omits `WALKER_LOOP_NE`, `run.sh walker` exits cleanly.
+- **Install & run**: [config/sim/install.sh](../install.sh) installs `droneos-walker@.service`, and [config/sim/scripts/sim_up.sh](../scripts/sim_up.sh) starts `droneos-walker@<sim>.service` alongside `droneos-gz@<sim>.service` and spawns the target models via `config/sim/scripts/spawn_targets.sh`. While the world or `walker` model is absent across restarts, `walker_mover.py` retries every 1 s without failing and resumes automatically once `spawn_targets.sh` places the model.
+- **Environment variables**: `WALKER_WORLD` (`baylands`), `WALKER_LOOP_NE` (JSON `[[n,e], ...]`), `WALKER_HOME_GZ` (`"x,y"`), `WALKER_MODEL` (`walker`), `WALKER_SPEED` (`1.2`), `WALKER_HZ` (`20`), `WALKER_YAW_OFFSET` (rad, `0`).
+- **Design note**: An earlier Gazebo `<actor>` (`Mingfei/actor` `walk.dae`) was detected in only 20 % of frames from 30 m and could not be removed cleanly via `gz-sim` `/remove`; the `set_pose` Fuel mesh replaced it.
 
-Measured 2026-10-29 (drone1 straight up at home, 32 m, heading 227, Edge TPU SSD v2, 22 passes, 1280x960):
-- 22:42:55-22:43:55 UTC: walker labelled `person` in **102/195 messages (52 %)**, score mean 0.73 (max 0.93),
-  hits over the whole loop (N -29..-12, E -24..-17); 0 other person false positives. (Actor: 40/197, 20 %.)
-- Speed: 0.90-1.02 m/s wall time at RTF ~0.8, i.e. ~1.2 m/s sim time.
-- RTF 0.795 (120 s, on the ground, three HD cameras + three detectors + walker).
+Measured (`drone1` hovering at Home, 32 m, heading 227, Edge TPU SSD MobileNet v2, 22 passes, `1280x960`):
+- Walker labelled `person` in **102/195 messages (52 %)**, mean score `0.73` (max `0.93`), hits across the full loop (`N -29..-12, E -24..-17`), `0` false-positive people elsewhere (`<actor>`: `40/197`, 20 %).
+- Ground speed: `0.90–1.02 m/s` wall time at RTF ~`0.8` (~`1.2 m/s` sim time).
+- Overall RTF `0.795` (120 s on the ground with three HD cameras + three detectors + walker).

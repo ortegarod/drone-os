@@ -4,8 +4,7 @@ A plugin adds a **job**: something a drone does beyond being flown by hand. Patr
 Inspect, Search and Follow are the first five (Inspect, Search and Follow are written with the plugin SDK). A drone does at most one job at a time. Design and rules:
 [design/plugins.md](design/plugins.md).
 
-The smallest complete example is **plugins/inspect** (circle a point and take photos: ~40
-lines of Python with the plugin SDK, ~100 of JS). Copy it.
+The smallest complete example is **plugins/inspect** (survey an area or circle a point and take photos with the plugin SDK and a plain-JS UI). Copy its structure to start a new plugin.
 
 ## The pieces
 
@@ -36,7 +35,7 @@ Two ways in, both live (no restart of anything):
 - **Bundled:** a folder `$FLEET_API_PLUGINS/<id>/droneos-plugin.json` (the repo's `plugins/`). The fleet
   API notices new, changed or deleted folders within a second.
 - **Installed:** send the manifest to the fleet API (`droneos plugins install droneos-plugin.json`, the
-  Dev tab's "Install a plugin", or `POST /api/v1/plugins`). Only admins (`FLEET_API_ADMINS`) can.
+  **Settings** screen (`/settings`) "Install a plugin" panel, or `POST /api/v1/plugins`). Only admins (`FLEET_API_ADMINS`) can.
   The plugin's service can run anywhere the fleet API reaches. Same id again = update.
 
 ### 2. Service
@@ -52,7 +51,7 @@ plugin = Plugin("inspect")            # the manifest's id
 def inspect(job, north: float, east: float,
             radius: float = arg(20.0, min=5, max=100),
             minutes: float = arg(2.0, min=0.2, max=30)):
-    job.climb(50)                                   # take off, wait until it's up there
+    job.climb(40)                                   # take off, wait until it's up there
     job.drone.orbit(north, east, radius=radius)     # job.drone is a droneos.Drone
     for _ in range(int(minutes * 6)):
         job.photo()                                 # into the report, with where the drone was
@@ -81,10 +80,10 @@ What the SDK does for you:
 - **The rest of `job`:** `state()` (the drone's state), `status(text)` (the short text operators see), `event(text)`,
   `climb(alt)`, `home()`, `photo(**extra)`, `wait_until(pred, timeout)`, `clock()`, `fence()` (where it may fly, in its own north/east), and what the drone sees: `detections()`
   (right now), `on_sighting(fn)` (each object the detector confirms, while the job runs) and `sightings()` (all of them
-  since the job started). Docstrings in `sdk/python/droneos/plugin.py`.
+  since the job started). Docstrings in [sdk/python/droneos/plugin.py](../sdk/python/droneos/plugin.py).
 - **Config** from the environment: `<ID>_CONFIG` (json `{"api", "token"}`, default `~/.config/droneos/<id>_plugin.json`),
   `<ID>_REPORTS` (default `~/.local/state/droneos/<id>`), `CAMERA_URL`. Tests call `plugin.configure(client=fake, ...)`
-  (see plugins/inspect/test_service.py).
+  (see [plugins/inspect/test_service.py](../plugins/inspect/test_service.py)).
 
 Each job runs in its own thread; several drones can run your job at once. Running jobs live in memory, so a
 restart of your service ends them (the fleet API sends those drones home, below).
@@ -118,8 +117,17 @@ Anything else it serves (reports, photos, settings) is reachable by operators th
 localhost: the fleet API is the only door.
 
 Useful from the fleet API:
-- `GET /api/v1/drones/{name}?raw=1`: state (position, altitude, battery, mode, capabilities...).
-- WebSocket `/api/v1/events?token=...[&drone=]`: every command, job start/end and PX4 "finished" event as it happens.
+- `GET /api/v1/drones/{name}?raw=1`: state (position north/east from PX4 Home and altitude above it, `null` while Home is unknown; battery, mode, capabilities...).
+  It also carries PX4's own configuration from its live parameters (`null` when PX4 doesn't report one):
+  - `limits`: `gf_max_hor_dist`, `gf_max_ver_dist` (PX4's distance and height limits from Home; `0` = off), `mpc_xy_cruise`.
+  - `battery.thresholds`: PX4's `low` / `crit` / `emergency` fractions; `battery.warning` is PX4's own verdict.
+  - `px4_failsafes`: what PX4 does on `link_loss`, `rc_loss`, `low_battery`, `geofence` and `flight_time`, each as `{trigger, known, action, text, params}`.
+  - `landed_state`: `UNKNOWN`, `ON_GROUND` (armed, not yet taken off), `AIRBORNE`, or `LANDED` (disarmed, or touched down before PX4's auto-disarm). `disarmed_in_air` and `last_disarm_reason` come with it.
+
+  `GET /api/v1/config` has the release pins (`pinned`) and each drone's live limits (`live`). `fence()` / `fence_for()`
+  use the tightest of the live limits, the pins and the fence. With none of them, the ceiling is DroneOS's own 120 m bound.
+  The fleet API refuses heights above live `GF_MAX_VER_DIST` and points beyond live `GF_MAX_HOR_DIST`, never clamps them.
+- WebSocket `/api/v1/events` (`Authorization: Bearer <token>`, optional `?drone=<name>`, or legacy `/api/v1/events?token=...&drone=<name>`): every command, job start/end and PX4 "finished" event as it happens.
 - `GET /api/v1/drones/{name}/job`: the drone's current job.
 - `GET /api/v1/geofence`: the property fence (inclusion/exclusion polygons in lat/lon, height limit) and which drones
   it applies to. Goto/orbit/patrol/takeoff outside it are refused with 422 and a reason; plan inside it.
@@ -128,7 +136,7 @@ Useful from the fleet API:
   get there). The event's `sighting` has `id`, `label` (person, car, truck, ...), `score`, `north`/`east` (m from
   home), `lat`/`lon`, `box` (in the frame that confirmed it) and `first_seen`/`last_seen`. The same object seen
   again later (track lost and found, drone turned away and back) within 8 m and 10 min is not a new event.
-  `GET /api/v1/drones/{name}/sightings[?since=<unix time>]` lists them, for anything a dropped socket missed.
+  `GET /api/v1/drones/{name}/sightings?since=<unix time>` lists them, for anything a dropped socket missed.
   **plugins/search** uses both. For where something is *right now* (following it), read `detections` in
   `GET /api/v1/drones/{name}` (objects with `ground` and `confirmed`, ~2 Hz): **plugins/follow** does.
 
@@ -138,9 +146,9 @@ One plain ES module, no build step. React and helpers come from `window.DroneOS`
 
 ```js
 const { React, h, api, blobUrl } = window.DroneOS;
-function Planner({ ctx }) { ... }             // shown in the Job tab when the drone is free
-function Live({ ctx }) { ... }                // while the drone is doing your job
-function Report({ ctx, job }) { ... }         // Reports tab: one finished job of yours, opened from the jobs list
+function Planner({ ctx }) { ... }             // shown on Plan when preparing a job
+function Live({ ctx }) { ... }                // shown while the drone is running your job
+function Report({ ctx, job }) { ... }         // shown in Review when opening a finished job
 function overlay(ctx) { return [...] }        // shapes on the map while the drone is on your job (plain function)
 function status(ctx) { return 'point 2/4' }   // short status (plain function)
 export default { Planner, Live, Report, overlay, status };
@@ -173,7 +181,7 @@ popups stay inside your panel. If your module fails to load or doesn't start wit
 `mission` (the drone's onboard mission progress), `map.pick(prompt)` (operator clicks a point → `{north, east}`),
 `map.draw(shapes, handlers)` (what the open screen shows on the map), `returnHome()`.
 
-Shapes (position as `north`/`east` meters from the drone's home, or `lat`/`lon`):
+Shapes (position as `north`/`east` meters from the drone's PX4 Home, or `lat`/`lon`):
 `{type: 'circle', radius}`, `{type: 'line', points: [[n, e], ...], closed?, dashed?}`, `{type: 'marker', clickable?}`,
 `{type: 'photo', n}` (a clickable photo spot), `{type: 'route', points, editable?, kind?: 'draft'|'active'}` (numbered points;
 editable ones can be dragged and right-click removes a point). Each takes optional `id`, `color`, `label`.
@@ -182,9 +190,14 @@ Handlers: `onShape(shape, ev)` with `ev.kind` `'click'` or `'edit'` (`ev.points`
 `onClick({north, east})` + `clickHint` to listen for map clicks (e.g. "click to add points").
 Also export `status(ctx)` for the short text in the job header and tab badge.
 
-All the plugins' UIs are written this way: `plugins/patrol/ui/job.js` (editable route, live report, photo viewer),
-`plugins/inspect/ui/job.js` (survey/orbit planner), `plugins/search/ui/job.js`, `plugins/follow/ui/job.js`, and
-`dispatch/ui/job.js` (incident pins). Plugins render plain HTML elements (`button`, `input`, `select`, `div`) using the Command Center's stylesheet classes (`.mn-block`, `.mn-title`, `.cc-sub`, `.cc-row`, `.cc-buttons`, `.cc-hint`, `.cc-warnline`, `.cc-pill`, `.cc-progress`, `.pr-grid`, `.pr-thumb`, `.pr-modal`, `button.go`, `button.warn`).
+All five bundled plugin UIs are written this way:
+- [plugins/patrol/ui/job.js](../plugins/patrol/ui/job.js) (editable route, live report, photo viewer)
+- [plugins/inspect/ui/job.js](../plugins/inspect/ui/job.js) (survey/orbit planner)
+- [plugins/search/ui/job.js](../plugins/search/ui/job.js) (multi-point object-detection scan)
+- [plugins/follow/ui/job.js](../plugins/follow/ui/job.js) (person lock-on and tracking)
+- [dispatch/ui/job.js](../dispatch/ui/job.js) (incident pins and resolution)
+
+Plugins render plain HTML elements (`button`, `input`, `select`, `div`) using the Command Center's stylesheet classes (`.mn-block`, `.mn-title`, `.cc-sub`, `.cc-row`, `.cc-buttons`, `.cc-hint`, `.cc-warnline`, `.cc-pill`, `.cc-progress`, `.pr-grid`, `.pr-thumb`, `.pr-modal`, `button.go`, `button.warn`).
 Start your job from the Planner with
 `ctx.api('POST', '/drones/' + ctx.drone + '/job', {plugin: '<id>', args: {...}})`.
 
@@ -194,7 +207,7 @@ Start your job from the Planner with
   keeps its hash). Put it in the plugin's config. `--rotate-token` issues a new one; removing the plugin
   (`droneos plugins remove <id>`) revokes it. Removal is refused while one of its jobs runs.
 - **Bundled plugins** use a token from the fleet API tokens file (`fleet_api_tokens.json`), like any operator.
-- Run the service however you like: a container next to the others (`docker/vps/docker-compose.vps.yml`,
+- Run the service however you like: a container next to the others ([docker/vps/docker-compose.vps.yml](../docker/vps/docker-compose.vps.yml),
   see `inspect_plugin`) or a plain process. The fleet API calls `service_url` from its own network.
 - Open Command Centers pick the plugin up within 10 s (its UI too); a new version reloads the UI.
 

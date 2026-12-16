@@ -3,7 +3,7 @@
 Status: built. Jobs, the plugin registry and the plugin proxy live in the fleet API; Patrol, Dispatch, Inspect, Search and Follow are plugins. Every job UI ships with its plugin (a plain ES module using window.DroneOS), plugins install live, and the fleet API checks that each running job's plugin still answers. Python plugins use the plugin SDK (`droneos.plugin`: the job is one function; Inspect, Search and Follow are written with it). Developer guide: [../plugins.md](../plugins.md).
 
 ## The idea
-A **job** is what a drone is doing beyond being flown by hand: patrol a route, respond to an incident, inspect a roof, follow a vehicle... We can't write them all, so job types are **plugins**. Patrol and dispatch are the first two.
+A **job** is what a drone is doing beyond being flown by hand: patrol a route, respond to an incident, inspect a roof, search an area, follow a person... We can't write them all, so job types are **plugins**. Patrol, Dispatch, Inspect, Search and Follow are the five bundled plugins.
 
 **One job per drone at a time.** A drone on patrol is not also on a dispatch. The fleet API enforces it, the same way it enforces one pilot per drone.
 
@@ -14,7 +14,7 @@ A manifest plus up to three parts. Each part is optional.
 |---|---|---|---|
 | Cloud service | its own process on the command center | the job's logic: decides, sequences, records | dispatch: incidents → pick the closest drone; patrol: route, photos, report |
 | Onboard part | on the drone, as its **own ROS 2 node in its own container** next to drone_core (usually a PX4 external mode via px4-ros2-interface-lib); drone_core only selects the mode and relays its status | whatever must keep working if the link drops | patrol: the PATROL mode flies the loop and goes home on its own |
-| UI part | in the command center, Job tab + map | start it (planner), watch it (live), look back (history) | patrol: draw route, progress, photo report |
+| UI part | in the command center (`Plan`, `Fly`, `Review` + map) | start it (planner), watch it (live), look back (history) | patrol: draw route, progress, photo report |
 
 Manifest (`droneos-plugin.json`): id, name, version, which parts it has, the UI bundle URL, the service URL, and the onboard capability it needs (e.g. external mode "PATROL").
 
@@ -35,7 +35,7 @@ Manifest (`droneos-plugin.json`): id, name, version, which parts it has, the UI 
 - **Capabilities per drone:** drone_core publishes a retained `/<drone>/capabilities` topic containing registered onboard modes (`modes`: `name`, `nav_state`, `registered`, `heartbeat_fresh`, `version`) alongside build identity (`drone_core_git_sha`, `drone_core_image_digest`, `drone_core_build`), live PX4 firmware/link status (`px4_firmware_version`, `px4_git_sha`, `px4_link_ok`), `remote_id`, `onboard_logger_ok`, `onboard_disk_free_mb`, and live safety `px4_params`. The UI only offers jobs the drone can do. Always refer to modes **by name**: nav_state numbers depend on registration order (PATROL is 24 on drone1, 23 on drone2/3).
 
 ## UI contract
-The command center loads a plugin's UI bundle (an ES module from its manifest URL) and gives it: the drone, its live state, a command runner (fleet API), and a small map API (draw a route/markers, ask for map clicks, show photo spots). It renders in the Job tab (planner when idle, live view while its job runs) and in Reports (history entries). Every plugin UI runs in a sandboxed iframe (opaque origin, no network of its own); the command center makes the fleet API calls it may make (its own `/plugins/<id>/...`, a few reads, starting its own jobs) and refuses the rest.
+The command center loads a plugin's UI bundle (an ES module from its manifest URL) and gives it: the drone, its live state, a command runner (fleet API), and a small map API (draw a route/markers, ask for map clicks, show photo spots). It renders on the `Plan` screen (planner when idle), `Fly` screen (live view while its job runs), and `Review` screen (completed job history). Every plugin UI runs in a sandboxed iframe (opaque origin, no network of its own); the command center makes the fleet API calls it may make (its own `/plugins/<id>/...`, a few reads, starting its own jobs) and refuses the rest.
 
 ## Migration
 1. **Patrol becomes plugin #1:** move the route store and the report recorder (patrols.py) out of the fleet API into a patrol service; the onboard PATROL mode stays as it is.

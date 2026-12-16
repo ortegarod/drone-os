@@ -8,19 +8,19 @@ Browser ──HTTP + WebSocket──> frontend server (:3000) ──proxy /api/v
                                          └── /camera → camera proxy (:8080) → web_video_server on the drone side
 ```
 
-Only `:3000` listens on the network; everything behind it binds to `127.0.0.1`. Set `SIM_HOST` in `docker/vps/.env` (see `.env.example`). `dist/` is built on container start and isn't in git.
+Only `:3000` listens on the network; everything behind it binds to `127.0.0.1`. Set `SIM_HOST` in `docker/vps/.env` (copy from [docker/vps/.env.example](../docker/vps/.env.example)). `dist/` is built on container start and isn't in git.
 
 ## Pieces
 - `frontend/`: React 18 + TypeScript, built with Vite into `dist/` and served in production by `server.js` (Express), which also proxies `/api/v1` and `/camera`.
   - `src/api/fleet.ts`: login, HTTP commands (`/api/v1/...`), and one shared telemetry WebSocket (`/api/v1/telemetry`).
   - `src/command/`: the six Command Center screens (`FleetScreen`, `PlanScreen`, `PreflightScreen`, `FlyScreen`, `ReviewScreen`, `SettingsScreen`), shared `FleetMap`, `CameraView`, unified `alerts.tsx`, and `ActivityLog`.
-  - `src/command/apps/`: mission plugin UIs. Built-in planners/overlays live here; plugin UIs load from their plugin and run in sandboxed frames via `sandbox.tsx` (see `docs/plugins.md`).
+  - `src/command/apps/`: mission plugin UIs. Built-in planners/overlays live here; plugin UIs load from their plugin and run in sandboxed frames via `sandbox.tsx` (see [docs/plugins.md](../docs/plugins.md)).
   - `src/plugin-runtime/`: the page inside each plugin frame (`/plugin-frame.html`, bundled with esbuild by `plugin-frame.mjs`; `vite build` writes it to `dist/plugin-frame/`).
   - `src/command/PluginAdmin.tsx`, `OperatorAdmin.tsx`: plugin and operator management inside Settings (admins only).
   - `src/components/LoginGate.tsx`: operator login (fleet API key; skipped when auto-login is enabled for allowed peer addresses) and role context.
 - No AI chat in the page: your AI agent talks to you on your own channel and flies through the same fleet API (`droneos` CLI).
 
-Operator keys and the API itself are documented in `fleet_api/README.md`.
+Operator keys and the API itself are documented in [fleet_api/README.md](../fleet_api/README.md).
 
 ## Authentication and Camera Access
 - **`DRONEOS_WEB_ORIGINS`** (default `http://localhost:3000,http://127.0.0.1:3000`): comma-separated origins operators browse to, e.g. `http://cc.example.ts.net:3000,https://cc.example.ts.net`. Every request (pages, API, camera, WebSockets) whose `Host` isn't one of them gets `421` with the reason, which stops DNS-rebinding pages from reaching the server. Unsafe requests and WebSocket handshakes that rely on the session cookie must also carry one of these exact `Origin`s (else `403`). The Vite dev/preview `allowedHosts` come from the same list. Every response forbids framing (`X-Frame-Options: DENY`, `frame-ancestors 'none'`) and MIME sniffing.
