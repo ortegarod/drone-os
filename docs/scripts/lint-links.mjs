@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import GithubSlugger from 'github-slugger';
 
-const docsRoot = path.resolve('content/docs');
+const docsRoot = fileURLToPath(new URL('../content/docs', import.meta.url));
 const exts = new Set(['.md', '.mdx']);
 
 const files = await collectDocs(docsRoot);
