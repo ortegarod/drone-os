@@ -47,7 +47,7 @@ Never spawn multi-drone PX4 instances 1 m apart. During an autonomous Return, th
 2 × (28 m standoff + 5 m EPH) + 10 m clearance = 76 m minimum pad spacing
 ```
 
-`config/sim/worlds/baylands.env` and custom worlds created via `config/sim/worlds/set_world_origin.py` (for example `POSE_2=50,-62,0,0,0,0` and `POSE_3=-62,-48,0,0,0,0`) satisfy this spacing, and `scripts/test_pad_spacing.py` validates every world definition in CI.
+`config/sim/worlds/baylands.env` and custom worlds created via `config/sim/worlds/set_world_origin.py` (for example `POSE_2=50,-62,0,0,0,0` and `POSE_3=-62,-48,0,0,0,0`) satisfy this spacing, and `config/sim/scripts/test_pad_spacing.py` validates every world definition in CI.
 
 ### 3. Start Multi-Drone Containers (`docker-compose.drone2.yml` & `drone3.yml`)
 
@@ -90,4 +90,4 @@ droneos land drone1
 droneos land drone2
 ```
 
-The Fleet API enforces a **single-pilot control lock** per drone (`droneos control claim <drone>` / `droneos control release <drone>`) so two operators or scripts cannot send conflicting motion commands to the same aircraft at once.
+The Fleet API enforces a **single-pilot control lock** per drone (`droneos control <drone> take` / `droneos control <drone> release`) so two operators or scripts cannot send conflicting motion commands to the same aircraft at once.
