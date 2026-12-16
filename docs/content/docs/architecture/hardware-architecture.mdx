@@ -1,6 +1,6 @@
 ---
 title: "Hardware Architecture"
-order: 2
+order: 3
 description: "How DroneOS maps onto a real aircraft: flight controller, companion computer, connectivity, and future onboard compute."
 ---
 DroneOS is designed to sit above the flight controller, not replace it.
@@ -17,7 +17,7 @@ A typical DroneOS hardware setup includes:
 - **Connectivity** — local networking, cellular, or VPN-based remote access
 - **Sensors and payloads** — cameras and future perception hardware
 
-DroneOS does not depend on one exact airframe, but the current real-flight setup has been built around an X500-class platform with Pixhawk and a Raspberry Pi companion computer.
+DroneOS does not depend on one exact airframe, but the reference hardware target is a Holybro X500-class platform with a Pixhawk 6C running stock PX4 `v1.18.0` and a Raspberry Pi 5 companion computer (verified in SITL today, with full X500 hardware flight validation pending before the first tagged release).
 
 ## What Each Layer Does
 

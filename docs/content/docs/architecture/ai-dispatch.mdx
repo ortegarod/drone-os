@@ -1,118 +1,52 @@
 ---
 title: "AI Dispatch"
 order: 2
-description: "How DroneOS can connect incident intake, fleet awareness, and autonomous dispatch."
+description: "How DroneOS connects incident intake, fleet readiness, and AI-driven mission dispatch through the Fleet API and droneos CLI."
 ---
-AI Dispatch is the layer in DroneOS that turns an incoming event into a drone response.
+AI Dispatch turns an incoming incident or task into an audited drone mission using the exact same **Fleet API (`:8090`)** and **`droneos` CLI** that human operators use.
 
-Instead of an operator manually choosing a drone and flying it step by step, the system can evaluate fleet status, select an aircraft, and issue the commands needed to launch the mission.
+Rather than wiring a bespoke AI protocol into the flight stack, DroneOS treats an AI agent as an authenticated operator or dispatcher that reads fleet state and launches jobs through standard interfaces.
 
-## What It Does
+## Architecture (`dispatch/` + Fleet API)
 
-At a high level, AI Dispatch connects four pieces:
-
-- an incoming task or incident
-- live fleet status
-- decision logic for drone selection
-- command execution through DroneOS interfaces
-
-That makes it possible to go from “something happened” to “a drone is on the way” without building a separate control stack.
-
-## Typical Flow
-
-A typical dispatch flow looks like this:
+The bundled **Dispatch** demo plugin (`plugins/dispatch` + `dispatch/`) consists of two localhost services alongside a sandboxed Command Center UI (`dispatch/ui/job.js`):
 
 ```text
-incident or task created → fleet evaluated → drone selected → drone launched → mission monitored → aircraft returns
+Incident Trigger / UI ──► Fleet API (:8090) ──► dispatch_service.py (:8081)
+                               ▲                        │
+                               │                        ▼ (polls active incidents)
+        droneos dispatch ──────┴──── AI Endpoint ◄── bridge.py (:8082, viewer token)
 ```
 
-The important part is not the exact backend wiring. The important part is that DroneOS provides the control surface needed for a dispatch layer to make decisions and act on them.
+1. **`dispatch_service.py` (`:8081`, localhost):** Manages demo incidents (`new` -> `dispatched` -> `on_scene` -> `resolved`, starting paused in manual mode until triggered) and executes Dispatch jobs as Fleet API operator `dispatch` — climbing into the safe altitude band, flying to the incident coordinates, hovering on scene, and returning home when resolved. Operators and UI panels reach it via `/api/v1/plugins/dispatch/...`.
+2. **`dispatch/bridge.py` (`:8082`, localhost):** Watches for new incidents using a **read-only `viewer` Fleet API token** and forwards each incident with `dispatch-prompt.md` to any OpenAI-compatible HTTP chat completions endpoint (`POST <DISPATCH_AI_URL>/chat/completions`).
+3. **AI Dispatcher Agent:** Evaluates live fleet availability, battery, and readiness via the `droneos` CLI (`droneos drones`, `droneos preflight <drone>`) and assigns a drone with `droneos dispatch <drone> <incident>` (or starts another plugin job via `droneos start`).
 
-## What the Dispatch Layer Needs
+## Bridge Configuration & Least Privilege
 
-To work well, a dispatch system needs access to:
+`dispatch/bridge.py` holds no flight authority of its own and requires no proprietary agent SDK:
 
-- drone availability
-- position and battery status
-- mission priority
-- a way to send flight commands safely
+| Variable | Purpose |
+|----------|---------|
+| `DISPATCH_AI_URL` | Base URL of an OpenAI-compatible `/chat/completions` endpoint (e.g. `http://127.0.0.1:<port>/v1`) |
+| `DISPATCH_AI_MODEL` | Model identifier passed to the chat endpoint |
+| `DISPATCH_AI_TOKEN_FILE` | Secret file containing the chat endpoint bearer token (or `DISPATCH_AI_ALLOW_NO_TOKEN=1` on loopback) |
+| `DISPATCH_AI_SESSION_HEADER` | Optional HTTP header carrying `dispatch:<incident>` to isolate one session per incident |
+| `DRONEOS_TOKEN_FILE` / `DRONEOS_API` | Fleet API credential for `bridge.py` — **enforced as `viewer` role** via `GET /api/v1/me` |
 
-DroneOS exposes those building blocks through its APIs and command-line tools.
+Until `DISPATCH_AI_URL`, `DISPATCH_AI_MODEL`, the token file, and a verified `viewer` credential are present, `bridge.py` stays paused and reports the exact reason on `GET /api/bridge/status`.
 
-## Why This Matters
+## Safety Boundaries
 
-AI Dispatch is one of the clearest examples of what DroneOS is for.
+AI-initiated flights pass through every DroneOS and PX4 safeguard:
 
-The value is not just that a drone can be controlled remotely. The value is that the same drone can be integrated into a larger software workflow:
-
-- incident response demos
-- autonomous task assignment
-- fleet coordination
-- operator-assisted dispatch
-- future mission planning systems
-
-## What DroneOS Owns
-
-Within this architecture, DroneOS is responsible for the control and integration layer.
-
-That includes:
-
-- exposing fleet state
-- sending commands to the selected drone
-- bridging higher-level software to the flight stack
-
-DroneOS is the interface between software logic and the aircraft.
-
-## What the Autopilot Owns
-
-The autopilot still owns flight-critical behavior.
-
-That includes:
-
-- flight stabilization
-- flight modes
-- return-to-launch behavior
-- landing behavior
-- the low-level control loop
-
-This is an important boundary. AI Dispatch can decide what should happen next, but PX4 is still the system that actually flies the aircraft.
-
-## AI Dispatch in Practice
-
-In practice, an AI-enabled dispatch workflow usually follows a pattern like this:
-
-1. receive an incident or mission request
-2. inspect fleet state
-3. choose the best available drone
-4. send the initial launch and navigation commands
-5. monitor progress at the system level
-6. return or recover the aircraft when the mission completes
-
-DroneOS does not force one exact dispatch design. It gives you the interfaces needed to build one.
-
-## Current Scope
-
-Today, AI Dispatch in DroneOS is best understood as:
-
-- a demonstration of software-driven drone dispatch
-- a coordination layer above the autopilot
-- a bridge between incident logic and real command execution
-
-It is not a replacement for flight-controller safety systems, and it should not be described that way.
-
-## Where This Can Go Next
-
-This model opens the door to more advanced workflows over time, such as:
-
-- richer fleet scheduling
-- multi-drone assignment strategies
-- operator-in-the-loop approvals
-- perception-informed dispatch decisions
-- tighter integration with web interfaces and external systems
+- **Fleet API enforcement:** Single-pilot control lock, operator role checks, audited JSONL command logging (`fleet_api_log.jsonl`), site polygon geofence and altitude-band refusal, and (when BVLOS Mode is enabled) all 13 pre-flight checks.
+- **Human override:** Any human pilot or admin can issue `hold`, `land`, `return_home`, `kill`, or force-take control from the Command Center (`Fly` or `Fleet` screen) or `droneos` CLI at any moment, immediately ending or pausing the active job.
+- **PX4 `v1.18.0` authority:** Flight stabilization, geofence actions, low-battery return, link-loss RTL, onboard traffic avoidance (`drone_core`), and onboard landing-zone checks (`LZ_CHECK`) remain active in hardware/SITL regardless of what the AI agent requests.
 
 ## Related Pages
 
 - [System Overview](/docs/architecture/system-overview)
-- [Hardware Architecture](/docs/architecture/hardware-architecture)
-- [droneos CLI](/docs/sdk-reference/droneos-cli)
-- [drone_control.py](/docs/sdk-reference/drone-control)
+- [Plugin Architecture](/docs/architecture/plugins)
+- [`droneos` CLI](/docs/sdk-reference/droneos-cli)
+- [Python SDK (`droneos`)](/docs/sdk-reference/drone-control)

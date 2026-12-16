@@ -1,72 +1,83 @@
 ---
 title: "Command Center"
 order: 1
-description: "The web-based ground control station."
+description: "The 6-screen React and Vite web ground control station built on the Fleet API."
 ---
-The DroneOS Command Center is a React/TypeScript web UI for monitoring and controlling drones in real time.
+The DroneOS Command Center (`web_interface/frontend/`) is a 6-screen React 18, TypeScript, Vite 6, and Leaflet web application for monitoring fleets, planning autonomous jobs, verifying BVLOS pre-flight readiness, flying manually, reviewing flight logs, and administering site settings.
 
-## Features
+The browser communicates **exclusively with the Fleet API (`:8090`)** (proxied through the frontend server on `:3000`); it never connects directly to ROS 2 or `rosbridge`, and there is no in-page AI chat widget (AI agents operate alongside humans via the Fleet API and `droneos` CLI).
 
-- **Fleet dashboard** — drone status, arming state, position, battery for all drones
-- **Live camera feeds** — MJPEG streams from each drone
-- **Interactive map** — real-time position tracking, click-to-navigate
-- **Incident queue** — priority-coded dispatch queue with status tracking
-- **Activity feed** — AI decision-making log and dispatch events
-- **Manual controls** — arm, disarm, takeoff, land, RTL, position control
-- **Job plugins** — Patrol, Dispatch, Inspect, Search, and Follow workflows
+```text
+Browser ──HTTP + WebSocket──► frontend server (:3000) ──proxy /api/v1──► Fleet API (:8090) ──rosbridge (:9090)──► drone_core
+                                       │                                        └── /api/v1/plugins/<id> ──► plugin services
+                                       └── /camera ──► camera_proxy / web_video_server (:8080)
+```
 
-## Running
+## Six Screens
 
-The frontend runs as a Docker container:
+- **Fleet (`/fleet`)** — Fleet rail sorted by attention priority, full-bleed Leaflet map, selected-drone health inspector, and live activity log. Selecting a drone never claims pilot control.
+- **Plan (`/plan`)** — Mission planner for the 5 bundled plugins (`Patrol`, `Inspect`, `Search`, `Follow`, `Dispatch`) and any live-installed plugins, with live geofence and altitude-band validation.
+- **Preflight (`/plan/preflight`)** — 13-check BVLOS readiness checklist grouped across aircraft, mission/area, safety/legal, and airspace, gating mission launch when BVLOS Mode is active.
+- **Fly (`/fly/:drone`)** — Split, Video, and Map cockpit layouts, telemetry safety bar, manual flight controls (`takeoff`, `goto`, `hold`, `orbit`, `return_home`, `land`), active plugin live panel, alert overlay, and a 2-second hold Emergency Stop (`kill`).
+- **Review (`/review`)** — Post-flight GPS track replay, scrubbable multi-lane telemetry timeline, compliance findings, completed plugin job reports, FAA CSV export, and signed/hashed FAA `.zip` waiver evidence bundle download.
+- **Settings (`/settings`, admins)** — Property polygon geofence and backup rally-point editor, BVLOS Mode gate and Remote ID attestation, operator accounts and roles (`admin`, `pilot`, `viewer`), live plugin installation/removal, and raw telemetry diagnostics.
+
+## Running in Docker
+
+### Local simulation (`docker-compose.dev.yml`)
 
 ```bash
 docker compose -f docker/dev/docker-compose.dev.yml up -d frontend
 ```
 
-Access at `http://<server-ip>:3000`. Every address operators use must be listed in `DRONEOS_WEB_ORIGINS` (comma-separated origins, e.g. `http://cc.example.ts.net:3000`); any other address gets `421` with a message saying so.
+On first start on a fresh clone, the `frontend` container automatically runs `npm run build` if `dist/index.html` is missing, then serves the production bundle on `http://localhost:3000` via `node server.js` (proxying `/api/v1` to `fleet_api` on `127.0.0.1:8090` and `/camera` to `127.0.0.1:8080`). Start `fleet_api` on `:8090` (see [Quick Start (SITL)](/docs/getting-started/quick-start)) so login and `/api/v1/*` requests succeed.
 
-## Login and security
+### Remote server / VPS (`docker-compose.vps.yml`)
 
-- The browser never keeps an operator key. The key is entered once (or, on a trusted dev box, auto-login uses a pilot or viewer account; never an admin), checked with the fleet API, and kept by the web server; the page gets an `HttpOnly` session cookie. Sessions end 2 h after the last activity, 12 h after login, on logout, or as soon as the key is revoked. With `DRONEOS_WEB_SESSIONS` set they survive a web-server restart.
-- Writes and WebSocket connections must come from one of the `DRONEOS_WEB_ORIGINS`, and the app can't be framed by other sites.
-- Plugin UIs run in sandboxed frames and can only make the calls their plugin needs; plugin pages such as reports open sandboxed.
-- Details and settings: `web_interface/README.md`.
+In split deployments (`docker/vps/docker-compose.vps.yml`), `:3000` is the only network-exposed port while `fleet_api`, `camera_proxy`, and plugin services bind to `127.0.0.1`. `docker restart frontend_node` rebuilds `dist/` and restarts `server.js`.
 
-**Known limitation:** rosbridge on the drone or sim host has no authentication. Anyone who can reach its port can command `drone_core` directly, bypassing the fleet API's operators and roles, so keep it reachable only from the command-center host.
+Every origin operators browse to must be listed in `DRONEOS_WEB_ORIGINS` (defaults to `http://localhost:3000,http://127.0.0.1:3000`; e.g. `http://cc.example.ts.net:3000,https://cc.example.ts.net`). Requests with any other `Host` receive `421`.
 
-## Dependencies
+## Local Development & Testing (Vite 6)
 
-The frontend needs these services running:
-
-| Service | Port | Required For |
-|---------|------|-------------|
-| rosbridge | 9090 | Telemetry, drone commands |
-| web_video_server | 8080 | Camera feeds |
-| drone_core | — | Drone control services |
-| dispatch_service | 8081 | Incident queue |
-| bridge | 8082 | Dispatch status |
-
-## Communication
-
-The frontend uses **rosbridge** (WebSocket) for all drone communication:
-- Commands go through ROS 2 service calls via ROSLIB.js
-- Telemetry arrives via ROS 2 topic subscriptions
-- Camera feeds are MJPEG streams from web_video_server
-
-All browser commands and telemetry flow through the Fleet API (`/api/v1`).
-
-## Development
-
-Source is mounted into the Docker container with hot reload:
+ The `frontend` Docker container serves static `dist/` builds rather than hot-reloading source edits. For live hot-module replacement during UI development, run Vite locally with **Node.js `24+`**:
 
 ```bash
-# View logs
-docker logs -f frontend_node
-
-# Restart
-docker restart frontend_node
+cd web_interface/frontend
+npm install
+npm run dev           # Vite 6 dev server on :3000 (same session login & /api/v1 + /camera proxies as server.js)
+npm run build         # Production Vite bundle -> dist/ (plus sandboxed plugin-frame runtime)
+npm start             # node server.js on :3000
 ```
 
-Source code: `web_interface/frontend/`
+Automated server and Playwright UI tests run without a simulator or live Fleet API (all `/api/v1` HTTP and WebSocket endpoints are mocked in-process):
 
-Tech stack: React 18, TypeScript, Leaflet (maps), ROSLIB.js, Webpack.
+```bash
+cd web_interface/frontend
+npm run test:server   # Host/Origin guard, session login, proxy, and auto-login tests
+npm run test:install  # One-time headless Chromium install
+npm test              # Playwright E2E suite across all 6 screens and sandboxed plugin UIs
+```
+
+## Communication & Backend Dependencies
+
+All browser state and commands flow through `src/api/fleet.ts` over Fleet API HTTP endpoints (`/api/v1/*`) and three authenticated WebSocket streams:
+- `/api/v1/telemetry` — consolidated fleet state up to 10 Hz
+- `/api/v1/events` — real-time command log, job lifecycle, object-detection sightings, and PX4 mode completion events
+- `/api/v1/traffic/stream` — merged ADS-B / onboard / injected air-traffic snapshots and DAA conflict tiers
+
+| Service | Port | Role |
+|---------|------|------|
+| `fleet_api` | `8090` | **Required.** Operator auth, fleet state, flight commands, pre-flight checks, geofence, jobs, flights, and WebSockets |
+| `rosbridge` | `9090` | **Required (drone/sim side).** Used by `fleet_api` to talk to `drone_core` (never contacted directly by the browser) |
+| `camera_proxy` / `web_video_server` | `8080` | Optional MJPEG camera streams served via `/camera` |
+| Plugin services | `8091–8094`, `8081` | Optional job backends (`patrol`, `inspect`, `search`, `follow`, `dispatch`) proxied via `/api/v1/plugins/<id>/...` |
+
+## Login and Security
+
+- **Zero keys in browser storage:** Logging in sends the operator key once to `POST /api/session`. `server.js` verifies it against `GET /api/v1/me`, keeps the key server-side, and issues an `HttpOnly`, `SameSite=Strict` session cookie (`__Host-droneos_session` with `Secure` over HTTPS). Sessions expire after 2 hours idle (`DRONEOS_WEB_SESSION_IDLE_S`), 12 hours max (`DRONEOS_WEB_SESSION_MAX_S`), on logout, or immediately if the token is revoked. Setting `DRONEOS_WEB_SESSIONS` persists sessions across web-server restarts (`mode 600`).
+- **Host, Origin, and framing protections:** Unsafe requests and WebSocket upgrades must carry an allowed `Origin` from `DRONEOS_WEB_ORIGINS` (`403` otherwise), and all responses set `X-Frame-Options: DENY` and `frame-ancestors 'none'`. Optional dev auto-login (`AUTO_LOGIN_OPERATOR` + `AUTO_LOGIN_ALLOW_CIDRS`) permits only `pilot` or `viewer` accounts — never `admin`.
+- **Sandboxed plugin UIs:** Plugin panels (`Planner`, `Live`, `Report`) execute inside `<iframe sandbox="allow-scripts">` (`connect-src 'none'`, opaque origin) and can only request their own `/plugins/<id>/...` routes, read-only fleet/fence state, and start jobs of their own plugin ID.
+- **Firewall requirement for `rosbridge`:** `rosbridge` (`:9090`) and `web_video_server` (`:8080`) on the drone or simulation host have no application-layer authentication. Keep them reachable only from the Command Center / Fleet API host over a private network or VPN firewall.
+
+**Tech stack:** React 18, TypeScript, Vite 6, Express (`server.js`), Leaflet, esbuild (`plugin-frame`), Playwright.
