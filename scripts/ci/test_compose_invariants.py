@@ -467,9 +467,8 @@ def test_no_container_installs_packages_at_start():
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI not installed")
 def test_docker_compose_config_validates():
     env = {
-        **os.environ,
+        **{k: v for k, v in os.environ.items() if k != "SIM_HOST"},
         "DRONE_CORE_GIT_SHA": "0123456789ab",
-        "SIM_HOST": "127.0.0.1",
     }
     stacks = [
         ["docker/prod/docker-compose.yml", "docker/prod/docker-compose.web.yml"],
@@ -478,6 +477,7 @@ def test_docker_compose_config_validates():
             "docker/prod/docker-compose.web.yml",
             "docker/ci/docker-compose.ci.yml",
         ],
+        ["docker/dev/docker-compose.dev.yml"],
         [
             "docker/dev/docker-compose.dev.yml",
             "docker/dev/docker-compose.drone2.yml",
@@ -495,6 +495,42 @@ def test_docker_compose_config_validates():
         cmd.append("-q")
         r = subprocess.run(cmd, env=env, capture_output=True, text=True)
         assert r.returncode == 0, f"{files}: {r.stderr}"
+
+
+def test_dev_compose_fresh_clone_invariants():
+    """Dev compose must start on a fresh clone without SIM_HOST, Pi camera devices, rosbridge races, or missing dist."""
+    dev = _load_compose(REPO / "docker" / "dev" / "docker-compose.dev.yml")
+    services = dev.get("services") or {}
+
+    camera_proxy = services["camera_proxy"]
+    assert "vps" in (camera_proxy.get("profiles") or []), "camera_proxy must be gated behind the vps profile"
+    upstream = _env_dict(camera_proxy).get("CAMERA_UPSTREAM_HOST", "")
+    assert ":?" not in upstream and ":-" in upstream, "camera_proxy must default SIM_HOST rather than failing config"
+
+    camera_service = services["camera_service"]
+    assert "hardware" in (camera_service.get("profiles") or []), "camera_service must be gated behind hardware profile"
+
+    rb_cmd = _cmd_text(services["rosbridge"])
+    for setup_file in (
+        "/root/ws_droneOS/install/setup.bash",
+        "/root/ws_droneOS/install/drone_interfaces/share/drone_interfaces/local_setup.bash",
+        "/root/ws_droneOS/install/drone_interfaces/share/colcon-core/packages/drone_interfaces",
+        "/root/ws_droneOS/install/px4_msgs/share/px4_msgs/local_setup.bash",
+        "/root/ws_droneOS/install/px4_msgs/share/colcon-core/packages/px4_msgs",
+    ):
+        assert setup_file in rb_cmd, f"dev rosbridge must wait for {setup_file}"
+        assert rb_cmd.index(setup_file) < rb_cmd.index("exec ros2 launch"), (
+            f"dev rosbridge must verify {setup_file} before exec ros2 launch"
+        )
+    assert "2>/dev/null || true" not in rb_cmd, "dev rosbridge must not ignore missing workspace setup.bash"
+    assert "trap " in rb_cmd and "trap - INT TERM" in rb_cmd, "dev rosbridge wait loop must trap and clear INT/TERM"
+
+    fe_cmd = _cmd_text(services["frontend"])
+    assert "dist/index.html" in fe_cmd and "npm run build" in fe_cmd, (
+        "dev frontend must build dist/index.html when missing on a fresh clone"
+    )
+    assert "exec node server.js" in fe_cmd, "dev frontend must exec node server.js"
+    assert fe_cmd.index("npm run build") < fe_cmd.index("exec node server.js")
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker CLI not installed")
