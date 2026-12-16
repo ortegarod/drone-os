@@ -7,6 +7,8 @@ DroneOS is built to work on real aircraft, not just in simulation.
 
 The overall model is simple: PX4 runs on the flight controller, DroneOS runs on a companion computer, and the same high-level control concepts used in simulation carry over to hardware.
 
+> **Current validation status:** The stock PX4 `v1.18.0` + BVLOS companion stack documented below is verified end-to-end in SITL; the full Holybro X500 bench and flight validation campaign is pending prior to the first tagged release.
+
 If you want the deeper design context behind that split, see [Hardware Architecture](/docs/architecture/hardware-architecture).
 
 <figure>
@@ -134,25 +136,36 @@ cd ~/drone-os
 
 ## 2. Start the Control Stack (`micro_agent` + `drone_core` + `rosbridge`)
 
-Because `.dockerignore` excludes `.git` from the Docker build context, pass `DRONE_CORE_GIT_SHA` from the checked-out commit when building production companion images (compose config and image builds fail closed if `DRONE_CORE_GIT_SHA` is unset):
+Because `.dockerignore` excludes `.git` from the Docker build context, pass `DRONE_CORE_GIT_SHA` from the checked-out commit when building production companion images (compose config and image builds fail closed if `DRONE_CORE_GIT_SHA` is unset).
+
+Name the control and BVLOS companion services explicitly so Docker Compose does **not** accidentally trigger `camera_service` (which has no Compose profile in `docker/prod/docker-compose.yml`, is pulled in by `video_stream`, requires `/dev/vchiq` + `/dev/video0`, and compiles `libcamera` + `rpicam-apps` from source in ~2 hours):
 
 ```bash
 export DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)
 [ -z "$(git status --porcelain --untracked-files=no)" ] || DRONE_CORE_GIT_SHA="${DRONE_CORE_GIT_SHA}-dirty"
-docker compose -f docker/prod/docker-compose.yml -f docker/prod/docker-compose.web.yml up -d --build
+
+docker compose -f docker/prod/docker-compose.yml -f docker/prod/docker-compose.web.yml up -d --build \
+  micro_agent drone_core patrol landing lz_assessor \
+  mavlink_router geofence_loader flight_spooler traffic_bridge home_publisher \
+  rosbridge_server
 ```
 
-*(Optional)* The camera service builds `libcamera` and `rpicam-apps` from source (~2 hours on first build). Build and run it separately only when needed:
+*(Optional)* When a Raspberry Pi camera is connected, build and start `camera_service` (~2 hours on first build), the MJPEG `video_stream` (`:8080`), and `object_detector` separately:
 
 ```bash
-DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose -f docker/prod/docker-compose.yml build camera_service
-DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose -f docker/prod/docker-compose.yml up -d camera_service
+DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) \
+  docker compose -f docker/prod/docker-compose.yml -f docker/prod/docker-compose.web.yml up -d --build \
+  camera_service video_stream object_detector
 ```
 
-After the images are built, start services (keep `DRONE_CORE_GIT_SHA` exported or in `docker/prod/.env`):
+On later restarts after images are built, keep `DRONE_CORE_GIT_SHA` exported (or set in `docker/prod/.env`):
 
 ```bash
-DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) docker compose -f docker/prod/docker-compose.yml -f docker/prod/docker-compose.web.yml up -d
+DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD) \
+  docker compose -f docker/prod/docker-compose.yml -f docker/prod/docker-compose.web.yml up -d \
+  micro_agent drone_core patrol landing lz_assessor \
+  mavlink_router geofence_loader flight_spooler traffic_bridge home_publisher \
+  rosbridge_server
 ```
 
 ## 3. Verify Onboard Connection

@@ -1,58 +1,71 @@
 ---
 title: "Prerequisites"
 order: 2
-description: "What you need before running DroneOS."
+description: "Hardware and software requirements for running DroneOS in simulation or on real hardware."
 ---
-
-DroneOS runs in two modes: **simulation** (everything on one machine) and **real hardware** (split across multiple devices). What you need depends on which path you're taking.
+DroneOS runs in two modes: **simulation** (everything on one machine) and **split / real hardware** (companion computer on the drone, Fleet API and Command Center on your workstation or server).
 
 ## Simulation (SITL)
 
-Everything runs on a single machine — the simulator, the SDK, and the control services.
+Everything runs on a single Ubuntu machine — PX4 SITL, Gazebo Harmonic, the onboard ROS 2 containers, the Fleet API, the `droneos` SDK/CLI, and the Command Center.
 
 ### Hardware
 
-- **CPU** — Intel i5 or better (4+ cores recommended)
-- **RAM** — 8 GB minimum, 16 GB recommended
-- **GPU** — Dedicated GPU recommended for Gazebo rendering. Not required for headless mode (`HEADLESS=1`)
-- **Storage** — SSD recommended. PX4 + Docker images use significant disk space
+- **CPU** — 4+ cores minimum (8+ cores recommended for the full 3-drone simulation with CPU object detection)
+- **RAM** — 8 GB minimum, 16 GB+ recommended
+- **GPU** — Dedicated GPU recommended for Gazebo GUI rendering; not required for headless mode (`HEADLESS=1`)
+- **Storage** — SSD recommended (PX4 build artifacts, Gazebo models, and Docker images use significant disk space)
 
-### Software
+### Software (1-Drone Quick Start)
 
-1. **Docker and Docker Compose** — [Install Docker](https://docs.docker.com/engine/install/) for your OS
-2. **PX4 Autopilot v1.18.0** — DroneOS is tested with stock PX4 v1.18.0. Clone it with `git clone --recursive -b v1.18.0 https://github.com/PX4/PX4-Autopilot.git ~/PX4-Autopilot-1.18` (the sim scripts look there; set `PX4_DIR` to use another path), then [install PX4's dependencies](https://docs.px4.io/main/en/dev_setup/dev_env.html). On Ubuntu, run `Tools/setup/ubuntu.sh` from that checkout — this installs Gazebo and all simulation tools
-3. **Gazebo** — Installed automatically with PX4's build system (`make px4_sitl gz_x500`). No separate install needed
+1. **Docker and Docker Compose v2** — [Install Docker Engine](https://docs.docker.com/engine/install/) and ensure your user can run `docker compose`
+2. **Python 3.10+ with `venv`** — `sudo apt install python3-venv` (used to run `fleet_api` and install the `droneos` Python SDK/CLI cleanly)
+3. **Stock PX4 Autopilot `v1.18.0` + Gazebo Harmonic** — Clone PX4 `v1.18.0` and run PX4's Ubuntu setup script, which installs Gazebo Harmonic and all PX4 build dependencies:
+   ```bash
+   git clone --recursive -b v1.18.0 https://github.com/PX4/PX4-Autopilot.git ~/PX4-Autopilot-1.18
+   bash ~/PX4-Autopilot-1.18/Tools/setup/ubuntu.sh
+   ```
+   *(The simulation scripts default `PX4_DIR` to `~/PX4-Autopilot-1.18`; log out and back in once if `ubuntu.sh` updated your user groups.)*
+
+### Additional Host Dependencies (Optional)
+
+- **Local frontend development:** **Node.js `24+`** (`node -v`) if you want to run the Command Center Vite dev server (`npm run dev` in `web_interface/frontend`) outside Docker. The Docker `frontend` service already bundles Node 24.
+- **Full 3-drone BVLOS simulation (`config/sim/`):** Running the multi-drone Baylands stack (`config/sim/scripts/sim_up.sh`) with camera bridging, polygon geofence sync, companion flight spooling, simulated traffic, and the walking target additionally requires host packages:
+  - **ROS 2 Humble** (`ros-humble-desktop` or `ros-humble-ros-base`)
+  - **`ros-humble-ros-gzharmonic`** (Gazebo Harmonic to ROS 2 camera bridge)
+  - **`pymavlink`** (`python3-pymavlink` or `pip`, used by `geofence_loader`, `flight_spooler`, and `traffic_bridge`)
+  - **`python3-gz-transport13`** (used by the simulated `walker` target)
 
 ### Supported OS
 
 - **Ubuntu 22.04+** (native, recommended)
-- **WSL2** on Windows (with GPU passthrough for rendering)
+- **WSL2** on Windows (Ubuntu 22.04+, headless or with WSLg GPU passthrough)
 
-That's it. Clone the repo, start PX4 SITL, start Docker services, fly. See the [Quick Start Guide](/docs/getting-started/quick-start) for step-by-step instructions.
+See the [Quick Start (SITL)](/docs/getting-started/quick-start) for step-by-step instructions.
 
 ## Real Hardware
 
-On real hardware, the responsibilities are split across devices. The drone carries the flight controller and companion computer. You interact with it remotely over a network.
+On real hardware, flight control and onboard autonomy run on the aircraft while operator tools run over the network. *(Note: the current stock PX4 `v1.18.0` + BVLOS stack is verified in SITL; full Holybro X500 hardware flight validation is pending before the first tagged release.)*
 
 ### On the drone
 
-- **Companion computer** — Raspberry Pi 5 (recommended) with Ubuntu Server. Runs DroneOS services in Docker
-- **Flight controller** — Pixhawk (or compatible) running PX4, connected to the companion computer by two serial links: `TELEM2` for uXRCE-DDS and `TELEM1` for MAVLink, both at 921600 with RTS/CTS. USB is for the bench only
-- **Two UARTs on the companion** — USB-UART adapters with RTS/CTS (for example FTDI-based) or the Raspberry Pi 5 GPIO UARTs
-- **Mesh VPN** — Installed on the companion computer for remote access over 4G/VPN
-- **Serial access** — `sudo usermod -a -G dialout $USER` (reboot after)
-- **udev rules** for stable device names (`/dev/px4-dds`, `/dev/px4-mavlink`, `/dev/px4-usb`), written by `scripts/hw/write_udev_rules.sh` from `config/udev/99-droneos-px4.rules`
-- **PX4 parameters** from `config/px4/x500_companion.params`, loaded once in QGroundControl
+- **Companion computer** — Raspberry Pi 5 (recommended) running Ubuntu Server 22.04+ with Docker and Docker Compose v2
+- **Flight controller** — Pixhawk (e.g. Pixhawk 6C on the Holybro X500 v2) flashed with official **PX4 `v1.18.0`**, wired to the companion computer over two serial links: `TELEM2` for uXRCE-DDS and `TELEM1` for MAVLink, both at `921600` baud with RTS/CTS hardware flow control (USB is bench-only)
+- **Two UARTs on the companion** — USB-UART adapters with RTS/CTS (such as FTDI FT232R/FT232H) or Raspberry Pi 5 GPIO UARTs with `ctsrts` overlays
+- **Private mesh VPN** — Installed on the companion computer for remote connectivity over Wi-Fi or cellular
+- **Serial access** — `sudo usermod -a -G dialout $USER` (log out and back in)
+- **udev rules** — Stable `/dev/px4-dds`, `/dev/px4-mavlink`, and `/dev/px4-usb` symlinks installed via `scripts/hw/write_udev_rules.sh` from `config/udev/99-droneos-px4.rules`
+- **PX4 parameters** — `config/px4/x500_companion.params` loaded once in QGroundControl
 
-### On your machine
+### On your workstation or Command Center server
 
-- **Network access** to the drone (via mesh VPN, local network, or cellular)
-- **drone_control.py** or the **web interface** to send commands
-- No Docker or PX4 required — those run on the drone
+- **Network access** to the companion computer over your private mesh VPN or LAN
+- **Fleet API (`fleet_api`)** + **`droneos` Python SDK/CLI** (`pip install ./sdk/python`) or the **Command Center** web UI (`:3000`) to monitor telemetry, run pre-flight checks, and send commands
+- No ROS 2 or PX4 installation required on the client machine
 
-See [Real Hardware Setup](/docs/getting-started/pixhawk_drone_deployment) for the full guide.
+See [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment) for wiring, container startup, and the bench qualification checklist.
 
-## Optional
+## Optional Hardware & Tools
 
-- **QGroundControl** — Manual monitoring, parameter configuration, and safety override
-- **Google Coral Edge TPU** — USB Accelerator for on-drone object detection (experimental)
+- **QGroundControl** — Firmware flashing, initial parameter load over bench USB, and telemetry radio monitoring
+- **Google Coral USB Edge TPU** — Accelerated onboard TFLite object detection (`DETECTOR_USE_EDGETPU=true`; falls back to CPU when omitted)

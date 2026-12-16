@@ -1,45 +1,52 @@
 ---
 title: "Overview"
 order: 1
-description: "What DroneOS is and what you can do with it."
+description: "What DroneOS is, how the stack fits together, and what works today."
 ---
-DroneOS is an open-source framework for controlling drones programmatically. You write code (or talk to an AI), and drones fly.
+DroneOS is an open-source software platform for autonomous drone fleets, built on ROS 2 Humble and stock PX4 Autopilot `v1.18.0`.
 
-Built on PX4 and ROS 2, it gives you high-level APIs so you don't have to deal with raw flight controller topics. Arm, takeoff, fly to a position, land — in a few lines of Python or C++.
+Instead of publishing raw DDS topics to a flight controller, DroneOS provides the onboard C++ control and safety layer alongside a unified ground gateway: operators, Python scripts, CLI workflows, job plugins, and AI agents all share one API.
 
-## What You Can Do
+## Current Status
 
-- **Fly drones in simulation** — PX4 SITL + Gazebo, no hardware needed
-- **Control real drones remotely** — over 4G/VPN from a cloud server
-- **Run multiple drones** — namespaced fleet coordination
-- **Let AI fly** — autonomous dispatch where an AI agent picks and flies drones
-- **Monitor everything** — web dashboard with telemetry, camera feeds, and AI chat
+- **Built and verified in stock PX4 `v1.18.0` simulation today:**
+  - **1-drone and 3-drone Gazebo Harmonic SITL** ([Quick Start](/docs/getting-started/quick-start) and `config/sim/README.md`)
+  - **Fleet API (`:8090`)** — operator authentication and roles (`admin`, `pilot`, `viewer`), single-pilot control lock, polygon geofence checks, 13-check pre-flight gate, audited command log, and live WebSocket telemetry
+  - **Command Center (`:3000`)** — 6-screen React/Vite web ground station (`Fleet`, `Plan`, `Preflight`, `Fly`, `Review`, `Settings`)
+  - **Python SDK & `droneos` CLI** — script or fly drones through the Fleet API with zero ROS 2 dependencies on the client
+  - **5 live job plugins** — `Patrol`, `Inspect`, `Search`, `Follow`, and `Dispatch`, plus live installation of custom plugins
+  - **BVLOS safety stack** — lost-link RTL, GPS polygon geofence with SORA 2.5 stopping-margin inset and backup rally pads (`geofence_loader`), cooperative ADS-B traffic detect-and-avoid (`traffic_bridge` + `drone_core`), onboard camera landing-zone occupancy check (`drone_landing` + `object_detector`), companion telemetry spooler (`flight_spooler`), and FAA-exportable flight reports and evidence bundles
+- **Pending before the first official tagged release:**
+  - **Real Holybro X500 hardware flight validation** (Pixhawk + companion computer bench and flight test campaign).
 
-## How You Interact With It
+## How the Stack Connects
 
-There are several ways in, depending on what you're building:
+Every operator interface and higher-level application talks exclusively to the **Fleet API (`:8090`)**, which bridges over `rosbridge` (`:9090`) to the onboard ROS 2 nodes and stock PX4 `v1.18.0`:
+
+```text
+Browser (Command Center :3000) ─┐
+Python SDK (droneos) ───────────┼─► Fleet API (:8090) ─► rosbridge (:9090) ─► Onboard ROS 2 nodes ─► PX4 v1.18.0
+droneos CLI / AI Agents ────────┤                                              (drone_core, patrol,
+5 Job Plugins ──────────────────┘                                               landing, geofence,
+                                                                                spooler, traffic,
+                                                                                object_detector)
+```
+
+Nothing on the ground or cloud side speaks raw DDS or connects directly to `rosbridge` from the browser.
+
+## Interfaces at a Glance
 
 | Interface | What it is | Best for |
 |-----------|-----------|----------|
-| `drone_control.py` | Python API + CLI | Scripts, automation, AI agents |
-| `droneos` CLI | Shell wrapper | Quick commands, dispatch system |
-| `drone_core` | C++ SDK (ROS 2 services) | Low-level control, custom nodes |
-| MCP Server | AI tool protocol | MCP-compatible AI agents and tools |
-| OpenAI Agents SDK | Python agent framework | OpenAI-based AI agents |
-| Web Command Center | Browser dashboard | Monitoring, manual control, AI chat |
-
-All of these talk to the same `drone_core` services underneath. Pick whatever fits your stack.
-
-## What's Under the Hood
-
-**`drone_core`** is a C++ ROS 2 library that subscribes to PX4 topics and exposes drone control as ROS 2 services (`/drone1/arm`, `/drone1/set_position`, etc.). Everything else builds on top of that.
-
-**`drone_control.py`** connects to `drone_core` over rosbridge (WebSocket), so it works from anywhere — locally, from a remote server, over a VPN. No ROS 2 installation needed on the client side.
+| [Command Center](/docs/web-interface/command-center) | 6-screen React/Vite web UI (`:3000`) | Fleet monitoring, mission planning, pre-flight gate, manual flight, post-flight review, and admin settings |
+| [Python SDK (`droneos`)](/docs/sdk-reference/drone-control) | Python client library (`sdk/python`) | Mission scripts, automated testing, and custom software integrations |
+| [`droneos` CLI](/docs/sdk-reference/droneos-cli) | Command-line tool (`sdk/python`) | Terminal flight control, BVLOS/geofence administration, and AI agents |
+| [Job Plugins](/docs/sdk-reference/plugins) | `droneos.plugin` SDK + sandboxed UIs | Autonomous missions (`Patrol`, `Inspect`, `Search`, `Follow`, `Dispatch`) installed live |
+| [`drone_core` (C++)](/docs/sdk-reference/drone-core) | Onboard ROS 2 C++ SDK | High-level PX4 flight services, safety guards, capabilities, and onboard traffic avoidance |
 
 ## Running It
 
-For development: everything runs on one machine. PX4 SITL simulates the drone, Docker runs the SDK, you send commands from the same box.
+- **Local simulation:** Everything runs on a single Ubuntu 22.04+ machine — Docker runs `micro_agent`, `drone_core`, `rosbridge`, and the `frontend`, PX4 `v1.18.0` runs in Gazebo Harmonic SITL, and `fleet_api` + `droneos` run locally.
+- **Split / hardware deployment:** The Command Center, Fleet API, and job plugins run on a server or VPS (`docker/vps/docker-compose.vps.yml`), while each drone runs the onboard ROS 2 stack (`docker/prod/docker-compose.yml` + `docker-compose.web.yml`) on a companion computer connected over a private mesh VPN.
 
-For production: the command center runs on any server, the drone runs on a companion computer (Raspberry Pi), connected over a mesh VPN. Same code, different Docker Compose file.
-
-→ [Quick Start](/docs/getting-started/quick-start) to get flying in simulation.
+→ Continue to [Prerequisites](/docs/getting-started/prerequisites) or jump straight to the [Quick Start (SITL)](/docs/getting-started/quick-start).
