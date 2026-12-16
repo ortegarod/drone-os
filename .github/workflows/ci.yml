@@ -34,6 +34,14 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/sdk/python
         run: pytest -q plugins/inspect
+      - name: Run search plugin tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/sdk/python
+        run: pytest -q plugins/search
+      - name: Run follow plugin tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/sdk/python
+        run: pytest -q plugins/follow
       - name: Run fleet API tests
         working-directory: fleet_api
         env:
@@ -127,9 +135,25 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: npm
           cache-dependency-path: web_interface/frontend/package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npm run build
+
+  docs-check:
+    name: Docs Internal Link Check
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - name: Install docs dependencies
+        working-directory: docs
+        run: npm ci
+      - name: Check internal docs links
+        run: node docs/scripts/lint-links.mjs
