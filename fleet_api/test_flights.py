@@ -1989,3 +1989,81 @@ def test_ulog_download_progress_updates_the_report_in_place_and_is_not_logged_as
     assert [r.getMessage() for r in caplog.records if "stamped" in r.getMessage()] == \
         [f"onboard flight ulog digest stamped: {fid} ({'ab' * 32})"]
     assert not any(f["code"] == "px4_ulog_status_warning" for f in store.get_report(fid)["findings"])
+
+
+def test_create_app_default_flights_dir_uses_state_dir_not_var_lib(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("FLEET_API_FLIGHTS", raising=False)
+    monkeypatch.delenv("FLEET_API_LOG", raising=False)
+    monkeypatch.delenv("FLEET_API_TOKENS", raising=False)
+
+    f1 = FakeFleet()
+    f1._flight_store = None
+    app1 = appmod.create_app(
+        fleet=f1,
+        tokens={"tok1": "pilot1"},
+        log_path=None,
+        control_path=str(tmp_path / "ctl1.json"),
+        jobs_path=str(tmp_path / "jobs1.json"),
+        installed_plugins_path=str(tmp_path / "plugins1.json"),
+        operators_path=str(tmp_path / "ops1.json"),
+        geofence_path=str(tmp_path / "fence1.json"),
+        plugins={},
+    )
+    store1 = getattr(app1.state, "flight_store", f1._flight_store)
+    assert store1 is not None
+    assert store1.dir != Path("/var/lib/droneos/flights")
+    assert store1.dir == fake_home / ".local" / "state" / "droneos" / "flights"
+
+    custom_state = tmp_path / "custom_state"
+    monkeypatch.setenv("FLEET_API_LOG", str(custom_state / "log.jsonl"))
+    f2 = FakeFleet()
+    f2._flight_store = None
+    app2 = appmod.create_app(
+        fleet=f2,
+        tokens={"tok1": "pilot1"},
+        log_path=None,
+        control_path=str(tmp_path / "ctl2.json"),
+        jobs_path=str(tmp_path / "jobs2.json"),
+        installed_plugins_path=str(tmp_path / "plugins2.json"),
+        operators_path=str(tmp_path / "ops2.json"),
+        geofence_path=str(tmp_path / "fence2.json"),
+        plugins={},
+    )
+    store2 = getattr(app2.state, "flight_store", f2._flight_store)
+    assert store2 is not None
+    assert store2.dir != Path("/var/lib/droneos/flights")
+    assert store2.dir == custom_state / "flights"
+
+
+def test_ros_fleet_get_flight_store_defaults_to_local_state(tmp_path, monkeypatch):
+    import fleet as fleetmod
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("FLEET_API_FLIGHTS", raising=False)
+
+    rf = fleetmod.RosFleet.__new__(fleetmod.RosFleet)
+    rf._flight_store = None
+    store = rf._get_flight_store()
+    assert store.dir == fake_home / ".local" / "state" / "droneos" / "flights"
+
+
+def test_flight_store_logs_warning_when_mkdir_raises_oserror(tmp_path, caplog):
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("file")
+    bad_dir = blocker / "flights"
+
+    with caplog.at_level(logging.WARNING, logger="droneos.flights"):
+        store = flights.FlightStore(bad_dir)
+
+    assert store.dir == bad_dir
+    assert any(
+        r.name == "droneos.flights" and r.levelno == logging.WARNING and str(bad_dir) in r.getMessage()
+        for r in caplog.records
+    )

@@ -985,8 +985,14 @@ def create_app(fleet=None, tokens=None, log_path=None, control_path=None, jobs_p
                 "failed": s.get("mission_failed", False), "failure_reason": s.get("failure_reason", ""),
                 "paused": s.get("mission_paused", False)}
 
-    default_flights_dir = os.environ.get("FLEET_API_FLIGHTS") or (str(Path(log_path).parent / "flights") if log_path else "/var/lib/droneos/flights")
+    default_state_dir = (
+        Path(log_path).parent
+        if log_path
+        else Path(os.environ.get("FLEET_API_LOG", "~/.local/state/droneos/fleet_api_log.jsonl")).expanduser().parent
+    )
+    default_flights_dir = os.environ.get("FLEET_API_FLIGHTS") or str(default_state_dir / "flights")
     flight_store = flightsmod.FlightStore(default_flights_dir)
+    app.state.flight_store = flight_store
 
     def _flight_events(drone_name, t0, t1):
         out = []
