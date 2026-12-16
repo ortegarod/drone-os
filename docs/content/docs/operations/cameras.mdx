@@ -1,50 +1,85 @@
 ---
 title: "Camera Configuration"
 order: 2
-description: "Setting up camera feeds for simulation and real hardware."
+description: "Simulated HD Gazebo cameras, Raspberry Pi camera_ros remapping, and authenticated MJPEG streaming through Command Center."
 ---
-## Simulation Cameras
+DroneOS uses per-drone namespaced ROS 2 image topics (`/<drone>/camera`) across simulation, onboard object detection (`object_detector` + `lz_assessor`), and operator video streaming.
 
-In SITL, cameras are simulated in Gazebo and bridged to ROS 2 topics.
+## End-to-End Streaming Pipeline
 
-### Pipeline
+Browsers never connect directly to `web_video_server` on the drone or simulation host. Video requests flow through the authenticated Command Center session proxy:
 
+```text
+Browser
+  → Command Center (:3000/camera/stream?topic=/drone1/camera...)
+  → camera_proxy (:8080 on remote VPS, forwarding to SIM_HOST:8080; direct to localhost:8080 in local dev)
+  → web_video_server (:8080, sim_camera in SITL or video_stream on hardware)
+  → ROS 2 /drone1/camera
 ```
-Gazebo (640x480 @ 30fps) → ros_gz_bridge → ROS 2 /camera topic → web_video_server → MJPEG → Browser
+
+On the drone or simulation host, `web_video_server` (`8080`) has no application-layer authentication; keep port `8080` restricted to localhost or your private VPN interface.
+
+## Simulation Cameras (Gazebo Harmonic)
+
+The 3-drone simulation stack (`config/sim/`) spawns `x500_mono_cam_hd` — a **`1280x960 @ 15fps`** RGB camera pitched **45° downward** (99.7° horizontal FOV), sized so the onboard detector and `LZ_CHECK` landing-spot verifier resolve people and vehicles from a 25 m Return standoff.
+
+### Gazebo-to-ROS 2 Bridge
+
+In Gazebo Harmonic standalone mode, each simulated aircraft publishes raw images on:
+
+```text
+/world/<world>/model/<model>_<instance>/link/camera_link/sensor/imager/image
 ```
 
-### Multi-Drone Camera Setup
-
-Each drone gets its own camera topic. The Gazebo model must include a camera sensor, and each needs a separate `ros_gz_bridge` instance:
+When started via `config/sim/scripts/sim_up.sh`, the `droneos-bridge@<sim>.service` unit (`config/sim/scripts/run.sh bridge`) automatically bridges and remaps every simulated drone into ROS 2 using `config/dds/fastdds_localhost.xml`:
 
 ```bash
-# Drone 1 camera
-ros2 run ros_gz_bridge parameter_bridge /camera@sensor_msgs/msg/Image@gz.msgs.Image
-
-# Drone 2 camera (different Gazebo topic)
-ros2 run ros_gz_bridge parameter_bridge /camera_drone2@sensor_msgs/msg/Image@gz.msgs.Image \
-    --ros-args -r /camera_drone2:=/drone2/camera
+# Equivalent single-drone parameter_bridge command (world=baylands, model=x500_mono_cam_hd, instance=0)
+FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/config/dds/fastdds_localhost.xml \
+RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+ros2 run ros_gz_bridge parameter_bridge \
+  /world/baylands/model/x500_mono_cam_hd_0/link/camera_link/sensor/imager/image@sensor_msgs/msg/Image@gz.msgs.Image \
+  --ros-args --remap \
+  /world/baylands/model/x500_mono_cam_hd_0/link/camera_link/sensor/imager/image:=/drone1/camera
 ```
 
-### Stream URL
+For multi-drone runs (`SIM_DRONES=3`), instances `0`, `1`, and `2` map to `/drone1/camera`, `/drone2/camera`, and `/drone3/camera`.
 
-```
-http://host:8080/stream?topic=/camera&type=mjpeg&width=640&height=480&quality=50
-```
+### `sim_camera` (`web_video_server`)
 
-| Param | Default | Description |
-|-------|---------|-------------|
-| `type` | mjpeg | Stream format |
-| `width/height` | 0 (original) | Output resolution |
-| `quality` | 95 | JPEG quality (1-100) |
-
-## Real Hardware Cameras
-
-On the Raspberry Pi, `camera_ros` provides the camera feed:
+In local simulation, start `sim_camera` from `docker/dev/docker-compose.dev.yml` to serve MJPEG streams on port `8080`:
 
 ```bash
-# The camera_ros node publishes to /image_raw
-ros2 run camera_ros camera_node
+docker compose -f docker/dev/docker-compose.dev.yml up -d sim_camera
 ```
 
-This is handled automatically by the production Docker Compose.
+Through the Command Center session proxy (`:3000`), streams are requested at:
+
+```text
+http://localhost:3000/camera/stream?topic=/drone1/camera&type=mjpeg&width=640&height=480&quality=50
+```
+
+| Query Parameter | Typical Value | Description |
+|---|---|---|
+| `topic` | `/drone1/camera` | Per-drone ROS 2 image topic (`/drone1/camera` .. `/drone3/camera`) |
+| `type` | `mjpeg` / `ros_compressed` | Stream encoding served by `web_video_server` |
+| `width` / `height` | `640` / `480` | Downscaled browser preview dimensions (`0` = native sensor resolution) |
+| `quality` | `50` | JPEG compression quality (`1–100`; `50` keeps preview bandwidth near ~1 Mbit/s at 5 fps) |
+
+## Real Hardware Cameras (Raspberry Pi)
+
+On a Raspberry Pi companion computer, camera capture and HTTP streaming are split across two services in `docker/prod/docker-compose.yml` and `docker/prod/docker-compose.web.yml`:
+
+1. **`camera_service` (`camera_ros`):** builds `libcamera` + `rpicam-apps` + `camera_ros` and runs `camera_node`, remapping `/camera/image_raw` to `/drone1/camera` (along with `/camera/image_raw/compressed` → `/drone1/camera/compressed` and `/camera/camera_info` → `/drone1/camera_info`):
+   ```bash
+   exec /root/ros2_ws/install/camera_ros/lib/camera_ros/camera_node --ros-args \
+     -r /camera/image_raw:=/drone1/camera \
+     -r /camera/image_raw/compressed:=/drone1/camera/compressed \
+     -r /camera/camera_info:=/drone1/camera_info \
+     -p camera:=0 -p width:=1536 -p height:=864 -p format:=RGB888 \
+     -p "FrameDurationLimits:=[200000,200000]" -p jpeg_quality:=50
+   ```
+   Defaults (`VIDEO_WIDTH=1536`, `VIDEO_HEIGHT=864`, `VIDEO_FRAMERATE=5`, `VIDEO_FORMAT=RGB888`) use the Pi Camera Module 3's full-FOV binned mode (`bgr8` in ROS 2, required by `object_detector`) so `LZ_CHECK` achieves ~18 px/m at 35 m slant range and confirms a person on the pad within a 5 s look window.
+2. **`video_stream` (`web_video_server`):** serves `/drone1/camera` over HTTP on port `8080` (`default_stream_type:=ros_compressed`), relayed to operators via `camera_proxy` and Command Center `:3000/camera`.
+
+See [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment) for starting `camera_service`, `video_stream`, and `object_detector` on hardware, and [BVLOS Safety](/docs/operations/bvlos-safety) for camera pitch (`CAMERA_PITCH_DEG`) and field-of-view (`CAMERA_HFOV_DEG`) calibration.

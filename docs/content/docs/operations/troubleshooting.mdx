@@ -1,35 +1,70 @@
 ---
 title: "Troubleshooting"
-order: 4
-description: "Common issues and how to fix them."
+order: 5
+description: "Diagnosing startup order, DDS discovery, camera streams, rosbridge/Fleet API connectivity, and Dispatch."
 ---
-## Drone Not Responding
+## Drone Not Responding or PX4 SITL Crashes on Startup
 
-**Symptom:** `get_state` returns stale data or times out.
+**Symptom:** `droneos drones` shows `0` drones or `offline`, telemetry is stale, or stock PX4 `v1.18.0` SITL segfaults shortly after launch.
 
 **Check:**
 ```bash
-docker logs micro_agent_service   # DDS agent connected?
-docker logs drone_core_node       # Services registered?
+docker logs micro_agent_service   # Listening on UDP 8888 with an active PX4 session?
+docker logs drone_core_node       # Finished colcon build and registered /drone1/* services?
+docker logs rosbridge_server      # Listening on WebSocket port 9090?
 ```
 
-**Fix:** Restart in order: PX4 → micro_agent → drone_core → rosbridge
+**Fix — start and restart in strict order:**
+1. **`micro_agent`** (`micro_agent_service` must listen on UDP `8888` **before** stock PX4 `v1.18.0` SITL starts; otherwise PX4 `v1.18.0`'s pre-session `uxrce_dds_client` reset bug calls `px4_close(0)` and closes `dataman`'s file descriptor in POSIX SITL)
+2. **PX4 `v1.18.0`** (`make px4_sitl gz_x500` or `config/sim/scripts/sim_up.sh`)
+3. **`drone_core`** (`drone_core_node`, plus `drone_core2`/`drone_core3` in multi-drone sim)
+4. **`rosbridge`** (`rosbridge_server` on `:9090`)
+5. **`fleet_api`** (`:8090`)
 
-## "Already Armed" Error
+When stopping dev containers, always run `docker compose -p dev stop` rather than `docker stop` on all containers simultaneously so onboard mode nodes unregister cleanly before `micro_agent` exits.
 
-**Symptom:** Arm command fails because the drone is already armed from a previous session.
+## Host `ros2 topic` Commands Cannot See Container Topics
 
-**Fix:** This is non-fatal. The drone is armed and ready. Proceed with offboard and position commands.
+**Symptom:** Running `ros2 topic list` or `ros2 topic hz` on your host terminal shows nothing even though the Docker containers are running.
 
-## Drone Stuck in Bad State
+**Cause:** DroneOS containers run as `root` with `config/dds/fastdds_localhost.xml` (UDPv4 on `127.0.0.1`, shared memory disabled). Setting `ROS_LOCALHOST_ONLY=1` re-enables Fast DDS shared memory, preventing your non-root host shell from seeing root container participants.
 
-**Symptom:** Drone won't accept commands, nav_state shows unexpected mode.
+**Fix:** Export the DroneOS Fast DDS profile in your host shell and unset `ROS_LOCALHOST_ONLY`:
+```bash
+unset ROS_LOCALHOST_ONLY
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/config/dds/fastdds_localhost.xml
+ros2 topic list
+```
 
-**Fix:** Restart the PX4 SITL instance. Failsafe flags can get stuck and only clear on restart.
+## Takeoff or Job Refused with HTTP 409 (BVLOS Pre-Flight Gate)
 
-## Disk Space Full
+**Symptom:** `droneos takeoff` or starting a job fails with `409 Conflict` listing failing checks.
 
-**Symptom:** PX4 SITL fills disk with flight logs (`.ulg` files).
+**Check:**
+```bash
+droneos preflight drone1
+droneos bvlos status
+```
+
+**Fix:** Address each failing check reported by `droneos preflight drone1` (for example `droneos bvlos freeze` to pin clean git SHAs, `droneos geofence status` / `sync` to verify the onboard fence and backup rally pads, or `droneos bvlos off` during non-BVLOS local bench testing). See [BVLOS Safety](/docs/operations/bvlos-safety).
+
+## Drone Stuck in Failsafe or Unexpected Mode
+
+**Symptom:** Drone rejects movement commands (`goto`, `orbit`, `patrol`) while in Return, Land, Hold, or traffic avoidance.
+
+**Check:**
+```bash
+droneos status drone1
+```
+
+**Fix:**
+- While PX4 is in an active failsafe (`failsafe: true`), `AUTO_RTL`, `AUTO_LAND`, or `AUTO_DESCEND`, the Fleet API intentionally blocks plugin/motion commands so safety actions retain authority. Resolve the underlying failsafe condition or wait for landing; in SITL, restart the PX4 instance (`config/sim/scripts/respawn_drone.sh` or `sim_up.sh`) if sensor/state flags remain latched.
+- If an onboard traffic avoidance lockout (`AVOIDING` / `RECOVERING`) is active after simulated traffic injection, wait `20 s` after clearing traffic or clear the lockout explicitly as pilot/admin via `POST /api/v1/drones/drone1/traffic_override`.
+
+## Disk Space Full in Long SITL Runs
+
+**Symptom:** PX4 SITL `.ulg` flight logs fill host disk space (~200 KiB/s per armed simulated drone).
 
 **Fix:**
 ```bash
@@ -37,40 +72,51 @@ rm -rf ~/PX4-Autopilot-1.18/build/px4_sitl_default/rootfs/*/log/
 rm -rf ~/PX4-Autopilot-1.18/build/px4_sitl_default/rootfs/log/
 ```
 
-These logs can accumulate to 100+ GB in long simulation sessions.
-
 ## Camera Feed Not Loading
 
-**Symptom:** "Loading video stream..." forever in the dashboard.
+**Symptom:** Command Center camera view stays blank or fails to load.
 
 **Check:**
 ```bash
-# Is web_video_server running?
-docker logs sim_camera_node
+# 1. Verify the ROS 2 camera topic is publishing (using the DroneOS Fast DDS profile)
+unset ROS_LOCALHOST_ONLY
+FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/config/dds/fastdds_localhost.xml \
+RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+ros2 topic hz /drone1/camera
 
-# Is the camera topic being published?
-ros2 topic hz /camera
+# 2. Check web_video_server (:8080)
+docker logs sim_camera_node        # SITL (or video_stream_prod on hardware)
+
+# 3. On a remote VPS deployment, check camera_proxy
+docker logs camera_proxy_node
 ```
 
-**Fix:** Restart `ros_gz_bridge` first, then `sim_camera_node`.
+**Fix:**
+- In the 3-drone `config/sim/` stack, ensure `droneos-bridge@droneos.service` is active (`systemctl --user status droneos-bridge@droneos`) and `sim_camera_node` is running (`docker compose -f docker/dev/docker-compose.dev.yml up -d sim_camera`).
+- On a remote Command Center VPS, verify `SIM_HOST` (`CAMERA_UPSTREAM_HOST`) points to the simulation or companion VPN IP and restart `camera_proxy`.
 
-## rosbridge Connection Refused
+## `rosbridge` or Fleet API Disconnected
 
-**Symptom:** Frontend shows "Disconnected", drone_control.py can't connect.
+**Symptom:** Command Center shows drones offline or `droneos drones` cannot reach the fleet.
 
 **Check:**
 ```bash
+# On first startup, rosbridge waits until drone_core finishes building drone_interfaces & px4_msgs (~3-5 min)
 docker logs rosbridge_server
-curl -s http://localhost:9090  # Should get a WebSocket upgrade response
+curl -i -s http://127.0.0.1:9090 | head -n 5
+
+# Verify Fleet API health on :8090
+curl -s http://127.0.0.1:8090/api/v1/health
+droneos drones
 ```
 
-**Fix:** `docker restart rosbridge_server`
+**Fix:** Wait for `drone_core_node`'s initial `colcon build` to complete if `rosbridge_server` logs `waiting for drone_interfaces and px4_msgs build`, or restart `rosbridge_server` followed by `fleet_api`.
 
-## Dispatch Not Firing
+## Dispatch Plugin or AI Bridge Not Firing
 
 | Symptom | Check | Fix |
-|---------|-------|-----|
-| No incidents | `curl localhost:8081/api/dispatch/status` | Resume dispatch service |
-| Bridge not sending | `curl localhost:8082/api/bridge/status` | Resume bridge |
-| Hook rejected (401) | Check agent gateway hooks token | Regenerate hooks token |
-| AI not responding | Check agent gateway status | Restart agent gateway |
+|---|---|---|
+| No simulated incidents generated | `curl -s http://127.0.0.1:8081/api/dispatch/status` | Dispatch starts paused in manual mode; trigger one (`POST /api/dispatch/trigger`) or set auto mode and `POST /api/dispatch/resume` |
+| AI bridge idle or paused | `curl -s http://127.0.0.1:8082/api/bridge/status` | Confirm `DISPATCH_AI_URL`, `DISPATCH_AI_MODEL`, and `DISPATCH_AI_TOKEN_FILE` (`/run/secrets/dispatch_ai_token`) are configured and resume the bridge (`POST /api/bridge/resume`) |
+| Bridge reports fleet role error | Check `fleet_role` in `/api/bridge/status` | `DRONEOS_TOKEN_FILE` (`dispatch_bridge_token`) **must** belong to a `viewer` operator (`droneos operators add dispatch-bridge --role viewer`) |
+| AI endpoint returns `401` / error | Inspect `dispatch_bridge.log` (`DISPATCH_LOG`) | Verify the bearer token in `DISPATCH_AI_TOKEN_FILE` (or set `DISPATCH_AI_ALLOW_NO_TOKEN=1` for local keyless endpoints) and confirm `DISPATCH_AI_URL` / `DISPATCH_AI_MODEL` |
