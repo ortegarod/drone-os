@@ -1,33 +1,81 @@
 ---
 title: "Preflight Checklist"
 order: 3
-description: "Verification steps before flight operations."
+description: "Pre-flight verification, automated 13-check gate, and layered failsafes for simulation and real hardware."
 ---
-Run through this checklist before any flight operation — simulation or real hardware.
+Run through this checklist before any flight operation in simulation or on real hardware.
+
+## Automated Pre-Flight Gate (`droneos preflight`)
+
+DroneOS provides a live **13-check pre-flight gate** in the Fleet API, accessible from both the Command Center (`Preflight` screen) and the `droneos` CLI:
+
+```bash
+# Check fleet connectivity and telemetry
+droneos drones
+droneos status drone1
+
+# Run all 13 pre-flight checks against config/bvlos_release.json
+droneos preflight drone1
+```
+
+The gate evaluates:
+
+1. `software` — PX4 `1.18.0` firmware version, frozen Fleet API + `drone_core` git SHAs (no `-dirty` tree), and fresh companion MAVLink link (`<= 5 s`)
+2. `px4_params` — all **33** pinned PX4 parameters match live PX4, plus `RTL_RETURN_ALT` ceiling headroom and `RTL_DESCEND_ALT` bounds
+3. `can_arm` — PX4 `health.can_arm` is `true`
+4. `failsafe` — no active PX4 failsafe or `failsafe_reasons`
+5. `geofence` — property flight area synced and hash-verified onboard PX4, stopping margin satisfied by live speed/accel limits, usable backup rally points (`>= 10 m` from Home), and cruise floor configured
+6. `gps` — 3D fix or better, minimum satellite count, HDOP within threshold, no jamming/spoofing
+7. `battery` — above DroneOS launch minimum (`min_battery_percent`)
+8. `battery_reserve` — launch minimum plus `2 × RTL_LAND_DELAY` hover reserve at PX4's live current estimate (`BAT1_CAPACITY` + `BAT_AVRG_CURRENT`)
+9. `airspace` — fresh ADS-B feed (`<= 15 s`), healthy onboard DAA surveillance, and no caution/warning traffic conflict
+10. `logger` — companion `flight_spooler` running
+11. `remote_id` — healthy PX4 Open Drone ID (`COM_ARM_ODID >= 1`) or current standalone module attestation
+12. `onboard_checks` — `PATROL`, `LZ_CHECK`, and both onboard DAA arming checks (`DAA_PATROL`, `DAA_LANDING`) registered in PX4
+13. `landing_check` — landing pads loaded in `drone_landing` (warns if `object_detector` is offline, falling back to `"not checked"` landing after `RTL_LAND_DELAY`)
+
+When **BVLOS Mode** is enabled (`droneos bvlos on`), the Fleet API refuses `arm`, `takeoff`, `patrol`, and job start (HTTP `409`) unless all 13 checks pass, and records an HMAC-SHA256 signed receipt in the flight report. See [BVLOS Safety](/docs/operations/bvlos-safety) and [BVLOS CLI commands](/docs/sdk-reference/bvlos-cli) for full details.
 
 ## Simulation (SITL)
 
-1. PX4 SITL instances running (`Ready for takeoff!` in terminal)
-2. Micro-XRCE-DDS Agent connected (`docker logs micro_agent_service`)
-3. `drone_core` services registered (`docker logs drone_core_node`)
-4. rosbridge server running on port 9090
-5. Verify drone state: `droneos --drone drone1 --get-state`
-6. Verify fleet: `droneos --fleet-status`
+1. **Micro XRCE-DDS Agent running first** — `docker logs micro_agent_service` shows UDP `8888` active before PX4 SITL starts
+2. **PX4 `v1.18.0` SITL ready** — `Ready for takeoff!` in the single-drone terminal, or `Preflight check: OK` across `drone1..drone3` after `config/sim/scripts/sim_up.sh`
+3. **`drone_core` and `rosbridge` up** — `docker logs drone_core_node` shows `/drone1/*` services registered and `rosbridge_server` is listening on `:9090`
+4. **Fleet API connected** — `droneos drones` lists the expected drone(s) as `online` with valid GPS and Home position
+5. **Run pre-flight gate** — `droneos preflight drone1` (or review the **Preflight** screen at `http://localhost:3000`)
 
 ## Real Hardware
 
-1. **Physical inspection** — props secure, battery connected, no damage
-2. **RC transmitter on** — verify manual control works before any autonomous flight
-3. VPN connected on companion computer
-4. Docker containers running on RPi: `docker ps` (ensure `drone_core` and `micro_agent` are up)
-5. **Verify system health via DroneOS** — check the Web UI dashboard or run `droneos --drone drone1 --get-state` to confirm telemetry and sensor readiness
-6. **Know your failsafe** — RC override is the only failsafe. If anything goes wrong, flip to manual.
+> **Validation note:** Full Holybro X500 flight validation of the stock PX4 `v1.18.0` + BVLOS stack is pending prior to the first tagged release. Complete the bench qualification in [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment) before any flight test.
+
+1. **Physical inspection** — frame, arms, motors, and propellers undamaged and torqued; battery secured with voltage verified; GPS mast clear; **USB cable unplugged** (`CBRK_USB_CHK=0` blocks arming with USB attached)
+2. **RC safety pilot ready** — RC transmitter powered on with verified manual mode switch so a safety pilot can take direct control at any time during visual testing
+3. **Companion links & VPN up** — `/dev/px4-dds` (`TELEM2`) and `/dev/px4-mavlink` (`TELEM1` with RTS/CTS) connected, private VPN active, and production companion containers healthy (`docker ps`)
+4. **Telemetry & Home verified** — check the Command Center or run `droneos status drone1` to confirm 3D GPS lock, valid Home position, battery capacity/estimate, and zero active failsafes
+5. **Run pre-flight gate** — confirm `droneos preflight drone1` passes before arming or launching a job
+
+## Layered Failsafes
+
+DroneOS does **not** rely on RC override alone. Autonomous flights are protected by layered onboard and ground safeguards (documented in detail in [BVLOS Safety](/docs/operations/bvlos-safety)):
+
+- **PX4 onboard failsafes (independent of companion and cloud links):**
+  - **Ground link loss (`NAV_DLL_ACT = 2`, `COM_DLL_EXCEPT = 0`):** holds for `COM_FAIL_ACT_T` (`5 s`) after `COM_DL_LOSS_T` (`10 s`), then executes onboard Return (`AUTO_RTL`).
+  - **Offboard loss (`COM_OBL_RC_ACT = 3`):** returns automatically if offboard setpoints stop.
+  - **Geofence breach (`GF_ACTION = 3`):** holds and returns inside the SORA 2.5 stopping-margin buffer before reaching the property boundary or ceiling.
+  - **Battery (`COM_LOW_BAT_ACT = 3`):** distance-aware Return at low/critical thresholds and immediate Land at emergency battery.
+  - **Position loss (`COM_POS_FS_EPH = 5`, `EKF2_NOAID_TOUT = 5 s`):** degrades gracefully through Return, Land, or `AUTO_DESCEND`.
+- **Companion onboard autonomy safeguards:**
+  - **Cooperative detect-and-avoid (`traffic_bridge` + `drone_core`):** executes `HOLD`, `DESCEND_HOLD`, or `LAND` onboard during ADS-B traffic warnings and triggers Return if BVLOS surveillance stays unhealthy for `10 s`.
+  - **Landing-spot occupancy check (`drone_landing` + `lz_assessor`):** inspects Home and backup rally pads from a standoff during Return (`LZ_CHECK`) and diverts away from occupied pads.
+- **Operator intervention:** at any point with a working link (or local RC), the pilot can issue `droneos hold <drone>`, `droneos home <drone>`, `droneos land <drone>`, `droneos kill <drone>`, use the Command Center emergency controls, or take manual RC control.
 
 ## Post-Flight
 
-- Check battery levels
-- Review any anomalies in telemetry
-- Clear PX4 flight logs if disk space is a concern:
+- Confirm disarm and check `droneos flights` (or the Command Center **Review** screen) for the automated flight verdict, findings, and onboard `.ulg` SHA-256 verification (`px4_ulog_status: ok`)
+- Export compliance artifacts if needed: `droneos flights bundle <flight_id>`
+- Inspect battery resting voltage, motor temperatures, and airframe condition (hardware)
+- Prune accumulated SITL `.ulg` logs if local disk space is tight:
   ```bash
-  rm -rf rootfs/*/log/  # SITL only — clears .ulg logs that eat disk
+  rm -rf ~/PX4-Autopilot-1.18/build/px4_sitl_default/rootfs/*/log/
+  rm -rf ~/PX4-Autopilot-1.18/build/px4_sitl_default/rootfs/log/
   ```

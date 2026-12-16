@@ -1,52 +1,93 @@
 ---
 title: "Multi-Drone Setup"
 order: 1
-description: "Configuring and running multiple drones."
+description: "Running and commanding a 3-drone PX4 v1.18.0 simulation or multi-aircraft hardware fleet."
 ---
-DroneOS supports multiple drones through namespaced ROS 2 topics and services. Each drone gets its own `drone_core` instance with a unique name and MAVLink system ID.
+DroneOS supports multi-drone fleets through per-drone ROS 2 namespaces (`/drone1/*`, `/drone2/*`, `/drone3/*`), distinct PX4 uXRCE-DDS namespaces and MAVLink system IDs, and centralized multi-drone coordination in the Fleet API and Command Center.
 
-## SITL Setup
+## 3-Drone Simulation (`config/sim/`)
 
-Start separate PX4 instances for each drone:
+DroneOS includes a scripted 3-drone Gazebo Harmonic + stock PX4 `v1.18.0` simulation stack under `config/sim/` (default world: `baylands`, model: `x500_mono_cam_hd`, instances `0..2`).
 
-**Drone 1** (default instance):
-```bash
-HEADLESS=1 make px4_sitl gz_x500
-```
+### 1. Install Units & Prepare World Assets
 
-**Drone 2** (instance 1):
-```bash
-HEADLESS=1 PX4_SYS_AUTOSTART=4001 PX4_GZ_MODEL_POSE="0,1" \
-PX4_SIM_MODEL=gz_x500 MAV_SYS_ID=2 ./build/px4_sitl_default/bin/px4 -i 1
-```
-
-Each instance uses a different namespace (`/fmu/` for drone1, `/px4_1/fmu/` for drone2).
-
-## Running Multiple drone_core Nodes
-
-In a single Docker container (for SITL):
-```bash
-ros2 run drone_core drone_core --ros-args \
-    -r __node:=drone2 \
-    -p drone_name:=drone2 \
-    -p px4_namespace:=/px4_1/fmu/ \
-    -p mav_sys_id:=2
-```
-
-For production (real hardware), each drone runs its own companion computer with dedicated containers.
-
-## Controlling Multiple Drones
+After building stock PX4 `v1.18.0` in `~/PX4-Autopilot-1.18` (`make px4_sitl`) and building the local ROS 2 workspace packages needed by companion nodes (`drone_interfaces`, `px4_ros2_cpp`, `drone_patrol`, `drone_landing`), install the user systemd templates and Baylands assets once:
 
 ```bash
-# Fleet overview
-droneos --fleet-status
-
-# Target specific drones
-droneos --drone drone1 --get-state
-droneos --drone drone2 --arm
+mkdir -p ~/.config/droneos ~/.local/state/droneos
+config/sim/install.sh
+config/sim/scripts/prepare_assets.sh
 ```
 
-The GCS CLI supports switching targets with the `target` command:
+### 2. Start `micro_agent` and `sim_up.sh`
+
+Stock PX4 `v1.18.0` SITL requires `micro_agent` listening on UDP `8888` **before** PX4 starts (`config/sim/scripts/run.sh px4` enforces this check, and `sim_up.sh` starts `micro_agent_service` automatically if the container already exists):
+
+```bash
+# Create and start micro_agent first on a fresh setup
+docker compose -p dev -f docker/dev/docker-compose.dev.yml up -d --build micro_agent
+
+# Launch Gazebo Harmonic, 3 PX4 v1.18.0 instances, camera bridge, and companion systemd units
+config/sim/scripts/sim_up.sh
 ```
-Drone Agent> target drone2
+
+`sim_up.sh` brings up three simulated aircraft with isolated PX4 namespaces and MAVLink ports:
+
+| Drone | PX4 Instance | `MAV_SYS_ID` | PX4 DDS Namespace | Camera Topic |
+|---|---:|---:|---|---|
+| `drone1` | `0` | `1` | `/fmu/` | `/drone1/camera` |
+| `drone2` | `1` | `2` | `/px4_1/fmu/` | `/drone2/camera` |
+| `drone3` | `2` | `3` | `/px4_2/fmu/` | `/drone3/camera` |
+
+### Home Pad Spacing (`>= 76 m` for `LZ_CHECK`)
+
+Never spawn multi-drone PX4 instances 1 m apart. During an autonomous Return, the onboard `LZ_CHECK` landing-spot verifier flies each drone to a standoff up to `28 m` from its pad (`RTL_DESCEND_ALT` `25 m` + `3 m` pause band at a 45° camera pitch) along the approach bearing or any of 8 compass points. Including `COM_POS_FS_EPH` (`5 m`) position error on each drone plus a `10 m` separation buffer requires Home pads at least **`76 m` apart**:
+
+```text
+2 × (28 m standoff + 5 m EPH) + 10 m clearance = 76 m minimum pad spacing
 ```
+
+`config/sim/worlds/baylands.env` and custom worlds created via `config/sim/worlds/set_world_origin.py` (for example `POSE_2=50,-62,0,0,0,0` and `POSE_3=-62,-48,0,0,0,0`) satisfy this spacing, and `scripts/test_pad_spacing.py` validates every world definition in CI.
+
+### 3. Start Multi-Drone Containers (`docker-compose.drone2.yml` & `drone3.yml`)
+
+Run one `drone_core` container per simulated drone using the Compose overlays in `docker/dev/` (never `ros2 run` inside a shared container, which breaks clean `SIGTERM` shutdown and PX4 mode unregistration):
+
+```bash
+docker compose -p dev \
+  -f docker/dev/docker-compose.dev.yml \
+  -f docker/dev/docker-compose.drone2.yml \
+  -f docker/dev/docker-compose.drone3.yml \
+  up -d --build micro_agent drone_core drone_core2 drone_core3 rosbridge sim_camera frontend
+```
+
+To enable autonomous patrol, onboard `LZ_CHECK`, and object detection across all three drones, include `docker/dev/docker-compose.patrol.yml`, `docker/dev/docker-compose.landing.yml`, and `docker/dev/docker-compose.object_detector.yml` (see [`config/sim/README.md`](https://github.com/ortegarod/drone-os/blob/main/config/sim/README.md)).
+
+When stopping the simulation containers, use `docker compose -p dev stop` (followed by `config/sim/scripts/sim_down.sh`) so `patrol`, `landing`, and `drone_core` unregister cleanly from PX4 before `micro_agent` exits.
+
+## Real Hardware Fleets
+
+On physical aircraft, each drone carries its own Pixhawk (`v1.18.0`) and companion computer running `docker/prod/docker-compose.yml` + `docker/prod/docker-compose.web.yml` with a unique `DRONE_NAME` and `MAV_SYS_ID`, connected over a private VPN to the Fleet API.
+
+## Commanding Multiple Drones (`droneos` CLI)
+
+Target any drone by name through the `droneos` CLI (or select it in the Command Center **Fleet** and **Fly** screens):
+
+```bash
+# List all connected drones, battery levels, modes, and active pilot locks
+droneos drones
+
+# Inspect telemetry and run the 13-check pre-flight gate per drone
+droneos status drone1
+droneos status drone2
+droneos preflight drone2
+
+# Claim pilot control and fly individual drones
+droneos takeoff drone1 --alt 30
+droneos takeoff drone2 --alt 35
+droneos goto drone2 40 -20
+droneos land drone1
+droneos land drone2
+```
+
+The Fleet API enforces a **single-pilot control lock** per drone (`droneos control claim <drone>` / `droneos control release <drone>`) so two operators or scripts cannot send conflicting motion commands to the same aircraft at once.

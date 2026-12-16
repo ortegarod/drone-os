@@ -43,26 +43,29 @@ Exports (see [BVLOS CLI commands](/docs/sdk-reference/bvlos-cli)):
 
 ## Pre-flight gate (BVLOS Mode)
 
-With BVLOS Mode on, the fleet API refuses arm, takeoff, patrol and job start (HTTP 409 with the failing checks) unless all 10 checks pass for that drone:
+With BVLOS Mode on, the fleet API refuses arm, takeoff, patrol and job start (HTTP 409 with the failing checks) unless all **13** checks pass for that drone:
 
 | Check | Passes when |
 |---|---|
 | `software` | the drone's PX4 version, the fleet API git SHA and the `drone_core` git SHA match the frozen release (neither SHA ends with `-dirty`, refusing uncommitted code), and the companion MAVLink link to PX4 is fresh (`mavlink_rx_age_s <= 5` s) |
-| `px4_params` | every pinned PX4 parameter matches live PX4 (exact value, or within `{"min", "max"}`), live `RTL_RETURN_ALT` (plus any positive rally-point elevation) stays at least 5 m below live `GF_MAX_VER_DIST` and the flight-area ceiling, and live `RTL_RETURN_ALT` matches the fence's `rtl_return_alt_m` when a fence applies. |
+| `px4_params` | all **33** pinned PX4 parameters in `config/bvlos_release.json` match live PX4 (exact value, or within `{"min", "max"}`), live `RTL_RETURN_ALT` (plus any positive rally-point elevation) stays at least 5 m below live `GF_MAX_VER_DIST` and the flight-area ceiling, live `RTL_RETURN_ALT` matches the fence's `rtl_return_alt_m` when a fence applies, and live `RTL_DESCEND_ALT` lies between the site's cruise floor and `RTL_RETURN_ALT` |
 | `can_arm` | PX4 reports `health.can_arm: true` (missing counts as false) |
 | `failsafe` | PX4 has no active failsafe or `failsafe_reasons` (including GCS/data link loss) |
 | `geofence` | the stored fence is valid, its flight geography is loaded and verified onboard (hash matches, no loader error), live PX4 motion limits fit within the flight-area stopping margin, enough usable backup landing spots, a cruise floor is set, and the fence is inside the site's operating band if the config sets one |
 | `gps` | 3D fix or better, at least `min_satellites`, HDOP at most `max_hdop`, no jamming or spoofing reported |
 | `battery` | at least `min_battery_percent`: DroneOS's own launch minimum, not a PX4 threshold (in flight, PX4 warns and acts at its live `BAT_LOW_THR` / `BAT_CRIT_THR` / `BAT_EMERGEN_THR`) |
-| `airspace` | the ADS-B feed is healthy, its data is no more than 15 s old, and no caution or warning traffic is near this drone |
-| `logger` | the onboard flight logger is running |
+| `battery_reserve` | at least `min_battery_percent` plus `2 × RTL_LAND_DELAY` of hover at PX4's own draw estimate (`battery_status.time_remaining_s`, derived from `BAT1_CAPACITY` and `BAT_AVRG_CURRENT` and learned in flight) |
+| `airspace` | the ADS-B feed is healthy, its data is no more than 15 s old, onboard DAA surveillance is healthy, and no caution or warning traffic is near this drone |
+| `logger` | the onboard flight logger (`flight_spooler`) is running |
 | `remote_id` | PX4 Open Drone ID is healthy with `COM_ARM_ODID >= 1`, or a recent operator attestation exists (see [Remote ID](#remote-id)) |
+| `onboard_checks` | `PATROL` mode, `LZ_CHECK` mode, and both onboard DAA arming checks (`DAA_PATROL` from `drone_patrol` and `DAA_LANDING` from `drone_landing`) are registered in force in PX4 with fresh heartbeats |
+| `landing_check` | `drone_landing` has valid landing pads from the onboard fence loader; if the object detector is not reporting, this check passes with `"warn": true` because landing `"not checked"` after `RTL_LAND_DELAY` is the designed fallback |
 
 When every check passes, the fleet API writes a signed receipt (HMAC-SHA256) to the command log, and the flight report includes it. If the release config is missing or invalid, every check fails except `logger`, so the gate fails closed. If the BVLOS mode state file exists on disk and cannot be read or parsed, BVLOS Mode stays enabled (`enabled: true`) with an `error` message rather than falling back to the environment default.
 
 ### Release config
 
-`config/bvlos_release.json` holds the pinned PX4 parameters and these limits:
+`config/bvlos_release.json` holds the **33** pinned PX4 parameters and these limits:
 
 | Key | Meaning |
 |---|---|
