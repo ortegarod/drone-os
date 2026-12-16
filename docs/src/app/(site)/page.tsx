@@ -10,7 +10,7 @@ const buildingBlocks = [
   },
   {
     title: 'Command Center & Fleet API',
-    desc: 'Run the command center on any server. Operators and scripts share one API with pilot control holds, geofences, live telemetry, and flight logs.',
+    desc: 'Run the 6-screen command center on any server. Operators, plugins, and scripts share one API with pilot control locks, geofences, live telemetry, and flight logs.',
   },
   {
     title: 'Jobs as Plugins',
@@ -18,7 +18,7 @@ const buildingBlocks = [
   },
   {
     title: 'AI Agent Ready',
-    desc: 'An AI agent on the same box can fly drones and dispatch missions through the Fleet API, the droneos CLI, or the MCP server.',
+    desc: 'An AI agent on the same box can inspect fleet readiness, fly drones, and dispatch missions through the Fleet API and the droneos CLI.',
   },
   {
     title: 'Simulation First',
@@ -44,7 +44,7 @@ export default function Home() {
                 A programmable drone SDK and command center on PX4 and ROS 2.
               </h1>
               <p className="mt-6 max-w-xl text-lg leading-8 text-slate-600 md:text-xl">
-                Run the command center on any server, and fly simulated or real PX4 drones from Python, the CLI, the web UI, or an AI agent through the API, CLI, or MCP.
+                Run the 6-screen command center on any server, and fly simulated or real PX4 drones from Python, the droneos CLI, the web UI, or an AI agent through the Fleet API.
               </p>
               <div className="mt-8 flex flex-wrap gap-4">
                 <Button asChild size="lg" className="rounded-full px-6">
@@ -65,7 +65,7 @@ export default function Home() {
                 </div>
                 <div>
                   <span className="block text-2xl font-semibold tracking-tight text-slate-950">Operate</span>
-                  API, CLI, MCP, Web UI
+                  Fleet API, CLI, Web UI
                 </div>
               </div>
             </div>
