@@ -50,11 +50,11 @@ Wait until you see `/drone1/arm`, `/drone1/takeoff_to`, `/drone1/goto_location`,
 
 ## 4. Start PX4 SITL
 
-In a second terminal, build and start stock PX4 `v1.18.0` with Gazebo Harmonic:
+In a second terminal, build and start stock PX4 `v1.18.0` with Gazebo Harmonic (`PX4_PARAM_UXRCE_DDS_PTCFG=1` configures PX4's `uxrce_dds_client` for localhost-only `127.0.0.1` Fast DDS discovery, matching `config/dds/fastdds_localhost.xml`):
 
 ```bash
 cd ~/PX4-Autopilot-1.18
-HEADLESS=1 make px4_sitl gz_x500
+PX4_PARAM_UXRCE_DDS_PTCFG=1 HEADLESS=1 make px4_sitl gz_x500
 ```
 
 Wait for `Ready for takeoff!` in the PX4 terminal.

@@ -16,7 +16,7 @@ docker logs rosbridge_server      # Listening on WebSocket port 9090?
 
 **Fix — start and restart in strict order:**
 1. **`micro_agent`** (`micro_agent_service` must listen on UDP `8888` **before** stock PX4 `v1.18.0` SITL starts; otherwise PX4 `v1.18.0`'s pre-session `uxrce_dds_client` reset bug calls `px4_close(0)` and closes `dataman`'s file descriptor in POSIX SITL)
-2. **PX4 `v1.18.0`** (`make px4_sitl gz_x500` or `config/sim/scripts/sim_up.sh`)
+2. **PX4 `v1.18.0`** (`PX4_PARAM_UXRCE_DDS_PTCFG=1 HEADLESS=1 make px4_sitl gz_x500` so PX4 uses a localhost-only `127.0.0.1` DDS participant matching `config/dds/fastdds_localhost.xml`, or `config/sim/scripts/sim_up.sh` which sets `UXRCE_DDS_PTCFG=1` automatically)
 3. **`drone_core`** (`drone_core_node`, plus `drone_core2`/`drone_core3` in multi-drone sim)
 4. **`rosbridge`** (`rosbridge_server` on `:9090`)
 5. **`fleet_api`** (`:8090`)
