@@ -103,6 +103,7 @@ services:
   # --- Camera Service ---
   # Builds libcamera and rpicam-apps from source for camera support
   camera_service:
+    profiles: ["hardware"]
     build:
       context: .
       dockerfile: camera.dev.Dockerfile
@@ -204,7 +205,22 @@ services:
       - -c
       - |
         . /opt/ros/humble/setup.bash
-        . /root/ws_droneOS/install/setup.bash 2>/dev/null || true
+        trap 'exit 0' INT TERM
+        waited=0
+        until [ -f /root/ws_droneOS/install/setup.bash ] \
+           && [ -f /root/ws_droneOS/install/drone_interfaces/share/drone_interfaces/local_setup.bash ] \
+           && [ -f /root/ws_droneOS/install/drone_interfaces/share/colcon-core/packages/drone_interfaces ] \
+           && [ -f /root/ws_droneOS/install/px4_msgs/share/px4_msgs/local_setup.bash ] \
+           && [ -f /root/ws_droneOS/install/px4_msgs/share/colcon-core/packages/px4_msgs ]; do
+          if [ $$((waited % 5)) -eq 0 ]; then
+            echo '[rosbridge] waiting for drone_interfaces and px4_msgs build in /root/ws_droneOS/install...'
+          fi
+          waited=$$((waited + 1))
+          sleep 2 &
+          wait $$!
+        done
+        trap - INT TERM
+        . /root/ws_droneOS/install/setup.bash
         echo 'Starting rosbridge on port 9090...'
         exec ros2 launch rosbridge_server rosbridge_websocket_launch.xml port:=9090
 
@@ -212,7 +228,7 @@ services:
   # the same container name that only started an idle shell).
 
   # --- Frontend Development Server ---
-  # React web UI (serves web_interface/frontend/dist; build it with `npm run build`)
+  # React web UI (builds web_interface/frontend/dist if missing, then serves it)
   # Runs as the host user (build args; bash's UID isn't exported, so both default to 1000:1000), so files it
   # writes into the bind mount aren't root-owned. After changing the image: up -d --build --renew-anon-volumes frontend.
   frontend:
@@ -233,11 +249,12 @@ services:
       # Addresses operators browse to (comma-separated origins); empty = localhost:3000 only
       - DRONEOS_WEB_ORIGINS=${DRONEOS_WEB_ORIGINS:-}
     working_dir: /app
-    command: node server.js
+    command: ["sh", "-c", "[ -f dist/index.html ] || npm run build; exec node server.js"]
 
   # --- Camera MJPEG Stream Proxy (VPS only) ---
   # Proxies camera stream from the sim host to the VPS
   camera_proxy:
+    profiles: ["vps"]
     build:
       context: ../..
       dockerfile: docker/dev/camera_proxy.dev.Dockerfile
@@ -246,7 +263,7 @@ services:
     restart: unless-stopped
     environment:
       - PYTHONUNBUFFERED=1
-      - CAMERA_UPSTREAM_HOST=${SIM_HOST:?set SIM_HOST to the host running web_video_server}
+      - CAMERA_UPSTREAM_HOST=${SIM_HOST:-127.0.0.1}
 
 volumes:
   logs:
