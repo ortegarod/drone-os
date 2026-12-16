@@ -1,34 +1,32 @@
 ---
 title: "Camera and Payloads"
-description: "Sensors and payload-side considerations for DroneOS hardware setups."
+description: "Onboard camera hardware, resolution sizing for LZ_CHECK people detection, and Edge TPU acceleration."
 order: 7
 ---
-# Camera and Payloads
+Cameras and perception accelerators attach to the companion computer and feed both operator video (`video_stream` → Command Center) and onboard BVLOS safety (`object_detector` → `lz_assessor` → `drone_landing`).
 
-Cameras and payload devices sit on top of the core flight stack and companion-computer foundation.
+## Reference Camera Setup (Raspberry Pi)
 
-## Typical roles
+On the reference Holybro X500 + Raspberry Pi 5 target, `camera_service` (`docker/prod/docker-compose.yml`) drives a MIPI CSI camera via `libcamera` and `camera_ros`, publishing `bgr8` frames on `/drone1/camera`:
 
-Payload-side hardware may include:
+- **Recommended sensor:** Raspberry Pi Camera Module 3 (or Camera Module 2) mounted on the front payload rails pitched **45° downward**
+- **Default capture mode:** `1536x864 @ 5fps`, `VIDEO_FORMAT=RGB888` (published as ROS 2 `bgr8`, which `object_detector` consumes; `XRGB8888` produces `bgra8` and is dropped by the detector)
+- **Why `1536x864 @ 5fps`:** uses the Camera Module 3's full-field 2×2 binned mode so the full horizontal field of view is preserved, delivering ~18 px/m at the 25 m Return standoff (~35 m slant range) and >= 2.5 analysed frames/s so `lz_assessor` reliably confirms a person on a landing pad (3 hits within 4 s) during a 5 s `LZ_CHECK` look
 
-- RGB cameras
-- mission-specific sensors
-- perception sensors
-- future onboard inference inputs
+## Mounting & Calibration Parameters
 
-## Why this matters
+Set your airframe's measured camera geometry in `docker/prod/.env` before relying on onboard detection or `LZ_CHECK`:
 
-Payload hardware affects:
+| Variable | Meaning | Notes |
+|---|---|---|
+| `CAMERA_PITCH_DEG` | Downward pitch angle below horizon (degrees) | Measure on the assembled airframe (`45` deg nominal; determines `LZ_CHECK` standoff distance `height / tan(pitch)`) |
+| `CAMERA_HFOV_DEG` | Horizontal field of view (degrees) | Set to your lens's real horizontal FOV (default `99.7`° matches the simulated `x500_mono_cam_hd` camera) |
+| `DETECTOR_USE_EDGETPU` | `true` or `false` | Set `true` when a Google Coral USB Edge TPU is plugged into USB 3.0; defaults to CPU TFLite |
 
-- compute requirements
-- power draw
-- mounting and enclosure constraints
-- network bandwidth and storage needs
+## Compute & Accelerator Tradeoffs
 
-## Relationship to companion computer choice
+- **Raspberry Pi 5 CPU only:** runs TFLite CPU detection out of the box; verify `object_detector_node` logs `achieved N fps` at **`>= 2.5` fps** during a Return look.
+- **Raspberry Pi 5 + Coral USB Edge TPU:** recommended when CPU load reduces detector throughput below 2.5 fps; check `docker logs object_detector_node` confirms `(edgetpu)` rather than `(cpu)`.
+- **Jetson Orin Nano:** intended for heavier multi-camera or GPU/TensorRT perception payloads beyond single-stream TFLite detection (see [Jetson Orin Nano](/docs/hardware/jetson-orin-nano)).
 
-Payload complexity is one of the reasons to support more than one companion-computer path.
-
-A basic camera workflow may be fine on a lighter compute budget.
-
-A heavier perception workflow is one of the reasons the Jetson path is being added.
+Note that RGB object detection identifies people and vehicles in view (for mission sightings and landing-pad occupancy checks); it does **not** provide 3D obstacle avoidance against wires, branches, or structures in flight. See [Camera Configuration](/docs/operations/cameras) and [BVLOS Safety](/docs/operations/bvlos-safety) for pipeline and pre-flight verification details.

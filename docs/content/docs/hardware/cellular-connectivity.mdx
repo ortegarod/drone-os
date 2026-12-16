@@ -1,57 +1,51 @@
 ---
 title: "Cellular Connectivity"
-description: "Planning for 4G / 5G connectivity on the companion-computer layer."
+description: "4G / 5G modem integration on the companion computer, VPN network isolation, and Telit diagnostic utilities."
 order: 6
 ---
-# Cellular Connectivity
+Cellular connectivity (`4G LTE` / `5G`) enables DroneOS aircraft to operate beyond local Wi-Fi range while maintaining telemetry, command supervision, ADS-B traffic ingest, and live MJPEG video to a cloud or remote Command Center.
 
-Cellular connectivity is the path to getting DroneOS beyond same-network operation and into real remote deployments.
+## Architecture & Network Security
 
-## Goal
+Cellular modems attach to the **companion computer** (over USB or an M.2/hat carrier), never directly to the flight controller:
 
-Support a companion-computer setup that can connect over:
+1. **Modem & Linux WWAN interface:** the modem establishes carrier data service (typically exposing `wwan0` via ECM/QMI/MBIM plus `/dev/ttyUSB*` or `/dev/ttyACM*` control ports).
+2. **Private VPN overlay:** the companion computer connects outbound over `wwan0` to a private mesh VPN shared with the Fleet API / Command Center server.
+3. **Bridge port isolation:** onboard `rosbridge_server` (`:9090`) and `web_video_server` (`:8080`) do not implement application-layer authentication, and onboard Fast DDS is bound strictly to `127.0.0.1` (`config/dds/fastdds_localhost.xml`). Firewall `wwan0` so `:9090` and `:8080` are reachable **only** over the encrypted VPN interface, never on the carrier's public or CGNAT network.
+4. **Link-loss resilience:** if cellular coverage drops mid-flight, PX4 executes its onboard lost-link Return (`NAV_DLL_ACT = 2`), `drone_landing` runs `LZ_CHECK` locally on the companion computer, and `flight_spooler` continues recording 4 Hz telemetry on disk for automatic backfill once connectivity returns.
 
-- **4G**
-- **5G**
-- or another carrier-backed modem path
+## Telit Cellular Diagnostic Utilities (`scripts/hw/`)
 
-## Where this lives
+DroneOS includes two helper scripts under `scripts/hw/` for bringing up and diagnosing Telit USB cellular modules on a companion computer:
 
-Cellular integration belongs on the **companion-computer layer**, not the flight controller.
+### 1. Locate the Modem AT Port (`scripts/hw/probe_telit_at_port.sh`)
 
-That means the modem and network-management logic should be documented alongside Raspberry Pi and Jetson companion-computer workflows.
+Scans candidate serial devices (`/dev/ttyUSB0..5`, `/dev/ttyACM0..1`, or explicit port arguments), skips busy ports held by `ModemManager`/`pppd`, sends `AT`, and queries module identity (`ATI`):
 
-## Why it matters
+```bash
+# Scan default USB serial ports at 115200 baud
+./scripts/hw/probe_telit_at_port.sh
 
-Without cellular, control and telemetry workflows are constrained to:
+# Print only the responsive device path (useful in scripts)
+./scripts/hw/probe_telit_at_port.sh --print-port
 
-- local Wi-Fi
-- local LAN setups
-- or other short-range / lab-style environments
+# Probe specific ports or custom baud rate
+BAUD=921600 ./scripts/hw/probe_telit_at_port.sh /dev/ttyUSB2 /dev/ttyUSB3
+```
 
-Cellular opens the path toward:
+### 2. Run Cellular & `wwan0` Diagnostics (`scripts/hw/telit_troubleshoot.sh`)
 
-- remote field operations
-- persistent cloud connectivity
-- control beyond the local network footprint
+Checks whether the `wwan0` network interface and DNS resolver are up, then runs an automated AT diagnostic sequence (`AT#USBCFG?`, `AT#ECM?`, `AT+CPIN?`, `AT+CREG?`, and `AT+CGDCONT?`) to verify USB composition, ECM data context activation, SIM readiness, carrier registration, and APN IP assignment:
 
-## Current documentation stance
+```bash
+# Stop ModemManager temporarily if it is holding the AT serial port, then run diagnostics
+./scripts/hw/telit_troubleshoot.sh
+```
 
-This page marks cellular as a hardware and integration area being actively prepared.
+If `AT#ECM?` reports `0,0` (context inactive), activate ECM and request a DHCP lease on `wwan0` as printed by the script (`AT#ECM=1,0,"","",0` followed by `sudo dhclient -v wwan0`).
 
-It should be documented as:
+## Pre-Deployment Checklist for Cellular Links
 
-- a required expansion area for real remote deployments
-- especially relevant to the new Jetson path
-- separate from the already proven Raspberry Pi 5 baseline
-
-## Documentation checklist
-
-This section will eventually need to cover:
-
-- modem hardware options
-- USB vs M.2 integration path
-- SIM / carrier considerations
-- Linux network management on the companion computer
-- secure remote access patterns
-- deployment-specific antenna and enclosure considerations
+- **Power peaks:** LTE/5G modems draw sharp current bursts (up to 2–3 A peak during poor-signal transmit); power USB modems or hats from a stiff regulated 5 V rail so modem transmit spikes never brown out the companion computer or USB-UART adapters.
+- **Antenna placement:** mount cellular antennas clear of carbon-fiber frame plates, GPS puck antennas, and 2.4 GHz / 900 MHz RC receivers to avoid RF desense.
+- **Bandwidth sizing:** Command Center video requests `640x480` MJPEG at quality `50` (~1 Mbit/s at 5 fps while open); close the camera stream on marginal cellular uplinks to reserve link margin for `rosbridge` telemetry and commands.

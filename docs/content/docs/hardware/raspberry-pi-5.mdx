@@ -1,38 +1,29 @@
 ---
 title: "Raspberry Pi 5"
-description: "Current proven companion-computer path for DroneOS real-hardware deployments."
+description: "Reference companion-computer setup on Raspberry Pi 5 for Pixhawk and Holybro X500 deployments."
 order: 3
 ---
-# Raspberry Pi 5
+The **Raspberry Pi 5** (8 GB recommended, running 64-bit Ubuntu 22.04+) is the reference companion computer for DroneOS hardware deployments on the Holybro X500 V2.
 
-The Raspberry Pi 5 is the **current proven companion-computer path** for DroneOS real-hardware integration.
+## Validation Status
 
-## Status
+- **Software & production containers:** `docker/prod/docker-compose.yml` and `docker/prod/docker-compose.web.yml` are built around Raspberry Pi 5 (`camera_ros` with `libcamera`, `/dev/vchiq`, `/dev/px4-dds`, `/dev/px4-mavlink`, and optional Coral USB Edge TPU passthrough).
+- **System verification:** The full stock PX4 `v1.18.0` + BVLOS companion stack is verified in SITL; Raspberry Pi 5 + Pixhawk 6C bench bring-up and X500 flight validation are in progress ahead of the first tagged release.
 
-This path is:
+## Hardware Interfaces Used
 
-- documented
-- tested on the current hardware stack
-- the reference real-hardware integration today
+| Function | Raspberry Pi 5 Interface | Notes |
+|---|---|---|
+| PX4 `uXRCE-DDS` (`TELEM2`) | USB-UART adapter (`/dev/px4-dds`) or GPIO UART (`dtoverlay=uart2-pi5,ctsrts`) | 3.3 V logic, `921600` baud, 5-wire TX/RX/RTS/CTS/GND |
+| PX4 `MAVLink` (`TELEM1`) | USB-UART adapter (`/dev/px4-mavlink`) or GPIO UART (`dtoverlay=uart3-pi5,ctsrts`) | 3.3 V logic, `921600` baud with RTS/CTS hardware flow control |
+| Onboard camera | MIPI CSI-2 ribbon (`camera_service`) | Raspberry Pi Camera Module 3 (or Module 2) at `1536x864 @ 5fps` (`RGB888`) |
+| Object detection accelerator | USB 3.0 port (optional) | Google Coral USB Edge TPU (`DETECTOR_USE_EDGETPU=true`); falls back to quad-core Cortex-A76 CPU |
+| Remote backhaul | Onboard Wi-Fi or USB 4G/5G cellular modem | Carries encrypted VPN tunnel to the Fleet API / Command Center host |
 
-## Role in the stack
+## Key Setup Details
 
-The Raspberry Pi 5 acts as the onboard Linux computer that runs the DroneOS-side software and connects upstream to the Pixhawk / PX4 stack.
+1. **Dedicated 5 V power:** Power the Raspberry Pi 5 from a dedicated 5.1 V / 5 A buck regulator off the main battery distribution board rather than drawing companion current through the Pixhawk telemetry ports (especially when a Coral USB Edge TPU or cellular modem is attached).
+2. **Persistent device symlinks:** Run `scripts/hw/write_udev_rules.sh` to bind `/dev/px4-dds` and `/dev/px4-mavlink` by adapter serial number or UART path so port assignments never swap across reboots.
+3. **Explicit container startup:** Pass `DRONE_CORE_GIT_SHA=$(git rev-parse --short=12 HEAD)` when building or starting `docker/prod/docker-compose.yml`, and build `camera_service` separately when a CSI camera is fitted (~2 hours on first `libcamera` source build).
 
-## Why it still matters
-
-Even with Jetson being added, Raspberry Pi 5 remains important because:
-
-- it already works
-- it is the current reference integration
-- it provides a known-good baseline when validating new hardware paths
-
-## Recommendation
-
-Do not treat Jetson work as replacing the Raspberry Pi 5 path.
-
-Instead:
-
-- keep Raspberry Pi 5 docs as the stable baseline
-- add Jetson as a second supported path
-- compare new Jetson integration work against the existing Raspberry Pi behavior
+Follow [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment) for the complete wiring table, PX4 parameter file (`config/px4/x500_companion.params`), Docker Compose commands, and bench qualification checklist.
