@@ -25,46 +25,48 @@ run_at_command() {
     local expected=$3
 
     echo
-    print_status $YELLOW "Testing: $description"
+    print_status "$YELLOW" "Testing: $description"
     echo "Command: $command"
 
     # Device to use for AT commands
     local device="/dev/ttyUSB3"
 
     if [ ! -e "$device" ]; then
-        print_status $RED "ERROR: Device $device not found!"
+        print_status "$RED" "ERROR: Device $device not found!"
         echo "Available USB devices:"
         ls /dev/ttyUSB* 2>/dev/null || echo "None found"
         return 1
     fi
 
     # Configure serial port and send AT command
-    print_status $YELLOW "Sending command to $device..."
+    print_status "$YELLOW" "Sending command to $device..."
 
     # Configure port properly for AT commands
-    stty -F $device 115200 -echo -ixon -ixoff -icrnl -opost 2>/dev/null || {
-        print_status $RED "Cannot configure $device - may be busy"
+    stty -F "$device" 115200 -echo -ixon -ixoff -icrnl -opost 2>/dev/null || {
+        print_status "$RED" "Cannot configure $device - may be busy"
         echo "  Try: sudo fuser -k $device"
         return 1
     }
 
     # Send AT command with carriage return (required for modems)
-    printf "${command}\r" > $device
+    printf '%s\r' "$command" > "$device"
 
     # Wait and read response
     sleep 0.5
-    response=$(timeout 2 cat $device 2>/dev/null | tr -d '\0')
+    response=$(timeout 2 cat "$device" 2>/dev/null | tr -d '\0')
 
-    if [ ! -z "$response" ]; then
-        print_status $GREEN "Response received:"
-        echo "$response" | sed 's/^/  /'
+    if [ -n "$response" ]; then
+        print_status "$GREEN" "Response received:"
+        while IFS= read -r line; do
+            echo "  $line"
+        done <<< "$response"
     else
-        print_status $RED "No response or timeout"
+        print_status "$RED" "No response or timeout"
         echo "  Device may be busy with ModemManager"
         echo "  Try: sudo systemctl stop ModemManager (temporarily)"
     fi
 
-    if [ ! -z "$expected" ]; then
+    if [ -n "$expected" ]; then
         echo "Expected: $expected"
     fi
 
@@ -76,15 +78,15 @@ echo "==================================================="
 echo "Telit Cellular Module Troubleshooting Script"
 echo "==================================================="
 
-print_status $YELLOW "PRELIMINARY CHECKS"
+print_status "$YELLOW" "PRELIMINARY CHECKS"
 echo
 
 # Check if wwan0 interface exists
 if ip addr show wwan0 >/dev/null 2>&1; then
-    print_status $GREEN "✓ wwan0 interface exists"
+    print_status "$GREEN" "✓ wwan0 interface exists"
     ip addr show wwan0 | grep -E "(inet|state)"
 else
-    print_status $RED "✗ wwan0 interface not found"
+    print_status "$RED" "✗ wwan0 interface not found"
     echo "Try: sudo dhclient -v wwan0"
     echo "Or reboot system and check SIM/antenna/module/USB"
 fi
@@ -93,18 +95,18 @@ echo
 
 # Check if nameserver is configured
 if grep -q "8.8.8.8" /etc/resolv.conf 2>/dev/null; then
-    print_status $GREEN "✓ DNS server 8.8.8.8 configured"
+    print_status "$GREEN" "✓ DNS server 8.8.8.8 configured"
 else
-    print_status $YELLOW "! Consider adding 'nameserver 8.8.8.8' to /etc/resolv.conf"
+    print_status "$YELLOW" "! Consider adding 'nameserver 8.8.8.8' to /etc/resolv.conf"
 fi
 
 echo
 echo "==================================================="
-print_status $YELLOW "AT COMMAND DIAGNOSTICS"
+print_status "$YELLOW" "AT COMMAND DIAGNOSTICS"
 echo "==================================================="
 
-print_status $GREEN "AUTOMATED AT COMMAND TESTING"
-print_status $YELLOW "Using device: /dev/ttyUSB3"
+print_status "$GREEN" "AUTOMATED AT COMMAND TESTING"
+print_status "$YELLOW" "Using device: /dev/ttyUSB3"
 echo
 
 # USB Configuration Check
@@ -124,7 +126,7 @@ run_at_command "AT+CGDCONT?" "Check APN configuration and IP" "Should show APN d
 
 echo
 echo "==================================================="
-print_status $YELLOW "ADDITIONAL USEFUL COMMANDS"
+print_status "$YELLOW" "ADDITIONAL USEFUL COMMANDS"
 echo "==================================================="
 
 echo "If ECM returns 0,0, run this to activate:"
@@ -144,4 +146,4 @@ echo "  ip addr show wwan0"
 echo "  ip route show dev wwan0"
 echo
 
-print_status $GREEN "Troubleshooting script completed!"
+print_status "$GREEN" "Troubleshooting script completed!"

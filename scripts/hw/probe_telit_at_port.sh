@@ -102,7 +102,6 @@ test_port() {
     printf 'AT\r' >&$fd
 
     # Read for up to ~1.5s for an OK
-    local start_ts=$(date +%s%3N 2>/dev/null || date +%s)
     local line
     for _ in {1..8}; do
       if IFS= read -r -t 0.25 -u $fd line; then
@@ -160,4 +159,3 @@ echo "  - Ensure ModemManager/pppd/chat is stopped for testing." >&2
 echo "  - Try a different baud (e.g., BAUD=921600)." >&2
 echo "  - Try testing all present USB ACM/USB ports manually." >&2
 exit 1
-
