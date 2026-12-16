@@ -1,47 +1,35 @@
 ---
 title: "Hardware Overview"
-description: "Hardware building blocks for DroneOS deployments, from flight controllers to companion computers and cellular connectivity."
+description: "Hardware layers for DroneOS aircraft deployments, reference X500 architecture, and current validation status."
 order: 1
 ---
-# Hardware Overview
+A physical DroneOS aircraft separates real-time flight control from higher-level onboard compute and remote fleet services:
 
-DroneOS runs across a small set of hardware layers:
+- **Flight controller** — Pixhawk-class autopilot running stock PX4 `v1.18.0`
+- **Companion computer** — onboard Linux computer running Dockerized ROS 2 and DroneOS nodes
+- **Network backhaul** — Wi-Fi, 4G/5G cellular modem, and private mesh VPN
+- **Camera & payloads** — downward/angled CSI or USB cameras and optional Coral USB Edge TPU accelerator
+- **Power & wiring** — dedicated regulated 5 V companion power and dual 3.3 V hardware-flow-controlled UART links
 
-- **Flight controller** — PX4-compatible autopilot hardware
-- **Companion computer** — onboard Linux computer running the DroneOS stack
-- **Network link** — Wi-Fi, mesh VPN, or cellular backhaul
-- **Camera / payload** — sensors and mission-specific peripherals
-- **Power / wiring** — vehicle-specific integration details
+## Reference Hardware Target & Validation Status
 
-## Current reality
+The reference hardware configuration is:
 
-Today, the **documented and proven real-hardware path** is:
+- **Airframe:** Holybro X500 V2 quadcopter
+- **Flight controller:** Holybro Pixhawk 6C running unmodified PX4 `v1.18.0` (`config/px4/x500_companion.params`)
+- **Primary companion computer:** Raspberry Pi 5 (Ubuntu 22.04+, Docker Compose production stack in `docker/prod/`)
+- **Optional higher-compute companion path:** NVIDIA Jetson Orin Nano (integration in progress for heavier onboard perception workloads)
 
-- Holybro X500 airframe
-- Pixhawk flight controller
-- Raspberry Pi 5 companion computer
-- PX4 + ROS 2 + DroneOS
+> **Validation status:** Companion wiring, udev rules, production Docker definitions, and the full stock PX4 `v1.18.0` + BVLOS safety stack are verified end-to-end in SITL, while Raspberry Pi 5 + Pixhawk hardware bring-up and full X500 bench and flight validation are in progress ahead of the first tagged release.
 
-That path is the baseline.
+## Component Guides
 
-## New hardware path being added
+- [Companion Computer](/docs/hardware/companion-computer) — onboard compute responsibilities and choosing between Raspberry Pi 5 and Jetson Orin Nano
+- [Raspberry Pi 5](/docs/hardware/raspberry-pi-5) — reference companion-computer setup and optional Coral USB Edge TPU pairing
+- [Jetson Orin Nano](/docs/hardware/jetson-orin-nano) — higher-compute companion option for GPU-accelerated perception
+- [Flight Controller](/docs/hardware/flight-controller) — Pixhawk 6C UART allocation (`TELEM1`, `TELEM2`, `TELEM3`, `USB`) and stock PX4 `v1.18.0` baseline
+- [Cellular Connectivity](/docs/hardware/cellular-connectivity) — 4G/5G companion networking, VPN isolation, and Telit modem diagnostic scripts
+- [Camera and Payloads](/docs/hardware/camera-payloads) — camera sizing for `LZ_CHECK`, `camera_ros`, and Edge TPU / CPU object detection
+- [Power and Wiring](/docs/hardware/power-wiring) — companion 5 V power budgeting, 5-wire RTS/CTS serial harnesses, and bench safety
 
-A **Jetson Orin Nano companion-computer path** is being added as an additional integration approach.
-
-Important:
-
-- this does **not** replace the Raspberry Pi 5 path
-- the Raspberry Pi 5 method remains the proven documented integration
-- Jetson is being added to increase onboard compute headroom for perception and future onboard AI workloads
-
-## Hardware sections
-
-Use the pages in this section for component-level guidance:
-
-- Companion computer
-- Raspberry Pi 5
-- Jetson Orin Nano
-- Flight controller
-- Cellular / 4G / 5G
-- Camera and payloads
-- Power and wiring
+For step-by-step deployment commands and the 12-point bench qualification checklist, see [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment).

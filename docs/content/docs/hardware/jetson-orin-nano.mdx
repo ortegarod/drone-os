@@ -1,50 +1,35 @@
 ---
 title: "Jetson Orin Nano"
-description: "Additional companion-computer path being added for higher onboard compute headroom."
+description: "Optional NVIDIA Jetson Orin Nano companion-computer path for GPU-accelerated onboard perception."
 order: 4
 ---
-# Jetson Orin Nano
+The **NVIDIA Jetson Orin Nano** is an optional higher-compute companion-computer path for DroneOS aircraft that outgrow CPU or Coral USB TFLite inference.
 
-The Jetson Orin Nano is being added as an additional companion-computer integration path for DroneOS.
+## Status
 
-## Why this path is being added
+- **Raspberry Pi 5** is the primary reference companion target in `docker/prod/` (awaiting final X500 flight sign-off on stock PX4 `v1.18.0`).
+- **Jetson Orin Nano** hardware and container integration is in progress as an additive ARM64 companion option; it supplements rather than replaces the Raspberry Pi 5 baseline.
 
-Compared with Raspberry Pi 5, Jetson provides more room for:
+## When to Use Jetson Orin Nano
 
-- onboard perception pipelines
-- object detection workloads
-- future inference-heavy autonomy features
+Consider Jetson Orin Nano over Raspberry Pi 5 when your mission payload requires:
 
-## Current status
+- Higher-frame-rate or higher-resolution neural network inference on GPU/TensorRT
+- Multi-camera or depth/stereo perception pipelines running alongside `drone_core` and BVLOS safety daemons
+- Local onboard vision processing (such as visual tracking or onboard scene analysis) without saturating CPU cores needed for MAVLink, DDS, and flight logging
 
-Be precise about status:
+## Architectural Compatibility
 
-- **Raspberry Pi 5 is the proven path today**
-- **Jetson Orin Nano is the new path being integrated**
-- this page documents the intended direction and integration goals while the work is being completed
+Because DroneOS isolates autopilot communication behind standard Linux serial devices and Dockerized ROS 2 Humble services, the core control and BVLOS stack carries over directly to Jetson:
 
-## Integration goals
+- **PX4 serial links:** identical dual-UART layout (`/dev/px4-dds` on `TELEM2` at `921600` baud and `/dev/px4-mavlink` on `TELEM1` at `921600` baud with RTS/CTS via `scripts/hw/write_udev_rules.sh`)
+- **Onboard DDS isolation:** identical `config/dds/fastdds_localhost.xml` localhost-only UDP transport
+- **Core containers:** `micro_agent`, `drone_core`, `patrol`, `landing`, `geofence_loader`, `flight_spooler`, `traffic_bridge`, `home_publisher`, and `rosbridge_server` use standard ARM64 Ubuntu/ROS 2 Humble bases
 
-The Jetson path should support:
+## Integration Differences from Raspberry Pi 5
 
-- PX4 / flight-controller integration through the existing DroneOS architecture
-- ROS 2 workloads
-- camera pipelines
-- cellular networking options
-- future onboard inference workflows
+When deploying on a Jetson Orin Nano carrier board, account for three hardware differences:
 
-## Why Jetson matters
-
-The main reason to add Jetson is not hype. It is compute headroom.
-
-That matters because the companion-computer layer is where perception, networking, and high-level autonomy tooling start to compete for resources.
-
-## Documentation approach
-
-This path should be documented as:
-
-- a supported companion-computer option being added
-- not the only path
-- not yet the same maturity level as the Raspberry Pi 5 path
-
-That keeps the docs honest while still making the direction clear.
+1. **Power input:** Jetson Orin Nano developer/carrier boards typically accept regulated **9–20 V DC** (or a dedicated high-current 5 V rail depending on the carrier), drawing **7 W to 15 W+** under GPU load — verify your power module and BEC sizing in [Power and Wiring](/docs/hardware/power-wiring).
+2. **Camera stack:** `camera_service` in `docker/prod/docker-compose.yml` compiles Raspberry Pi `libcamera` / `rpicam-apps` (`camera_ros`) and mounts `/dev/vchiq`. On Jetson, replace `camera_service` with a V4L2 USB camera node or Jetson Argus/GStreamer publisher outputting `sensor_msgs/msg/Image` (`bgr8`) on `/<drone>/camera`.
+3. **Mass and thermal envelope:** Account for the heatsink/fan assembly and carrier footprint on the X500 payload rails, and re-verify hover current (`BAT_AVRG_CURRENT`) for the pre-flight `battery_reserve` check.

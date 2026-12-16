@@ -1,45 +1,33 @@
 ---
 title: "Flight Controller"
-description: "Flight-controller role and expectations in a DroneOS hardware stack."
+description: "Pixhawk flight-controller responsibilities, stock PX4 v1.18.0 firmware, and UART port assignments."
 order: 5
 ---
-# Flight Controller
-
-The flight controller is responsible for low-level vehicle stabilization and autopilot behavior.
-
-In the current DroneOS stack, this is the PX4-side autopilot layer.
+The flight controller runs **stock PX4 Autopilot `v1.18.0`** and owns all real-time stabilization, sensor fusion, flight modes, and low-level failsafes. DroneOS never patches PX4 firmware and never replaces the autopilot's inner control loops.
 
 ## Responsibilities
 
-The flight controller handles:
+- **Attitude, rate, and position control** plus EKF2 state estimation
+- **Autonomous & external flight modes** — Hold, Return (`AUTO_RTL`), Land, Mission, Offboard, and DroneOS's registered external modes (`PATROL` and `LZ_CHECK`)
+- **Arming & health checks** — native PX4 sensor/estimator checks plus onboard `HealthAndArmingChecks` reporters (`DAA_PATROL`, `DAA_LANDING`)
+- **Hardware-level failsafes** — ground link loss (`NAV_DLL_ACT = 2`), geofence enforcement (`GF_ACTION = 3`), battery Return/Land (`COM_LOW_BAT_ACT = 3`), and GPS-loss fallback
 
-- low-level control loops
-- vehicle state estimation
-- flight modes
-- arming / disarming
-- failsafe behavior defined at the autopilot layer
+## Reference Hardware & Firmware
 
-## Relationship to DroneOS
+- **Reference board:** Holybro Pixhawk 6C (included in the Holybro X500 V2 development kit)
+- **Firmware:** official unmodified PX4 `v1.18.0` release binary (`px4_fmu-v6c_default.px4` from the [PX4 v1.18.0 release](https://github.com/PX4/PX4-Autopilot/releases/tag/v1.18.0))
+- **Companion parameter baseline:** [`config/px4/x500_companion.params`](https://github.com/ortegarod/drone-os/blob/main/config/px4/x500_companion.params)
+- **Pinned BVLOS parameters:** **33** PX4 parameters verified live before flight against `config/bvlos_release.json` (see [BVLOS Safety](/docs/operations/bvlos-safety))
 
-DroneOS does **not** replace the flight controller.
+## Pixhawk Port Allocation
 
-DroneOS sits above it and interacts through the existing software interfaces in the stack.
+DroneOS uses separate UARTs for `uXRCE-DDS` and `MAVLink` so high-rate DDS topics and MAVLink parameter/fence/ULog transfers never contend on the same serial port:
 
-## Ports used by DroneOS
+| Port | Service | Baud & Flow Control | Companion Device | Purpose |
+|---|---|---|---|---|
+| `TELEM2` | `uXRCE-DDS` client (`UXRCE_DDS_CFG=102`) | `921600` (5-wire RTS/CTS) | `/dev/px4-dds` | `micro_agent` bridge for `/fmu/*` topics (`drone_core`, `patrol`, `landing`) |
+| `TELEM1` | `MAVLink` Onboard (`MAV_0_CONFIG=101`, `MAV_0_MODE=2`) | `921600` with RTS/CTS (`MAV_0_FLOW_CTRL=2`) | `/dev/px4-mavlink` | `mavlink_router` fan-out for Home, DAA traffic, geofence/rally sync, live parameter reads, and `.ulg` downloads |
+| `TELEM3` | `MAVLink` Normal (`MAV_2_CONFIG=103`) | `57600` (no RTS/CTS needed) | — | Optional ground telemetry radio |
+| `USB` | `MAVLink` bench interface | USB | `/dev/px4-usb` | **Bench only** (QGroundControl firmware & parameter load); `CBRK_USB_CHK=0` blocks arming while USB is plugged in |
 
-| Port | Service | Companion device |
-|---|---|---|
-| `TELEM2` | uXRCE-DDS at 921600 (all `/fmu/*` ROS 2 topics) | `/dev/px4-dds` |
-| `TELEM1` | MAVLink Onboard at 921600 with RTS/CTS (Home, traffic, fence and parameter writes, flight log download) | `/dev/px4-mavlink` |
-| `TELEM3` | ground telemetry radio, if fitted (57600) | — |
-| `USB` | bench only (QGroundControl, parameters, firmware); PX4 refuses to arm with it attached | `/dev/px4-usb` |
-
-The firmware is the official PX4 v1.18.0 release (`px4_fmu-v6c_default.px4` for the Pixhawk 6C, from the [v1.18.0 release page](https://github.com/PX4/PX4-Autopilot/releases/tag/v1.18.0)); DroneOS does not patch it. The parameters are in `config/px4/x500_companion.params`. Wiring, device names and the bench checklist are in [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment).
-
-## Practical rule
-
-Keep the architecture separation clear:
-
-- **flight controller** = real-time autopilot layer
-- **companion computer** = higher-level compute and integration layer
-- **DroneOS** = software framework connecting autonomy tooling to the stack
+For JST-GH wiring details, udev rule generation (`scripts/hw/write_udev_rules.sh`), and bench verification steps, see [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment).

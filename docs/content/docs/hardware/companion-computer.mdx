@@ -1,58 +1,31 @@
 ---
 title: "Companion Computer"
-description: "Role of the onboard Linux computer in a DroneOS deployment."
+description: "Role of the onboard Linux companion computer and how to choose between Raspberry Pi 5 and Jetson Orin Nano."
 order: 2
 ---
-# Companion Computer
+The companion computer is the onboard Linux system mounted on the airframe alongside the Pixhawk flight controller. PX4 flies and stabilizes the aircraft; the companion computer runs DroneOS and keeps safety-critical autonomy and logging working even if the ground link drops.
 
-The companion computer is the onboard Linux system that bridges high-level autonomy software to the flight stack.
+## Onboard Responsibilities
 
-## What it does
+In production (`docker/prod/docker-compose.yml` + `docker/prod/docker-compose.web.yml`), the companion computer runs:
 
-A companion computer typically runs:
+- **PX4 bridges:** `micro_agent` (`uXRCE-DDS` over `/dev/px4-dds` at `921600` baud) and `mavlink_router` (`MAVLink` Onboard over `/dev/px4-mavlink` at `921600` baud with RTS/CTS)
+- **Flight & BVLOS autonomy nodes:** `drone_core`, `patrol` (`PATROL` mode + `DAA_PATROL` arming check), `landing` (`LZ_CHECK` mode + `DAA_LANDING` arming check), `geofence_loader`, `traffic_bridge`, `home_publisher`, and `flight_spooler`
+- **Camera & perception:** `camera_service` (`camera_ros`), `object_detector` (Coral Edge TPU or CPU TFLite), and `lz_assessor`
+- **Network bridges:** `rosbridge_server` (`:9090`) and `video_stream` (`web_video_server` on `:8080`), exposed strictly over localhost and the private VPN
 
-- ROS 2 nodes
-- DroneOS services and APIs
-- the bridge between onboard software and PX4
-- camera pipelines
-- networking tools such as mesh VPN or cellular modem management
+All onboard ROS 2 discovery is locked to `127.0.0.1` (`config/dds/fastdds_localhost.xml` and `UXRCE_DDS_PTCFG = 1`), preventing DDS multicast traffic from leaking onto Wi-Fi, cellular, or VPN links and keeping onboard nodes connected across WAN dropouts.
 
-## Current baseline
+## Comparing Companion Options
 
-The current documented baseline is **Raspberry Pi 5**.
+DroneOS supports standard Linux ARM64 companion boards through Docker:
 
-That path is:
+| Board | Role in DroneOS | Best Fit | Status |
+|---|---|---|---|
+| **[Raspberry Pi 5](/docs/hardware/raspberry-pi-5)** | Reference companion baseline | Control, telemetry, BVLOS companion daemons, CSI camera + optional Coral USB Edge TPU | Reference target in `docker/prod/`; full PX4 `v1.18.0` + BVLOS stack verified in SITL, X500 flight validation in progress |
+| **[Jetson Orin Nano](/docs/hardware/jetson-orin-nano)** | High-compute companion option | Multi-stream GPU vision, larger neural models, and future onboard perception | Hardware integration in progress alongside the Raspberry Pi 5 baseline |
 
-- proven on real hardware
-- documented today
-- the current reference integration
+## Selection Guidance
 
-## Additional path being added
-
-A **Jetson Orin Nano** path is being added as an additional companion-computer option.
-
-Why add it:
-
-- more compute headroom than Raspberry Pi 5
-- better fit for onboard perception workloads
-- stronger base for object detection and future inference workloads
-
-## Selection guidance
-
-Choose **Raspberry Pi 5** if you want:
-
-- the currently proven path
-- the simplest way to match existing real-hardware docs
-- the lowest-friction integration
-
-Choose **Jetson Orin Nano** if you want:
-
-- more onboard compute headroom
-- to prepare for heavier perception workloads
-- to develop toward future onboard AI use cases
-
-## Important framing
-
-DroneOS should support multiple companion-computer integrations.
-
-The goal is not to replace the Raspberry Pi path. The goal is to make the companion-computer layer more flexible.
+- **Choose Raspberry Pi 5** when you want the lightest weight, lowest power draw, direct Raspberry Pi Camera Module (`libcamera` / `camera_ros`) support, and full compatibility with the existing `docker/prod/` configuration. Pairing a Coral USB Accelerator offloads TFLite people/vehicle detection from the CPU.
+- **Choose Jetson Orin Nano** when your payload requires GPU-accelerated inference beyond single-camera TFLite detection and your airframe power and mass budgets accommodate a 7–15 W+ compute module and carrier board.

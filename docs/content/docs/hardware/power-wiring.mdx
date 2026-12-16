@@ -1,31 +1,34 @@
 ---
 title: "Power and Wiring"
-description: "Power-distribution and wiring considerations across the hardware stack."
+description: "Power distribution, 5 V companion regulation, 5-wire RTS/CTS UART harnesses, and Flight-safe wiring practices."
 order: 8
 ---
-# Power and Wiring
+Clean power separation and flow-controlled serial wiring prevent brownouts, dropped MAVLink log transfers, and inflight link resets on real hardware.
 
-Power and wiring are where otherwise-correct software integrations can still fail in practice.
+## Power Distribution Rules
 
-## Why this deserves its own page
+1. **Separate autopilot and companion 5 V rails:**
+   - Power the **Pixhawk 6C** from its dedicated Holybro PM02 power module (`POWER1`), keeping the flight controller's supply isolated from companion load transients.
+   - Power the **Raspberry Pi 5** from a dedicated **5.1 V / 5 A** synchronous buck regulator wired to the airframe's main battery distribution board (PDB) — **never** power a companion computer, Coral USB Edge TPU, or 4G/5G modem through Pixhawk `TELEM` 5 V pins.
+   - If using a **Jetson Orin Nano** carrier board, feed its wide-input DC jack (typically **9–20 V**, rated for **15–25 W** peak) from an appropriately fused PDB tap or regulated step-down converter.
+2. **Budget peripheral current peaks:**
+   - Coral USB Edge TPU (~2.5–3 W peak on USB 3.0) and LTE/5G USB modems (up to 2–3 A brief transmit bursts) can trigger Linux USB undervoltage resets if wires are thin or the 5 V BEC droops under load. Use short, heavy-gauge power leads (18–20 AWG) from the BEC to the companion board.
+3. **Common ground, isolated 5 V:**
+   - Connect `GND` between each Pixhawk `TELEM` port and its UART adapter/companion GPIO header, **leave the `TELEM` `+5V` pin disconnected** when the adapter is self-powered from the companion side, and verify 3.3 V UART logic levels.
+4. **Calibrate battery parameters for `battery_reserve`:**
+   - Set `BAT1_CAPACITY` (pack capacity in mAh) and `BAT_AVRG_CURRENT` (measured hover current in amps including companion + payload draw) in PX4 so the pre-flight `battery_reserve` check can budget `2 × RTL_LAND_DELAY` (`60 s`) of hover margin accurately.
 
-Companion computers, cameras, modems, and flight controllers all compete for:
+## Serial & USB Wiring Summary
 
-- available power budget
-- stable voltage delivery
-- clean wiring and connector layout
-- mechanical reliability in the airframe
+| Pixhawk 6C Port | Signals Wired | Companion Target | Notes |
+|---|---|---|---|
+| `TELEM2` (6-pin JST-GH) | `TX`, `RX`, `CTS`, `RTS`, `GND` (cross TX↔RX, RTS↔CTS) | `/dev/px4-dds` (`921600` baud) | `uXRCE-DDS` link for `micro_agent` |
+| `TELEM1` (6-pin JST-GH) | `TX`, `RX`, `CTS`, `RTS`, `GND` (cross TX↔RX, RTS↔CTS) | `/dev/px4-mavlink` (`921600` baud) | `MAVLink` Onboard link; RTS/CTS prevents dropped bytes during `.ulg` flight log downloads |
+| `TELEM3` (6-pin JST-GH) | `TX`, `RX`, `GND` (+ `+5V` if powering a SiK radio) | Ground telemetry radio (`57600` baud) | `TELEM3` lacks RTS/CTS on Pixhawk 6C, making it ideal for low-baud telemetry radios |
+| `USB-C` | Bench cable only | Unplugged before flight | `CBRK_USB_CHK = 0` refuses arming whenever USB is connected |
 
-## Documentation direction
+## Mechanical & Strain-Relief Practices
 
-This section should evolve to document:
-
-- companion-computer power requirements
-- modem and camera power implications
-- USB and serial wiring paths
-- enclosure and mounting constraints
-- practical integration notes learned from real-hardware builds
-
-## Practical rule
-
-As new Jetson and cellular integrations are added, power and wiring notes should be documented alongside them instead of being buried inside architecture docs.
+- Lock JST-GH housings fully and strain-relieve UART/USB cables to the X500 payload rails or frame standoffs so motor vibration cannot fret connector pins or unplug a USB-UART adapter mid-flight.
+- Match USB-UART adapters by hardware serial number (`sudo scripts/hw/write_udev_rules.sh --dds ... --mavlink ... --match serial`) so physical USB port swaps never transpose `/dev/px4-dds` and `/dev/px4-mavlink`.
+- Complete the cable-pull and 3× reboot checks in [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment) before mounting propellers.
