@@ -1,55 +1,39 @@
 ---
 title: "Roadmap"
 order: 1
-description: "DroneOS development roadmap and milestones."
+description: "Current state of DroneOS in PX4 v1.18.0 simulation, upcoming X500 flight validation, and unscheduled backlog."
 ---
-# Roadmap
+DroneOS tracks progress by what is built and verified rather than speculative calendar quarters. Below is what runs end-to-end today, the immediate validation gate before the first tagged release, and longer-term backlog items.
 
-## Q1 2026 ✅ — Autonomous AI Dispatch in Simulation
+## Completed in Stock PX4 `v1.18.0` Simulation
 
-- AI agent integration with priority-based fleet dispatch
-- Incident-to-flight pipeline in ~10 seconds
-- Web command center with real-time camera feeds and incident queue
-- Multi-drone coordination — two drones, simultaneous incidents
-- Natural language operator override interface
-- Top 5 finish at lablab.ai AI × Robotics Hackathon
+All core flight, fleet, plugin, perception, and BVLOS safety capabilities are built and verified against unmodified stock PX4 Autopilot `v1.18.0` in 1-drone and 3-drone Gazebo Harmonic simulation:
 
----
+- **Onboard C++ SDK (`drone_core`) & ROS 2 Humble:** high-level flight control (`takeoff_to`, `goto_location`, `orbit`, `hold`, `land`, `return_to_launch`, offboard position control, and mission upload/execution), PX4 external mode integration, and localhost-only Fast DDS isolation (`config/dds/fastdds_localhost.xml` + Micro XRCE-DDS `v2.4.2`).
+- **Fleet API:** single HTTP/WebSocket gateway (`:8090`) with role-based operator authentication (`admin`, `pilot`, `viewer`), per-drone single-pilot control locks, geofence and altitude-band enforcement, and append-only command auditing.
+- **6-Screen Command Center:** React + Vite web ground station (`Fleet`, `Plan`, `Preflight`, `Fly`, `Review`, `Settings`) with session-cookie auth, sandboxed plugin UI frames, and authenticated MJPEG camera proxying.
+- **Python SDK & `droneos` CLI:** unified client library (`from droneos import Drone, fleet`) and subcommand CLI (`droneos`) for scripted missions, operator workflows, and AI agents.
+- **5 Live Job Plugins:** `Patrol`, `Inspect`, `Search`, `Follow`, and `Dispatch`, plus live runtime plugin installation (`sdk/python` plugin harness).
+- **Coral Edge TPU & CPU Object Detection:** ROS 2 `object_detector` node supporting both Google Coral USB Edge TPU acceleration and CPU TFLite fallback for people and vehicle detection.
+- **BVLOS Safety Stack:**
+  - Onboard PX4 lost-link Return (`NAV_DLL_ACT = 2`, `COM_DLL_EXCEPT = 0`), battery Return/Land (`COM_LOW_BAT_ACT = 3`), and GPS-loss fallback
+  - Property polygon geofence with deterministic JARUS SORA 2.5 Annex A stopping-margin inset, cruise floor, and up to 32 backup rally pads (`geofence_loader`)
+  - Single-authority onboard cooperative ADS-B traffic detect-and-avoid (`traffic_bridge` + `drone_core`) using pressure-altitude and WGS84 HAE datums (never AMSL)
+  - Onboard camera landing-spot occupancy verification (`LZ_CHECK` via `drone_landing` + `lz_assessor`) during Return pauses
+  - Resilient companion 4 Hz flight telemetry recorder and MAVLink `.ulg` SHA-256 verifier (`flight_spooler`) with automatic link-drop backfill
+  - **13-check pre-flight readiness gate** (`config/bvlos_release.json`, 33 pinned PX4 parameters, HMAC-SHA256 launch receipts) and FAA-exportable CSV, JSON, and `.bundle.zip` evidence bundles
 
-## Q2 2026 — AI Dispatch on Real Hardware
+## Current Focus
 
-- Migrate companion computer from Raspberry Pi to NVIDIA Jetson
-- Deploy AI agent on Jetson companion computer
-- End-to-end autonomous dispatch on X500 + Pixhawk over Wi-Fi
-- Validate full AI dispatch loop over 4G on physical drone
+1. **Repository & Documentation Sync:** keep every setup script, Docker Compose file, CLI/SDK reference, and operational guide aligned with a clean fresh-clone simulation run on Ubuntu 22.04+.
+2. **Real Holybro X500 Bench & Flight Validation:** execute the bench qualification and flight test campaign on the reference Holybro X500 V2 airframe (Pixhawk 6C running stock PX4 `v1.18.0` + companion computer), including real-flight barometric noise characterization and end-to-end BVLOS safety drills.
+3. **First Tagged Release:** cut the initial versioned DroneOS release once both fresh-clone simulation and physical X500 flight validation pass end-to-end.
 
----
+## Future / Backlog (Unscheduled)
 
-## Q3 2026 — Platform Upgrade & Cloud Simulation
+These capabilities are intentionally deferred until after X500 validation and the first tagged release:
 
-- Migrate PX4 SITL simulation to Vultr GPU cloud
-- Live camera feed from onboard camera during autonomous flight
-- Basic object detection with Google Coral Edge TPU during flight
-
----
-
-## Q4 2026 — Obstacle Avoidance
-
-- Fine-tune object detection model for real use cases (people, vehicles, fire)
-- Obstacle avoidance sensor research and selection
-- Initial obstacle avoidance integration on real hardware
-
----
-
-## Q1 2027 — Open Framework
-
-- Modular plugin architecture with swappable components
-- ArduPilot support alongside PX4
-- Developer onboarding docs and quickstart guide
-
----
-
-## Q2 2027 — Core Rewrite
-
-- Rewrite core SDK in Rust for memory safety and performance
-- Maintain full API compatibility with existing drone_core interface
+- **Browser & Companion Vehicle Setup:** guided companion/browser setup workflows for serial links, firmware/parameter checks, and calibration status to reduce day-to-day dependency on QGroundControl.
+- **Automated Mission Capture & Inspection Reports:** scheduled waypoint still/video capture paired with structured customer-facing inspection deliverables.
+- **Multi-Drone Separation & Relief Coordination:** automated horizontal/vertical deconfliction across co-located fleet jobs and battery-relief handoffs on long missions.
+- **Vision Tracking & Precision Landing:** closed-loop visual target tracking and fiducial/pad-locked precision touchdown.
