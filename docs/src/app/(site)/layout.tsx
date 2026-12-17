@@ -6,7 +6,7 @@ export default function SiteLayout({ children }: { children: ReactNode }) {
   return (
     <>
       <Navbar />
-      <div className="flex min-h-screen flex-col pt-16">
+      <div className="flex min-h-screen flex-col">
         <main className="flex-grow">{children}</main>
         <Footer />
       </div>
