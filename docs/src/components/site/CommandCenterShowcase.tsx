@@ -25,7 +25,7 @@ const SCREENS: ScreenSpec[] = [
     videoSrc: "/videos/hero-flight.mp4",
     alt: "DroneOS Command Center Fly screen showing live simulated flight video with front camera feed, object detection, satellite map, and flight controls",
     summary:
-      "Watch the live map and onboard camera side by side, with object detection, safety alerts, and clear lost-link status. Only one operator or mission can control a drone at a time, and a hold-to-confirm Emergency Stop sits one click away.",
+      "Live map, onboard camera, single-pilot lock, and one-click Emergency Stop.",
     docHref: "/docs/web-interface/command-center",
     docLabel: "Explore flight controls",
   },
@@ -36,7 +36,7 @@ const SCREENS: ScreenSpec[] = [
     imageStem: "fleet-overview",
     alt: "DroneOS Command Center Fleet screen showing three drones on a live map, drone health inspector, and activity log",
     summary:
-      "See all connected drones on one live map with battery, GPS, link, and boundary status. Click any drone to check its health or read the activity log without interrupting a flight in progress.",
+      "Track every drone's battery, GPS, link, and boundary status on one map.",
     docHref: "/docs/web-interface/command-center",
     docLabel: "Command Center overview",
   },
@@ -47,7 +47,7 @@ const SCREENS: ScreenSpec[] = [
     imageStem: "plan-mission",
     alt: "DroneOS Command Center Plan screen configuring an autonomous Inspect mission inside a flight boundary",
     summary:
-      "Build Patrol, Inspect, Search, Follow, and Dispatch missions right on the map. DroneOS checks your route against your flight boundaries and altitude limits before takeoff.",
+      "Configure Patrol, Inspect, Search, Follow, and Dispatch missions directly on the map.",
     docHref: "/docs/architecture/plugins",
     docLabel: "How mission plugins work",
   },
@@ -58,7 +58,7 @@ const SCREENS: ScreenSpec[] = [
     imageStem: "preflight-checklist",
     alt: "DroneOS Command Center Preflight screen showing automated readiness checks for drone1",
     summary:
-      "Catch missing boundaries, low battery reserves, or bad settings before the props spin. Automated preflight checks verify the drone is ready before launch unlocks.",
+      "Automated readiness checks verify boundaries, battery, and health before takeoff.",
     docHref: "/docs/operations/preflight",
     docLabel: "Preflight checklist docs",
   },
@@ -69,7 +69,7 @@ const SCREENS: ScreenSpec[] = [
     imageStem: "settings-geofence",
     alt: "DroneOS Command Center Geofence screen editing a property flight boundary synced to three drones",
     summary:
-      "Draw your flying area, altitude ceiling, and backup landing spots once on the map. DroneOS calculates safe braking room inside the boundary and confirms the fence is loaded onboard each drone.",
+      "Draw flight boundaries, altitude limits, and rally pads synced onboard each drone.",
     docHref: "/docs/operations/bvlos-safety",
     docLabel: "Geofence and safety docs",
   },
@@ -80,7 +80,7 @@ const SCREENS: ScreenSpec[] = [
     imageStem: "flight-review",
     alt: "DroneOS Command Center Review screen replaying a recorded flight with a timeline of events and flight record export",
     summary:
-      "Replay the flight path alongside a timeline of commands, flight modes, and alerts. Export complete flight records and verification files in one click when you need to audit a mission.",
+      "Replay flight tracks and event timelines, and export audit-ready flight bundles.",
     docHref: "/docs/operations/bvlos-safety",
     docLabel: "Flight logs and exports",
   },
@@ -161,7 +161,7 @@ export default function CommandCenterShowcase() {
 
         <div className="lg:col-span-6">
           <p className="text-base leading-relaxed text-muted-foreground sm:text-lg">
-            PX4 flies a single drone, but real operations also need a web Command Center, preflight checks, onboard geofences, and recorded flight logs. DroneOS brings the entire mission layer together in one open-source stack you can test live in simulation.
+            Plan routes, run preflight checks, enforce geofences, and export flight logs from one browser app.
           </p>
         </div>
       </div>
