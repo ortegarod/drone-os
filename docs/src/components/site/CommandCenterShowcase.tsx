@@ -1,14 +1,16 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowRight } from "lucide-react";
+import { Pause, Play } from "lucide-react";
 
 interface ScreenSpec {
   id: string;
+  index: string;
   label: string;
   route: string;
   imageStem: string;
+  videoSrc?: string;
   alt: string;
   summary: string;
   docHref: string;
@@ -17,7 +19,21 @@ interface ScreenSpec {
 
 const SCREENS: ScreenSpec[] = [
   {
+    id: "fly",
+    index: "01",
+    label: "Fly",
+    route: "/fly/drone1",
+    imageStem: "fly-live",
+    videoSrc: "/videos/hero-flight.mp4",
+    alt: "Command Center Fly cockpit showing live Baylands flight video with front camera stream, object detection, satellite map, and manual controls",
+    summary:
+      "Pilot from a split map and onboard camera view with live object detection, safety alerts, and clear lost-link settings. A single-pilot control lock and 2-second hold Emergency Stop prevent conflicting commands.",
+    docHref: "/docs/web-interface/command-center",
+    docLabel: "Cockpit & flight controls",
+  },
+  {
     id: "fleet",
+    index: "02",
     label: "Fleet",
     route: "/fleet",
     imageStem: "fleet-overview",
@@ -28,18 +44,8 @@ const SCREENS: ScreenSpec[] = [
     docLabel: "Command Center overview",
   },
   {
-    id: "fly",
-    label: "Fly",
-    route: "/fly/:drone",
-    imageStem: "fly-live",
-    alt: "Command Center Fly cockpit showing live front camera stream, Baylands map, telemetry safety bar, and manual flight controls",
-    summary:
-      "Pilot from a split map and onboard camera view with live object detection, safety alerts, and clear lost-link settings. A single-pilot control lock and 2-second hold Emergency Stop prevent conflicting commands.",
-    docHref: "/docs/web-interface/command-center",
-    docLabel: "Cockpit & flight controls",
-  },
-  {
     id: "plan",
+    index: "03",
     label: "Plan",
     route: "/plan",
     imageStem: "plan-mission",
@@ -51,6 +57,7 @@ const SCREENS: ScreenSpec[] = [
   },
   {
     id: "preflight",
+    index: "04",
     label: "Preflight",
     route: "/plan/preflight",
     imageStem: "preflight-checklist",
@@ -62,6 +69,7 @@ const SCREENS: ScreenSpec[] = [
   },
   {
     id: "geofence",
+    index: "05",
     label: "Geofence",
     route: "/settings",
     imageStem: "settings-geofence",
@@ -73,6 +81,7 @@ const SCREENS: ScreenSpec[] = [
   },
   {
     id: "review",
+    index: "06",
     label: "Review",
     route: "/review",
     imageStem: "flight-review",
@@ -86,7 +95,46 @@ const SCREENS: ScreenSpec[] = [
 
 export default function CommandCenterShowcase() {
   const [activeIndex, setActiveIndex] = useState(0);
+  const [videoPaused, setVideoPaused] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
   const current = SCREENS[activeIndex];
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !current.videoSrc) return;
+
+    video.muted = true;
+    video.defaultMuted = true;
+
+    const prefersReducedMotion = window.matchMedia(
+      "(prefers-reduced-motion: reduce)"
+    ).matches;
+
+    if (prefersReducedMotion) {
+      video.pause();
+      setVideoPaused(true);
+      return;
+    }
+
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === "function") {
+      playPromise.catch(() => setVideoPaused(true));
+    }
+  }, [current.id, current.videoSrc]);
+
+  const toggleVideo = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.paused) {
+      video.play().then(
+        () => setVideoPaused(false),
+        () => setVideoPaused(true)
+      );
+    } else {
+      video.pause();
+      setVideoPaused(true);
+    }
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "ArrowRight") {
@@ -99,14 +147,17 @@ export default function CommandCenterShowcase() {
   };
 
   return (
-    <div>
-      <div className="flex flex-col gap-6 xl:flex-row xl:items-end xl:justify-between">
-        <div className="max-w-xl">
-          <h2 className="font-display text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
-            One browser from preflight to flight review
+    <div id="command-center" className="scroll-mt-24">
+      <div className="flex flex-col gap-8 lg:flex-row lg:items-end lg:justify-between">
+        <div className="max-w-2xl">
+          <div className="font-mono text-[11px] font-medium tracking-[0.2em] text-primary uppercase">
+            01 / Command Center
+          </div>
+          <h2 className="font-display mt-3 text-3xl font-bold tracking-[-0.03em] text-foreground sm:text-4xl lg:text-[2.75rem] lg:leading-[1.06]">
+            One cockpit from preflight to flight review
           </h2>
-          <p className="mt-3 text-base leading-relaxed text-muted-foreground sm:text-lg">
-            Watch your fleet on a live map, validate routes against site geofences, clear preflight checks, fly with onboard video, and export signed flight records.
+          <p className="mt-4 max-w-xl text-base leading-relaxed text-muted-foreground sm:text-lg">
+            Watch live aircraft over Baylands, check routes against stopping-margin geofences, clear 13 preflight gates, and export signed flight records from one browser app.
           </p>
         </div>
 
@@ -114,7 +165,7 @@ export default function CommandCenterShowcase() {
           role="tablist"
           aria-label="Command Center screens"
           onKeyDown={handleKeyDown}
-          className="inline-flex max-w-full shrink-0 gap-1 overflow-x-auto rounded-xl border border-border bg-card p-1 self-start xl:self-auto"
+          className="flex max-w-full shrink-0 items-center gap-1 overflow-x-auto border-b border-border pb-px lg:self-end"
         >
           {SCREENS.map((screen, idx) => {
             const isActive = idx === activeIndex;
@@ -128,13 +179,20 @@ export default function CommandCenterShowcase() {
                 aria-controls={`cc-panel-${screen.id}`}
                 tabIndex={isActive ? 0 : -1}
                 onClick={() => setActiveIndex(idx)}
-                className={`cursor-pointer whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors sm:px-3.5 sm:py-2 sm:text-sm ${
+                className={`relative cursor-pointer whitespace-nowrap px-3.5 py-2.5 font-mono text-xs font-medium tracking-wide transition-colors sm:px-4 ${
                   isActive
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                    ? "text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
                 }`}
               >
-                {screen.label}
+                <span className="mr-1.5 text-[10px] opacity-60">{screen.index}</span>
+                <span>{screen.label}</span>
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-x-0 -bottom-px h-0.5 bg-primary"
+                  />
+                )}
               </button>
             );
           })}
@@ -145,50 +203,107 @@ export default function CommandCenterShowcase() {
         role="tabpanel"
         id={`cc-panel-${current.id}`}
         aria-labelledby={`cc-tab-${current.id}`}
-        className="mt-8 overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--frame-shadow)]"
+        className="mt-8 overflow-hidden rounded-xl border border-border bg-[#05070a] text-white shadow-[var(--frame-shadow)]"
       >
-        <div className="flex items-center justify-between gap-4 border-b border-border bg-muted/40 px-4 py-2.5 sm:px-5">
-          <div className="flex items-center gap-2.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
-            <span className="font-mono text-xs font-medium text-foreground">
-              Command Center
+        <div className="flex items-center justify-between gap-4 border-b border-white/10 bg-[#080c12] px-4 py-3 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                current.videoSrc
+                  ? "bg-[#22d3ee] motion-safe:animate-pulse"
+                  : "bg-white/40"
+              }`}
+              aria-hidden="true"
+            />
+            <span className="font-mono text-xs font-medium text-white">
+              {current.videoSrc ? "Live Flight Recording" : "Command Center"}
             </span>
-            <span className="font-mono text-xs text-muted-foreground">
+            <span className="truncate font-mono text-xs text-slate-400">
               {current.route}
             </span>
           </div>
-          <span className="hidden font-mono text-xs text-muted-foreground sm:inline">
-            Gazebo Baylands · 3-drone SITL
-          </span>
+
+          <div className="flex shrink-0 items-center gap-3">
+            <span className="hidden font-mono text-[11px] tracking-wide text-slate-400 sm:inline">
+              {current.videoSrc ? "2x · Gazebo Baylands · 3-drone SITL" : "Gazebo Baylands · 3-drone SITL"}
+            </span>
+            {current.videoSrc && (
+              <button
+                type="button"
+                onClick={toggleVideo}
+                aria-label={videoPaused ? "Play Command Center flight video" : "Pause Command Center flight video"}
+                className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border border-white/20 bg-white/8 px-3 font-mono text-[11px] text-white/85 transition-colors hover:border-white/35 hover:bg-white/15 hover:text-white"
+              >
+                {videoPaused ? (
+                  <>
+                    <Play className="h-3 w-3" aria-hidden="true" />
+                    <span>Play</span>
+                  </>
+                ) : (
+                  <>
+                    <Pause className="h-3 w-3" aria-hidden="true" />
+                    <span>Pause</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
         </div>
 
-        <div className="bg-[#05070a]">
-          <picture key={current.imageStem}>
-            <source
-              srcSet={`/images/command-center/${current.imageStem}.webp`}
-              type="image/webp"
-            />
-            <img
-              src={`/images/command-center/${current.imageStem}.png`}
-              alt={current.alt}
-              width={1920}
-              height={1080}
-              className="block h-auto w-full"
-            />
-          </picture>
+        <div className="relative aspect-video bg-[#05070a]">
+          {current.videoSrc ? (
+            <video
+              key={current.id}
+              ref={videoRef}
+              autoPlay
+              muted
+              loop
+              playsInline
+              preload="auto"
+              poster={`/images/command-center/${current.imageStem}.webp`}
+              aria-label={current.alt}
+              onPlay={() => setVideoPaused(false)}
+              onPause={() => setVideoPaused(true)}
+              className="block h-full w-full object-cover"
+            >
+              <source src={current.videoSrc} type="video/mp4" />
+              <img
+                src={`/images/command-center/${current.imageStem}.png`}
+                alt={current.alt}
+                width={1920}
+                height={1080}
+                className="block h-auto w-full"
+              />
+            </video>
+          ) : (
+            <picture key={current.imageStem}>
+              <source
+                srcSet={`/images/command-center/${current.imageStem}.webp`}
+                type="image/webp"
+              />
+              <img
+                src={`/images/command-center/${current.imageStem}.png`}
+                alt={current.alt}
+                width={1920}
+                height={1080}
+                className="block h-full w-full object-cover"
+              />
+            </picture>
+          )}
         </div>
 
-        <div className="flex flex-col justify-between gap-4 border-t border-border bg-card px-5 py-4 sm:flex-row sm:items-center sm:px-6">
-          <p className="max-w-3xl text-sm leading-relaxed text-muted-foreground">
-            <strong className="font-semibold text-foreground">{current.label}:</strong>{" "}
-            {current.summary}
+        <div className="flex flex-col justify-between gap-4 border-t border-white/10 bg-[#080c12] px-5 py-4 sm:flex-row sm:items-center sm:px-6">
+          <p className="max-w-3xl text-sm leading-relaxed text-slate-300">
+            <strong className="font-display font-semibold text-white">
+              {current.index} {current.label}
+            </strong>{" "}
+            — {current.summary}
           </p>
           <Link
             href={current.docHref}
-            className="inline-flex shrink-0 items-center gap-1.5 text-sm font-medium text-primary no-underline hover:underline"
+            className="inline-flex shrink-0 items-center font-mono text-xs font-medium tracking-wide text-[#22d3ee] no-underline transition-colors hover:text-white"
           >
-            <span>{current.docLabel}</span>
-            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            {current.docLabel}
           </Link>
         </div>
       </div>

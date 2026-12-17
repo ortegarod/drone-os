@@ -83,7 +83,7 @@ export default function HeroVideo() {
           aria-label="DroneOS Command Center live flight over Baylands showing three autonomous drones, onboard camera feed, and geofence boundary"
           onPlay={() => setPaused(false)}
           onPause={() => setPaused(true)}
-          className="h-full w-full scale-[1.09] object-cover object-[58%_44%] brightness-[0.72] contrast-[1.08] saturate-[1.06]"
+          className="h-full w-full scale-[1.09] object-cover object-[58%_44%] brightness-[0.82] contrast-[1.06] saturate-[1.08]"
         >
           <source src="/videos/hero-flight.mp4" type="video/mp4" />
         </video>
@@ -94,13 +94,13 @@ export default function HeroVideo() {
           className="absolute inset-0 bg-[#05070a]/50 lg:bg-transparent"
         />
 
-        {/* Asymmetric cinema scrims: deep editorial dark on left/top/bottom and soft right feather */}
+        {/* Asymmetric cinema scrims: deep editorial dark on left/top/bottom, clearer live flight view on right */}
         <div
           aria-hidden="true"
           className="absolute inset-0"
           style={{
             background:
-              "linear-gradient(95deg, rgba(5,7,10,0.96) 0%, rgba(5,7,10,0.88) 32%, rgba(5,7,10,0.44) 56%, rgba(5,7,10,0.20) 82%, rgba(5,7,10,0.72) 100%)",
+              "linear-gradient(95deg, rgba(5,7,10,0.95) 0%, rgba(5,7,10,0.84) 30%, rgba(5,7,10,0.32) 54%, rgba(5,7,10,0.12) 84%, rgba(5,7,10,0.62) 100%)",
           }}
         />
         <div
@@ -184,9 +184,12 @@ export default function HeroVideo() {
           </div>
 
           <div className="flex shrink-0 items-center justify-between gap-3 border-t border-white/10 pt-3 lg:border-t-0 lg:pt-0">
-            <span className="font-mono text-[11px] tracking-wide text-slate-400 lg:hidden">
-              Live Baylands Flight
-            </span>
+            <a
+              href="#command-center"
+              className="font-mono text-[11px] tracking-wide text-slate-300 no-underline transition-colors hover:text-white"
+            >
+              Watch full flight
+            </a>
             <button
               type="button"
               onClick={togglePlayback}

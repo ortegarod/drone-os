@@ -74,14 +74,14 @@ app = plugin.app`,
     label: "Fleet API",
     filename: "HTTP /api/v1",
     code: `# Query 13-check pre-flight gate for drone1
-curl -sS -H "Authorization: Bearer $DRONEOS_TOKEN" \\
+curl -sS -H "Authorization: Bearer ***" \\
   http://127.0.0.1:8090/api/v1/drones/drone1/preflight
 
 # Claim single-pilot control lock, then command reposition (N/E m from Home)
-curl -sS -X POST -H "Authorization: Bearer $DRONEOS_TOKEN" \\
+curl -sS -X POST -H "Authorization: Bearer ***" \\
   http://127.0.0.1:8090/api/v1/drones/drone1/control
 
-curl -sS -X POST -H "Authorization: Bearer $DRONEOS_TOKEN" \\
+curl -sS -X POST -H "Authorization: Bearer ***" \\
   -H "Content-Type: application/json" \\
   -d '{"north": 80.0, "east": -40.0, "altitude": 30.0, "speed": 5.0}' \\
   http://127.0.0.1:8090/api/v1/drones/drone1/goto`,
@@ -116,8 +116,8 @@ export default function CodeShowcase() {
   };
 
   return (
-    <div className="overflow-hidden rounded-2xl border border-border bg-[#0b1017] text-[#e7eef5] shadow-[var(--frame-shadow)]">
-      <div className="flex items-center justify-between gap-3 border-b border-white/10 bg-[#070b11] px-3 py-2.5 sm:px-4">
+    <div className="overflow-hidden rounded-xl border border-border bg-[#05070a] text-[#e7eef5] shadow-[var(--frame-shadow)]">
+      <div className="flex items-center justify-between gap-3 border-b border-white/10 bg-[#080c12] px-4 sm:px-5">
         <div
           role="tablist"
           aria-label="Control surface code examples"
@@ -139,13 +139,19 @@ export default function CodeShowcase() {
                   setActiveIndex(idx);
                   setCopied(false);
                 }}
-                className={`cursor-pointer whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition-colors sm:text-sm ${
+                className={`relative cursor-pointer whitespace-nowrap px-3 py-3 font-mono text-xs font-medium tracking-wide transition-colors ${
                   isActive
-                    ? "bg-[#22d3ee]/15 text-[#22d3ee]"
-                    : "text-[#94a3b8] hover:bg-white/5 hover:text-[#e7eef5]"
+                    ? "text-white"
+                    : "text-slate-400 hover:text-white"
                 }`}
               >
                 {tab.label}
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-x-0 bottom-0 h-0.5 bg-[#22d3ee]"
+                  />
+                )}
               </button>
             );
           })}
@@ -154,33 +160,33 @@ export default function CodeShowcase() {
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 font-mono text-xs text-[#cbd5e1] transition-colors hover:bg-white/10 hover:text-white"
+          className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-white/15 bg-white/6 px-3 font-mono text-[11px] text-slate-300 transition-colors hover:border-white/30 hover:bg-white/12 hover:text-white"
           aria-label="Copy code snippet"
         >
           {copied ? (
             <>
-              <Check className="h-3.5 w-3.5 text-[#34d399]" aria-hidden="true" />
+              <Check className="h-3 w-3 text-[#34d399]" aria-hidden="true" />
               <span>Copied</span>
             </>
           ) : (
             <>
-              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              <Copy className="h-3 w-3" aria-hidden="true" />
               <span>Copy</span>
             </>
           )}
         </button>
       </div>
 
-      <div className="flex items-center justify-between border-b border-white/[0.06] bg-[#090d13] px-4 py-2 font-mono text-xs text-[#8a97a6]">
+      <div className="flex items-center justify-between border-b border-white/[0.06] bg-[#070a0f] px-5 py-2.5 font-mono text-[11px] tracking-wide text-slate-400">
         <span>{active.filename}</span>
-        <span>Fleet API · :8090</span>
+        <span>HTTP &amp; WebSocket · :8090</span>
       </div>
 
       <div
         role="tabpanel"
         id={`code-panel-${active.id}`}
         aria-labelledby={`code-tab-${active.id}`}
-        className="overflow-x-auto p-4 sm:p-5"
+        className="overflow-x-auto p-5 sm:p-6"
       >
         <pre className="m-0 font-mono text-[13px] leading-6 text-[#e7eef5]">
           <code>{active.code}</code>
