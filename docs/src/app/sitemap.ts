@@ -5,7 +5,7 @@ export const dynamic = 'force-static';
 
 export default function sitemap(): MetadataRoute.Sitemap {
   const docsPages = source.getPages().map((page) => ({
-    url: `https://docs.droneos.dev${page.url}`,
+    url: `https://droneos.dev${page.url}`,
     changeFrequency: 'weekly' as const,
     priority: 0.8,
   }));
