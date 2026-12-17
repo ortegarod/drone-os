@@ -15,11 +15,11 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: {
-    default: "DroneOS — Autonomous Drone Fleets on Stock PX4 & ROS 2",
+    default: "DroneOS: Autonomous Drone Fleets on Stock PX4 and ROS 2",
     template: "%s | DroneOS",
   },
   description:
-    "Open-source autonomy, 6-screen Command Center, Fleet API, Python SDK & CLI, live job plugins, and onboard BVLOS safety for stock PX4 and ROS 2.",
+    "Fly autonomous PX4 fleets without building the ground stack from scratch. Open-source Command Center, Fleet API, Python SDK, job plugins, and onboard BVLOS safety.",
   metadataBase: new URL("https://droneos.dev"),
   alternates: {
     canonical: "https://droneos.dev",
@@ -32,9 +32,9 @@ export const metadata: Metadata = {
     apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
   },
   openGraph: {
-    title: "DroneOS — Autonomous Drone Fleets on Stock PX4 & ROS 2",
+    title: "DroneOS: Autonomous Drone Fleets on Stock PX4 and ROS 2",
     description:
-      "6-screen Command Center, Fleet API, Python SDK & CLI, live job plugins, and onboard BVLOS safety on stock PX4 v1.18.0 and ROS 2.",
+      "Fly autonomous PX4 fleets without building the ground stack from scratch. Open-source Command Center, Fleet API, Python SDK, and onboard BVLOS safety on stock PX4 v1.18.0.",
     url: "https://droneos.dev",
     siteName: "DroneOS",
     type: "website",
@@ -49,9 +49,9 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "DroneOS — Autonomous Drone Fleets on Stock PX4 & ROS 2",
+    title: "DroneOS: Autonomous Drone Fleets on Stock PX4 and ROS 2",
     description:
-      "6-screen Command Center, Fleet API, Python SDK & CLI, live job plugins, and onboard BVLOS safety on stock PX4 v1.18.0 and ROS 2.",
+      "Fly autonomous PX4 fleets without building the ground stack from scratch. Open-source Command Center, Fleet API, Python SDK, and onboard BVLOS safety on stock PX4 v1.18.0.",
     images: ["/og-image.png"],
   },
   keywords: [
