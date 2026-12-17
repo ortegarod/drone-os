@@ -5,6 +5,12 @@ description: "Running and commanding a 3-drone PX4 v1.18.0 simulation or multi-a
 ---
 DroneOS supports multi-drone fleets through per-drone ROS 2 namespaces (`/drone1/*`, `/drone2/*`, `/drone3/*`), distinct PX4 uXRCE-DDS namespaces and MAVLink system IDs, and centralized multi-drone coordination in the Fleet API and Command Center.
 
+<Figure
+  src="/images/command-center/fleet-overview.png"
+  alt="Command Center Fleet view showing three live drones in Gazebo Baylands: drone1 flying at 28 m in LOITER under admin control, and drone2 and drone3 landed and READY inside the yellow dashed flight-area boundary."
+  caption="Three simulated Holybro X500 aircraft in Gazebo Baylands: drone1 hovering at 28 m above Home in LOITER while drone2 and drone3 stand by on spaced Home pads inside the shared geofence."
+/>
+
 ## 3-Drone Simulation (`config/sim/`)
 
 DroneOS includes a scripted 3-drone Gazebo Harmonic + stock PX4 `v1.18.0` simulation stack under `config/sim/` (default world: `baylands`, model: `x500_mono_cam_hd`, instances `0..2`).
@@ -41,11 +47,9 @@ config/sim/scripts/sim_up.sh
 
 ### Home Pad Spacing (`>= 76 m` for `LZ_CHECK`)
 
-Never spawn multi-drone PX4 instances 1 m apart. During an autonomous Return, the onboard `LZ_CHECK` landing-spot verifier flies each drone to a standoff up to `28 m` from its pad (`RTL_DESCEND_ALT` `25 m` + `3 m` pause band at a 45° camera pitch) along the approach bearing or any of 8 compass points. Including `COM_POS_FS_EPH` (`5 m`) position error on each drone plus a `10 m` separation buffer requires Home pads at least **`76 m` apart**:
-
-```text
-2 × (28 m standoff + 5 m EPH) + 10 m clearance = 76 m minimum pad spacing
-```
+<Callout type="warn" title="Never Spawn Multi-Drone Instances 1 Meter Apart">
+  During an autonomous Return, the onboard `LZ_CHECK` landing-spot verifier flies each drone to a standoff up to `28 m` from its pad (`RTL_DESCEND_ALT` `25 m` + `3 m` pause band at a 45° camera pitch) along the approach bearing or any of 8 compass points. Including `COM_POS_FS_EPH` (`5 m`) position error on each drone plus a `10 m` clearance buffer requires Home pads at least **`76 m` apart**: `2 × (28 m + 5 m) + 10 m = 76 m`.
+</Callout>
 
 `config/sim/worlds/baylands.env` and custom worlds created via `config/sim/worlds/set_world_origin.py` (for example `POSE_2=50,-62,0,0,0,0` and `POSE_3=-62,-48,0,0,0,0`) satisfy this spacing, and `config/sim/scripts/test_pad_spacing.py` validates every world definition in CI.
 
@@ -61,7 +65,7 @@ docker compose -p dev \
   up -d --build micro_agent drone_core drone_core2 drone_core3 rosbridge sim_camera frontend
 ```
 
-To enable autonomous patrol, onboard `LZ_CHECK`, and object detection across all three drones, include `docker/dev/docker-compose.patrol.yml`, `docker/dev/docker-compose.landing.yml`, and `docker/dev/docker-compose.object_detector.yml` (see [`config/sim/README.md`](https://github.com/ortegarod/drone-os/blob/main/config/sim/README.md)).
+To enable autonomous patrol, onboard `LZ_CHECK`, and object detection across all three drones, include `docker/dev/docker-compose.patrol.yml`, `docker/dev/docker-compose.landing.yml`, and `docker/dev/docker-compose.object_detector.yml` (see [`config/sim/README.md`](https://github.com/ortegarod/drone-os/blob/main/config/sim/README.md) and [ROS 2 Communication](/docs/architecture/ros2-communication)).
 
 When stopping the simulation containers, use `docker compose -p dev stop` (followed by `config/sim/scripts/sim_down.sh`) so `patrol`, `landing`, and `drone_core` unregister cleanly from PX4 before `micro_agent` exits.
 

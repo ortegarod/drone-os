@@ -1,49 +1,77 @@
 ---
 title: "Coordinate Frames"
 order: 4
-description: "NED coordinate system used in DroneOS."
+description: "PX4 Local NED, Gazebo ENU, PX4 Home-relative coordinates, and WGS84 HAE vs ISA Pressure Altitude datums."
 ---
-DroneOS uses the NED (North-East-Down) coordinate frame, which is the PX4 standard.
+DroneOS bridges low-level autopilot states, simulated worlds, operator commands, and cooperative air-traffic feeds. Keeping horizontal frames and vertical altitude datums explicit prevents sign inversions and multi-ten-meter altitude errors.
 
-## NED Frame
+<Figure
+  src="/images/diagrams/coordinate-frames.svg"
+  alt="Vector diagram comparing PX4 Local NED (+X North, +Y East, +Z Down) with Gazebo Harmonic World ENU (+X East, +Y North, +Z Up), PX4 Home-relative SDK coordinates, and Global WGS84 Ellipsoid HAE vs ISA 1013.25 hPa Pressure Altitude datums."
+  caption="Left: PX4 Local NED (+Z Down) vs Gazebo ENU (+Z Up) and PX4 Home-relative client coordinates. Right: ISA 1013.25 hPa Pressure Altitude and WGS84 HAE datums used for ADS-B Detect-and-Avoid (never AMSL)."
+/>
 
-drone_core's `local_x/y/z` and `set_position` use PX4's local frame:
+## Local Tangent Frames: PX4 NED vs Gazebo ENU
 
-- **x** = meters north of the EKF origin (positive = north)
-- **y** = meters east of the EKF origin (positive = east)
-- **z** = meters down from the EKF origin (**negative = up**)
-- **EKF origin** = where PX4's estimator first got a GPS fix, usually where the drone was powered on
+### PX4 & `drone_core`: Local NED (`+N, +E, +D`)
 
-## PX4 Home
+`drone_core`'s low-level `local_x`, `local_y`, `local_z` fields and `/<drone>/set_position` service use PX4's local **North-East-Down (NED)** tangent frame:
 
-PX4 Home is where the drone armed or took off. PX4's RTL, `GF_MAX_HOR_DIST` / `GF_MAX_VER_DIST` and relative altitudes all use it. drone_core publishes it as `home_lat/lon/alt_amsl` and `home_x/y/z` (Home in the local frame), plus `height_above_home = home_z - local_z`. Home and the EKF origin are the same point in SITL, but not after the drone is carried after power-on or re-armed somewhere else.
+- **`x` (`+North`)** — meters north of the EKF2 origin
+- **`y` (`+East`)** — meters east of the EKF2 origin
+- **`z` (`+Down`)** — meters down from the EKF2 origin (**negative `z` = higher altitude**)
+- **EKF2 origin** — where PX4's estimator first acquired a 3D GNSS fix (typically where the aircraft powered on)
 
-The fleet API, the SDK and the plugins work from PX4 Home:
+<Callout type="warn" title="NED Z-Axis Sign Convention">
+  In raw `drone_core` local NED (`set_position` and `local_z`), the Z-axis points **downward**: `local_z = -50.0` means **50 meters above** the EKF origin. By contrast, all Fleet API, Python SDK (`droneos`), CLI, and Command Center `altitude` values are **positive meters upward above PX4 Home**.
+</Callout>
 
-- `position.north/east` = `local_x - home_x`, `local_y - home_y`
-- `position.altitude` = height above Home
-- command arguments `north`/`east` are meters from Home, and `altitude` is meters above Home
+### Gazebo Harmonic: World ENU (`+E, +N, +U`)
 
-All of these are `null` while Home is unknown, and home-relative commands are refused. None of these heights is AGL: there is no terrain estimate.
+Gazebo Harmonic SDF worlds (`config/sim/worlds/sdf/*.sdf`) define model poses (`POSE_1..3`) and target coordinates in **East-North-Up (ENU)** around the world's `<spherical_coordinates>` origin:
 
-## Key Implications
+- **`+X` = East**, **`+Y` = North**, **`+Z` = Up**
+- PX4's `gz_bridge` (`GZBridge.cpp`) automatically transforms Gazebo ENU pose, velocity, IMU, and magnetometer vectors into PX4's internal NED / FRD frames.
 
-- To fly **50 meters above Home** with `set_position`: `set_position(home_x, home_y, home_z - 50)`
-- To fly **80 m north and 40 m east of Home at 50 m**: `set_position(home_x + 80, home_y + 40, home_z - 50)`
-- `height_above_home = 50` means the drone is 50 m above Home
+## PX4 Home vs EKF Origin
 
-## Common Gotcha
+**PX4 Home** is the 3D point where the aircraft armed or took off. PX4's `AUTO_RTL`, `GF_MAX_HOR_DIST`, and `GF_MAX_VER_DIST` all reference PX4 Home. `drone_core` publishes Home both globally (`home_lat`, `home_lon`, `home_alt_amsl`) and in local NED (`home_x`, `home_y`, `home_z`), along with `height_above_home = home_z - local_z`.
 
-The z-axis is inverted from what you might expect. **Negative z = higher altitude.** This trips up everyone the first time. Double-check your signs.
+In SITL, Home and the EKF origin usually coincide; on hardware, they diverge whenever a disarmed drone is carried to a pad after power-on or re-armed at a rally pad.
 
-## In get_state Output
+The **Fleet API, Python SDK, `droneos` CLI, and Job Plugins** always operate relative to **PX4 Home**:
+
+| Layer | North / East | Vertical Coordinate | Example (80 m N, 40 m E, 50 m up) |
+|---|---|---|---|
+| `drone_core` (`set_position`) | `home_x + N`, `home_y + E` | `home_z - alt` (`+Down` NED) | `set_position(home_x + 80, home_y + 40, home_z - 50)` |
+| Fleet API / `droneos` SDK / CLI | `north`, `east` (m from Home) | `altitude` (`+Up` above Home) | `d.goto(80, 40, altitude=50)` |
+
+While PX4 Home is unknown (`home_valid == false`), `position` fields are `null` and Home-relative motion commands are refused. **Height above Home is never terrain-following AGL** — DroneOS carries no digital elevation model onboard.
+
+### Example `get_state` Snapshot
 
 ```json
 {
-  "local_x": 80.2,      // 80 m north of the EKF origin
-  "local_y": -40.1,     // 40 m west of the EKF origin
-  "local_z": -50.3,     // 50.3 m above the EKF origin
-  "home_x": 0.0, "home_y": 0.0, "home_z": -0.3,
+  "local_x": 80.2,
+  "local_y": -40.1,
+  "local_z": -50.3,
+  "home_x": 0.0,
+  "home_y": 0.0,
+  "home_z": -0.3,
   "height_above_home": 50.0
 }
 ```
+
+## Global & Barometric Altitude Datums (Why ADS-B Never Uses AMSL)
+
+Aircraft transponders broadcast ADS-B altitude in two physical datums:
+1. **Standard Pressure Altitude (`alt_baro`)** — barometric altitude referenced to the International Standard Atmosphere (`1013.25 hPa`), which shifts vertically with local atmospheric pressure (`QNH`).
+2. **WGS84 Ellipsoid Height (`alt_geom`, HAE)** — geometric height above the mathematical WGS84 ellipsoid, which differs from Mean Sea Level (`AMSL`, the `EGM96` geoid reported in `DroneState.altitude`) by up to tens of meters (`~30 m` in Northern California, up to `±100 m` globally).
+
+Comparing `DroneState.altitude` (`AMSL`) against either `alt_baro` or `alt_geom` introduces dangerous weather or geoid bias into vertical conflict detection. Instead, `traffic_bridge` and `fleet_api` evaluate vertical separation strictly like-for-like in priority order:
+
+1. **`DATUM_PRESSURE` (`+15 m` vertical margin):** compares intruder `alt_pressure_m` (`alt_baro`) against the drone's own standard pressure altitude computed directly from PX4's raw static pressure (`MAVLink SCALED_PRESSURE.press_abs` via the ISA barometric formula). Because PX4 `v1.18.0` enables `SENS_BAR_AUTOCAL = 1` by default — shifting calibrated barometric altitude on the ground to match GNSS height — DroneOS deliberately reads raw `SCALED_PRESSURE.press_abs` rather than `ALTITUDE.altitude_monotonic`.
+2. **`DATUM_HAE` (`+30 m` vertical margin):** compares intruder `alt_hae_m` (`alt_geom`) against the drone's GNSS ellipsoid height (`VehicleGlobalPosition.alt_ellipsoid` / `DroneState.altitude_ellipsoid`).
+3. **`DATUM_UNKNOWN` (fail-closed co-altitude):** if neither common datum is fresh and valid on both aircraft, `traffic_bridge` treats the target as co-altitude (`rel_alt_m = NaN`). **AMSL is never used.**
+
+See [BVLOS Safety — Detect and avoid](/docs/operations/bvlos-safety#detect-and-avoid) for the full well-clear volume and onboard manoeuvre rules.

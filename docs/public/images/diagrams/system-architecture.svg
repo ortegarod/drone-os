@@ -1,0 +1,241 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 680" width="1280" height="680" role="img" aria-labelledby="sys-arch-title sys-arch-desc">
+  <title id="sys-arch-title">DroneOS End-to-End System Architecture</title>
+  <desc id="sys-arch-desc">Architectural diagram showing Operator and App Clients connecting through the Fleet API gateway on port 8090 over rosbridge port 9090 to onboard ROS 2 Humble services, Micro XRCE-DDS v2.4.2, and stock PX4 Autopilot v1.18.0.</desc>
+  <defs>
+    <style>
+      .title { font: 700 16px 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #e7eef5; letter-spacing: 0.04em; }
+      .zone { font: 700 11px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94a3b8; letter-spacing: 0.08em; }
+      .card-h { font: 600 13px 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #e7eef5; }
+      .card-sub { font: 400 11px 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #94a3b8; }
+      .mono { font: 500 11px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #22d3ee; }
+      .mono-sm { font: 500 10px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #cbd5e1; }
+      .mono-safe { font: 600 10.5px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #34d399; }
+      .mono-warn { font: 600 10.5px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #fbbf24; }
+    </style>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#22d3ee"/>
+    </marker>
+    <marker id="arr-safe" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#34d399"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#fbbf24"/>
+    </marker>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.8" fill="#1e293b"/>
+    </pattern>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1280" height="680" rx="16" fill="#0b1017"/>
+  <rect width="1280" height="680" rx="16" fill="url(#grid)" opacity="0.75"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="678.5" rx="15.25" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header Bar -->
+  <rect x="20" y="18" width="1240" height="44" rx="10" fill="#111824" stroke="#1e293b"/>
+  <circle cx="42" cy="40" r="5" fill="#22d3ee"/>
+  <text x="56" y="45" class="title">DRONEOS SYSTEM ARCHITECTURE</text>
+
+  <!-- Legend -->
+  <circle cx="776" cy="40" r="4.5" fill="#22d3ee"/>
+  <text x="787" y="44" class="card-sub">Command &amp; Telemetry</text>
+  <circle cx="936" cy="40" r="4.5" fill="#34d399"/>
+  <text x="947" y="44" class="card-sub">BVLOS Safety Layer</text>
+  <circle cx="1088" cy="40" r="4.5" fill="#fbbf24"/>
+  <text x="1099" y="44" class="card-sub">Security / Link Boundary</text>
+
+  <!-- ZONE 1: GROUND / CLOUD SIDE -->
+  <rect x="20" y="76" width="532" height="584" rx="12" fill="#0d141f" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="38" y="100" class="zone">GROUND / CLOUD SIDE (NO ROS 2 OR DDS ON CLIENTS)</text>
+
+  <!-- Column 1: Clients -->
+  <rect x="38" y="118" width="214" height="84" rx="9" fill="#111824" stroke="#22d3ee" stroke-opacity="0.55" stroke-width="1.4"/>
+  <text x="52" y="141" class="card-h">Command Center</text>
+  <text x="188" y="141" class="mono">:3000</text>
+  <text x="52" y="162" class="card-sub">6-Screen React + Vite Web UI</text>
+  <text x="52" y="180" class="mono-sm">HttpOnly Session Cookie Proxy</text>
+
+  <rect x="38" y="216" width="214" height="78" rx="9" fill="#111824" stroke="#263449" stroke-width="1.4"/>
+  <text x="52" y="239" class="card-h">Python SDK &amp; CLI</text>
+  <text x="52" y="259" class="mono-sm">from droneos import Drone</text>
+  <text x="52" y="277" class="card-sub">droneos CLI (Stdlib HTTP only)</text>
+
+  <rect x="38" y="308" width="214" height="84" rx="9" fill="#111824" stroke="#263449" stroke-width="1.4"/>
+  <text x="52" y="331" class="card-h">5 Job Plugins</text>
+  <text x="52" y="351" class="card-sub">Patrol · Inspect · Search</text>
+  <text x="52" y="369" class="card-sub">Follow · Dispatch</text>
+  <text x="164" y="369" class="mono-sm">:8091-94</text>
+
+  <rect x="38" y="406" width="214" height="78" rx="9" fill="#111824" stroke="#263449" stroke-width="1.4"/>
+  <text x="52" y="429" class="card-h">AI Agents</text>
+  <text x="52" y="449" class="mono-sm">dispatch/bridge.py (:8082)</text>
+  <text x="52" y="467" class="card-sub">Viewer read + audited CLI calls</text>
+
+  <!-- Client -> Fleet API Connectors -->
+  <path d="M 252 160 L 276 160 L 276 260 L 298 260" fill="none" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+  <path d="M 252 255 L 298 255" fill="none" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+  <path d="M 252 350 L 276 350 L 276 310 L 298 310" fill="none" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+  <path d="M 252 445 L 282 445 L 282 345 L 298 345" fill="none" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+
+  <!-- Column 2: Fleet API :8090 -->
+  <rect x="300" y="118" width="234" height="366" rx="10" fill="#0d222d" stroke="#22d3ee" stroke-width="2"/>
+  <text x="318" y="144" class="card-h">Fleet API Gateway</text>
+  <rect x="468" y="128" width="52" height="22" rx="5" fill="#083344" stroke="#22d3ee" stroke-width="1"/>
+  <text x="476" y="143" class="mono">:8090</text>
+  <text x="318" y="164" class="card-sub">FastAPI HTTP + 3 WebSockets</text>
+
+  <rect x="316" y="178" width="202" height="50" rx="6" fill="#111824" stroke="#1e293b"/>
+  <text x="328" y="197" class="mono-sm">Auth &amp; Operator RBAC</text>
+  <text x="328" y="215" class="card-sub">admin · pilot · viewer tokens</text>
+
+  <rect x="316" y="236" width="202" height="50" rx="6" fill="#111824" stroke="#1e293b"/>
+  <text x="328" y="255" class="mono-sm">Single-Pilot Control Lock</text>
+  <text x="328" y="273" class="card-sub">1 controller &amp; 1 job per drone</text>
+
+  <rect x="316" y="294" width="202" height="54" rx="6" fill="#0b2620" stroke="#34d399" stroke-opacity="0.7"/>
+  <text x="328" y="313" class="mono-safe">Geofence &amp; 13-Check Gate</text>
+  <text x="328" y="332" class="card-sub">SORA 2.5 inset · HMAC receipt</text>
+
+  <rect x="316" y="356" width="202" height="54" rx="6" fill="#0b2620" stroke="#34d399" stroke-opacity="0.7"/>
+  <text x="328" y="375" class="mono-safe">Flight &amp; Audit Recorder</text>
+  <text x="328" y="394" class="card-sub">4 Hz JSONL · FAA .bundle.zip</text>
+
+  <rect x="316" y="418" width="202" height="50" rx="6" fill="#111824" stroke="#1e293b"/>
+  <text x="328" y="437" class="mono-sm">ADS-B Ingest &amp; Sightings</text>
+  <text x="328" y="455" class="card-sub">adsb.lol / local readsb feed</text>
+
+  <!-- Camera Proxy Bottom Left -->
+  <rect x="38" y="532" width="214" height="106" rx="9" fill="#111824" stroke="#263449" stroke-width="1.4"/>
+  <text x="52" y="556" class="card-h">Browser Video &amp; Photos</text>
+  <text x="52" y="577" class="mono-sm">GET :3000/camera/stream</text>
+  <text x="52" y="597" class="card-sub">Session-gated MJPEG preview</text>
+  <text x="52" y="615" class="card-sub">&amp; sandboxed plugin snapshots</text>
+
+  <rect x="300" y="532" width="234" height="106" rx="9" fill="#111824" stroke="#22d3ee" stroke-opacity="0.55" stroke-width="1.4"/>
+  <text x="318" y="556" class="card-h">camera_proxy</text>
+  <text x="468" y="556" class="mono">:8080</text>
+  <text x="318" y="578" class="card-sub">Relays authenticated video</text>
+  <text x="318" y="596" class="card-sub">requests over VPN/loopback</text>
+  <text x="318" y="614" class="mono-sm">No direct browser → drone port</text>
+
+  <line x1="300" y1="585" x2="254" y2="585" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+
+  <!-- VPN / LOOPBACK BOUNDARY -->
+  <line x1="590" y1="78" x2="590" y2="658" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="6 6"/>
+  <rect x="559" y="388" width="62" height="114" rx="6" fill="#29200b" stroke="#fbbf24" stroke-width="1.2"/>
+  <text x="590" y="445" text-anchor="middle" transform="rotate(-90 590 445)" class="mono-warn">PRIVATE VPN / LO</text>
+
+  <!-- Cross-boundary Links -->
+  <line x1="534" y1="274" x2="644" y2="274" stroke="#22d3ee" stroke-width="2.2" marker-end="url(#arr-cyan)" marker-start="url(#arr-cyan)"/>
+  <rect x="548" y="242" width="84" height="22" rx="5" fill="#0b1017" stroke="#22d3ee" stroke-width="1"/>
+  <text x="590" y="257" text-anchor="middle" class="mono-sm">WS :9090</text>
+
+  <line x1="644" y1="585" x2="536" y2="585" stroke="#22d3ee" stroke-width="2" marker-end="url(#arr-cyan)"/>
+  <rect x="546" y="553" width="88" height="22" rx="5" fill="#0b1017" stroke="#22d3ee" stroke-width="1"/>
+  <text x="590" y="568" text-anchor="middle" class="mono-sm">HTTP :8080</text>
+
+  <!-- ZONE 2: ONBOARD / SIMULATION SIDE -->
+  <rect x="628" y="76" width="632" height="584" rx="12" fill="#0d141f" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="646" y="100" class="zone">DRONE COMPANION / SITL HOST (FAST DDS 127.0.0.1 LOOPBACK ONLY)</text>
+
+  <!-- Column 3: Bridges -->
+  <rect x="646" y="196" width="144" height="156" rx="9" fill="#111824" stroke="#22d3ee" stroke-width="1.6"/>
+  <text x="660" y="224" class="card-h">rosbridge</text>
+  <text x="660" y="244" class="mono">:9090</text>
+  <text x="660" y="268" class="card-sub">WebSocket to</text>
+  <text x="660" y="285" class="card-sub">ROS 2 Humble</text>
+  <text x="660" y="302" class="card-sub">services &amp;</text>
+  <text x="660" y="319" class="card-sub">telemetry</text>
+
+  <rect x="646" y="532" width="144" height="106" rx="9" fill="#111824" stroke="#263449" stroke-width="1.4"/>
+  <text x="660" y="556" class="card-h">web_video</text>
+  <text x="660" y="575" class="mono">:8080</text>
+  <text x="660" y="596" class="card-sub">MJPEG encoder</text>
+  <text x="660" y="614" class="mono-sm">/&lt;drone&gt;/camera</text>
+
+  <!-- Bus Spine between rosbridge and ROS 2 nodes -->
+  <line x1="790" y1="274" x2="812" y2="274" stroke="#22d3ee" stroke-width="2"/>
+  <line x1="812" y1="150" x2="812" y2="564" stroke="#22d3ee" stroke-width="2"/>
+  <line x1="812" y1="150" x2="830" y2="150" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#arr-cyan)"/>
+  <line x1="812" y1="224" x2="830" y2="224" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#arr-cyan)"/>
+  <line x1="812" y1="296" x2="830" y2="296" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr-safe)"/>
+  <line x1="812" y1="368" x2="830" y2="368" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr-safe)"/>
+  <line x1="812" y1="436" x2="830" y2="436" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr-safe)"/>
+  <line x1="812" y1="500" x2="830" y2="500" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr-safe)"/>
+  <line x1="812" y1="564" x2="830" y2="564" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#arr-cyan)"/>
+
+  <!-- Column 4: Onboard ROS 2 Humble Nodes -->
+  <rect x="832" y="116" width="212" height="66" rx="8" fill="#0d222d" stroke="#22d3ee" stroke-width="1.6"/>
+  <text x="846" y="140" class="card-h">drone_core (C++)</text>
+  <text x="846" y="159" class="card-sub">19 ROS 2 services · DAA executor</text>
+
+  <rect x="832" y="194" width="212" height="60" rx="8" fill="#111824" stroke="#22d3ee" stroke-opacity="0.6" stroke-width="1.4"/>
+  <text x="846" y="217" class="card-h">drone_patrol</text>
+  <text x="846" y="236" class="card-sub">PX4 PATROL mode · DAA_PATROL</text>
+
+  <rect x="832" y="266" width="212" height="60" rx="8" fill="#0b2620" stroke="#34d399" stroke-width="1.4"/>
+  <text x="846" y="289" class="card-h">drone_landing</text>
+  <text x="846" y="308" class="mono-safe">LZ_CHECK pad standoff &amp; divert</text>
+
+  <rect x="832" y="338" width="212" height="58" rx="8" fill="#0b2620" stroke="#34d399" stroke-width="1.4"/>
+  <text x="846" y="360" class="card-h">geofence_loader</text>
+  <text x="846" y="379" class="mono-safe">Fence, rally &amp; Home sync</text>
+
+  <rect x="832" y="408" width="212" height="56" rx="8" fill="#0b2620" stroke="#34d399" stroke-width="1.4"/>
+  <text x="846" y="430" class="card-h">flight_spooler</text>
+  <text x="846" y="448" class="mono-safe">4 Hz spool · MAVLink ULog hash</text>
+
+  <rect x="832" y="476" width="212" height="56" rx="8" fill="#0b2620" stroke="#34d399" stroke-width="1.4"/>
+  <text x="846" y="498" class="card-h">traffic_bridge</text>
+  <text x="846" y="516" class="mono-safe">ADS-B well-clear (Pressure/HAE)</text>
+
+  <rect x="832" y="544" width="212" height="94" rx="8" fill="#111824" stroke="#263449" stroke-width="1.4"/>
+  <text x="846" y="567" class="card-h">object_detector</text>
+  <text x="846" y="586" class="card-sub">+ lz_assessor &amp; camera_service</text>
+  <text x="846" y="605" class="mono-sm">Coral Edge TPU / CPU TFLite</text>
+  <text x="846" y="623" class="card-sub">People &amp; vehicle pad check</text>
+
+  <!-- Camera -> web_video link -->
+  <line x1="832" y1="595" x2="792" y2="595" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#arr-cyan)"/>
+
+  <!-- Connectors ROS 2 -> Autopilot Bridges -->
+  <path d="M 1044 150 L 1062 150 L 1062 184 L 1076 184" fill="none" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+  <path d="M 1044 224 L 1062 224 L 1062 196 L 1076 196" fill="none" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+  <path d="M 1044 296 L 1066 296 L 1066 210 L 1076 210" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr-safe)"/>
+
+  <path d="M 1044 368 L 1062 368 L 1062 324 L 1076 324" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr-safe)"/>
+  <path d="M 1044 436 L 1062 436 L 1062 338 L 1076 338" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr-safe)"/>
+  <path d="M 1044 500 L 1068 500 L 1068 352 L 1076 352" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr-safe)"/>
+
+  <!-- Column 5: Micro XRCE-DDS, MAVLink Router & PX4 -->
+  <rect x="1078" y="124" width="164" height="122" rx="9" fill="#111824" stroke="#22d3ee" stroke-width="1.6"/>
+  <text x="1092" y="148" class="card-h">Micro XRCE-DDS</text>
+  <text x="1092" y="167" class="mono">Agent v2.4.2</text>
+  <text x="1092" y="189" class="card-sub">SITL: UDP :8888</text>
+  <text x="1092" y="207" class="card-sub">HW: TELEM2 921600</text>
+  <text x="1092" y="226" class="mono-sm">/fmu/in &amp; /fmu/out</text>
+
+  <rect x="1078" y="268" width="164" height="118" rx="9" fill="#0b2620" stroke="#34d399" stroke-width="1.6"/>
+  <text x="1092" y="292" class="card-h">mavlink_router</text>
+  <text x="1092" y="311" class="mono-safe">MAVLink Onboard</text>
+  <text x="1092" y="332" class="card-sub">HW: TELEM1 RTS/CTS</text>
+  <text x="1092" y="350" class="card-sub">Fence · Rally · ULog</text>
+  <text x="1092" y="368" class="card-sub">SCALED_PRESSURE</text>
+
+  <!-- Vertical links down into Stock PX4 -->
+  <line x1="1130" y1="246" x2="1130" y2="418" stroke="#22d3ee" stroke-width="2" marker-end="url(#arr-cyan)"/>
+  <line x1="1190" y1="386" x2="1190" y2="418" stroke="#34d399" stroke-width="2" marker-end="url(#arr-safe)"/>
+
+  <!-- Stock PX4 v1.18.0 -->
+  <rect x="1078" y="420" width="164" height="218" rx="10" fill="#0d222d" stroke="#22d3ee" stroke-width="2.2"/>
+  <rect x="1083" y="425" width="154" height="208" rx="7" fill="none" stroke="#34d399" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="1094" y="450" class="card-h">Stock PX4</text>
+  <text x="1094" y="470" class="mono">Autopilot v1.18.0</text>
+  <text x="1094" y="494" class="mono-safe">Zero Firmware Patches</text>
+  <text x="1094" y="516" class="card-sub">· EKF2 &amp; Rate Loops</text>
+  <text x="1094" y="535" class="card-sub">· Lost-Link AUTO_RTL</text>
+  <text x="1094" y="554" class="card-sub">· GF_ACTION=3 Fence</text>
+  <text x="1094" y="573" class="card-sub">· Battery Failsafes</text>
+  <text x="1094" y="592" class="card-sub">· External Modes</text>
+  <text x="1094" y="616" class="mono-sm">UXRCE_DDS_PTCFG=1</text>
+</svg>

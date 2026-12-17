@@ -5,7 +5,15 @@ description: "Clone DroneOS, launch stock PX4 v1.18.0 SITL, fly with the droneos
 ---
 This guide takes you from a fresh clone on **Ubuntu 22.04+** to flying a simulated drone with the `droneos` CLI and opening the **Command Center** on a single machine — no physical drone hardware required.
 
-## 1. Prerequisites & Clone
+<Callout type="warn" title="PX4 v1.18.0 Startup Order & Localhost DDS">
+  Always start `micro_agent` **before** launching stock PX4 `v1.18.0` SITL, and always pass `PX4_PARAM_UXRCE_DDS_PTCFG=1` to PX4:
+  - **Startup order:** Before its first DDS session connects, stock PX4 `v1.18.0` has an upstream `SendTopicsSubs::reset()` bug in POSIX SITL that calls `px4_close(0)` if no agent is listening on UDP `8888`.
+  - **`PX4_PARAM_UXRCE_DDS_PTCFG=1`:** Configures PX4's `uxrce_dds_client` for localhost-only `127.0.0.1` Fast DDS discovery so it matches `config/dds/fastdds_localhost.xml` loaded by the DroneOS containers.
+</Callout>
+
+<Steps>
+<Step>
+### Prerequisites & Clone
 
 Install Docker (with Compose v2) and `python3-venv`, clone stock PX4 `v1.18.0` and DroneOS, run PX4's Ubuntu dependency script, and create the local DroneOS config and state directories **before** starting Docker so bind-mounted host folders are owned by your user rather than `root`:
 
@@ -22,8 +30,10 @@ mkdir -p ~/.config/droneos ~/.local/state/droneos
 ```
 
 *(If `ubuntu.sh` updated your user groups, log out and back in once before building PX4.)*
+</Step>
 
-## 2. Start DroneOS First
+<Step>
+### Start DroneOS First
 
 Start the DroneOS containers **before** launching PX4 SITL:
 
@@ -32,13 +42,15 @@ cd drone-os
 docker compose -f docker/dev/docker-compose.dev.yml up -d --build micro_agent drone_core rosbridge frontend
 ```
 
-Why DroneOS starts first:
-- **`micro_agent`** must listen on UDP `8888` before stock PX4 `v1.18.0` SITL starts (before its first DDS session, stock PX4 `v1.18.0` has an upstream `px4_close(0)` reset bug in POSIX SITL if no agent is listening).
+What each container prepares:
+- **`micro_agent`** begins listening on UDP `8888` ready for PX4's initial DDS session.
 - **`drone_core`** compiles `px4_msgs`, `drone_interfaces`, and `drone_core` on first run (~3–5 min), then launches the `drone1` control node.
-- **`rosbridge`** automatically waits for `drone_core`'s workspace build to finish before opening WebSocket port `9090`.
+- **`rosbridge`** waits automatically for `drone_core`'s workspace build to finish before opening WebSocket port `9090`.
 - **`frontend`** builds `web_interface/frontend/dist` if missing and serves the Command Center at `http://localhost:3000`.
+</Step>
 
-## 3. Verify `drone_core`
+<Step>
+### Verify `drone_core`
 
 Watch the initial workspace build and service registration:
 
@@ -47,10 +59,12 @@ docker logs -f drone_core_node
 ```
 
 Wait until you see `/drone1/arm`, `/drone1/takeoff_to`, `/drone1/goto_location`, `/drone1/set_position`, etc. registered, then press `Ctrl+C` to exit log follow.
+</Step>
 
-## 4. Start PX4 SITL
+<Step>
+### Start PX4 SITL
 
-In a second terminal, build and start stock PX4 `v1.18.0` with Gazebo Harmonic (`PX4_PARAM_UXRCE_DDS_PTCFG=1` configures PX4's `uxrce_dds_client` for localhost-only `127.0.0.1` Fast DDS discovery, matching `config/dds/fastdds_localhost.xml`):
+In a second terminal, build and start stock PX4 `v1.18.0` with Gazebo Harmonic:
 
 ```bash
 cd ~/PX4-Autopilot-1.18
@@ -58,8 +72,10 @@ PX4_PARAM_UXRCE_DDS_PTCFG=1 HEADLESS=1 make px4_sitl gz_x500
 ```
 
 Wait for `Ready for takeoff!` in the PX4 terminal.
+</Step>
 
-## 5. Start Fleet API, Fly & Open Command Center
+<Step>
+### Start Fleet API, Fly & Open Command Center
 
 Back in your `drone-os` terminal, generate an operator key, install the Fleet API and Python SDK/CLI inside `fleet_api/.venv` (avoiding PEP 668 `externally-managed-environment` errors on Ubuntu 24.04), start `fleet_api` on `:8090`, and fly:
 
@@ -86,14 +102,24 @@ cd ..
 ```
 
 Open **`http://localhost:3000`** in your browser and paste the printed operator key (`$KEY`) to log into the **Command Center** (`Fleet`, `Plan`, `Preflight`, `Fly`, `Review`, and `Settings`). Recorded flights are saved under `~/.local/state/droneos/flights` and visible in `Review` or via `fleet_api/.venv/bin/droneos flights`.
+</Step>
 
-## 6. Cleanup
+<Step>
+### Cleanup
 
 Stop `fleet_api` (`kill %1`), bring down the Docker services, and press `Ctrl+C` in the PX4 terminal:
 
 ```bash
 docker compose -f docker/dev/docker-compose.dev.yml down
 ```
+</Step>
+</Steps>
+
+<Figure
+  src="/images/command-center/fly-live.png"
+  alt="Command Center Fly cockpit showing live telemetry, active lost-link failsafe summary, downward camera view, flight controls, and 2-second hold Emergency Stop button during a Baylands simulation flight."
+  caption="A live simulation session in the Command Center Fly cockpit (http://localhost:3000): real-time altitude/speed/battery/fence telemetry bar, manual Hold/Return/Land controls, 2-second hold Emergency Stop, and live camera preview."
+/>
 
 ## Full 3-Drone BVLOS Simulation
 
@@ -101,8 +127,25 @@ The minimal quick start above runs a single drone without onboard plugin modes o
 
 ## Next Steps
 
-- [Python SDK (`droneos`)](/docs/sdk-reference/drone-control) — script flights in Python
-- [`droneos` CLI](/docs/sdk-reference/droneos-cli) — full subcommand reference
-- [Command Center](/docs/web-interface/command-center) — 6-screen operator web UI
-- [System Overview](/docs/architecture/system-overview) — how the stack connects
-- [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment) — deploy on a companion computer and Pixhawk
+<Cards>
+  <Card
+    title="Python SDK (droneos)"
+    href="/docs/sdk-reference/drone-control"
+    description="Script autonomous takeoffs, waypoints, orbits, and jobs in Python with zero ROS 2 client dependencies."
+  />
+  <Card
+    title="droneos CLI"
+    href="/docs/sdk-reference/droneos-cli"
+    description="Complete subcommand reference for flight control, pilot locks, operator RBAC, and plugin management."
+  />
+  <Card
+    title="Command Center"
+    href="/docs/web-interface/command-center"
+    description="Explore every panel, safety indicator, and workflow across all 6 web ground station screens."
+  />
+  <Card
+    title="Quick Start (Pixhawk)"
+    href="/docs/getting-started/pixhawk_drone_deployment"
+    description="Wire a Pixhawk 6C to a Raspberry Pi 5 companion computer and run the 12-point bench checklist."
+  />
+</Cards>

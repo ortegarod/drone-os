@@ -1,0 +1,232 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 680" width="1280" height="680" role="img" aria-labelledby="ros2-topo-title ros2-topo-desc">
+  <title id="ros2-topo-title">DroneOS Multi-Drone ROS 2 and Localhost DDS Topology</title>
+  <desc id="ros2-topo-desc">Diagram showing multi-drone ROS 2 namespaces (/drone1, /drone2, /drone3), localhost Fast DDS profile (fastdds_localhost.xml), per-drone MAVLink UDP hub (mavhub), companion services, and the single rosbridge gateway.</desc>
+  <defs>
+    <style>
+      .title { font: 700 16px 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #e7eef5; letter-spacing: 0.04em; }
+      .zone { font: 700 11px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94a3b8; letter-spacing: 0.07em; }
+      .card-h { font: 600 13px 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #e7eef5; }
+      .card-sub { font: 400 11px 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #94a3b8; }
+      .mono { font: 600 11px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #22d3ee; }
+      .mono-sm { font: 500 10px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #cbd5e1; }
+      .mono-safe { font: 600 10.5px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #34d399; }
+      .mono-warn { font: 600 10.5px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #fbbf24; }
+    </style>
+    <marker id="r-cyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#22d3ee"/>
+    </marker>
+    <marker id="r-safe" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#34d399"/>
+    </marker>
+    <marker id="r-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#fbbf24"/>
+    </marker>
+    <pattern id="r-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.8" fill="#1e293b"/>
+    </pattern>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1280" height="680" rx="16" fill="#0b1017"/>
+  <rect width="1280" height="680" rx="16" fill="url(#r-grid)" opacity="0.75"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="678.5" rx="15.25" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="20" y="18" width="1240" height="44" rx="10" fill="#111824" stroke="#1e293b"/>
+  <circle cx="42" cy="40" r="5" fill="#22d3ee"/>
+  <text x="56" y="45" class="title">MULTI-DRONE ROS 2 TOPOLOGY &amp; LOCALHOST DDS ISOLATION</text>
+  <rect x="884" y="27" width="360" height="26" rx="6" fill="#0b2620" stroke="#34d399" stroke-width="1"/>
+  <text x="1064" y="44" text-anchor="middle" class="mono-safe">fastdds_localhost.xml · UDPv4 127.0.0.1 · SHM OFF</text>
+
+  <!-- LEFT: GROUND / REMOTE -->
+  <rect x="20" y="76" width="220" height="584" rx="12" fill="#0d141f" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="36" y="100" class="zone">GROUND / CLOUD</text>
+
+  <rect x="36" y="128" width="188" height="174" rx="9" fill="#0d222d" stroke="#22d3ee" stroke-width="1.8"/>
+  <text x="50" y="154" class="card-h">Fleet API</text>
+  <text x="166" y="154" class="mono">:8090</text>
+  <text x="50" y="176" class="card-sub">Single ROS client for</text>
+  <text x="50" y="194" class="card-sub">the entire fleet:</text>
+  <text x="50" y="218" class="mono-sm">· /drone1..3/get_state</text>
+  <text x="50" y="236" class="mono-sm">· /drone1..3/capabilities</text>
+  <text x="50" y="254" class="mono-sm">· 19 flight services/drone</text>
+  <text x="50" y="272" class="mono-sm">· Geofence &amp; traffic feeds</text>
+
+  <rect x="36" y="330" width="188" height="148" rx="9" fill="#111824" stroke="#263449" stroke-width="1.4"/>
+  <text x="50" y="356" class="card-h">Command Center</text>
+  <text x="50" y="376" class="mono">:3000</text>
+  <text x="50" y="398" class="card-sub">camera_proxy forwards</text>
+  <text x="50" y="416" class="card-sub">authenticated MJPEG</text>
+  <text x="50" y="438" class="mono-sm">/drone1..3/camera</text>
+  <text x="50" y="456" class="card-sub">&amp; plugin snapshots</text>
+
+  <rect x="36" y="502" width="188" height="138" rx="9" fill="#29200b" stroke="#fbbf24" stroke-opacity="0.7" stroke-width="1.3"/>
+  <text x="50" y="526" class="mono-warn">WHY SHM IS DISABLED</text>
+  <text x="50" y="547" class="card-sub">Fast DDS /dev/shm files</text>
+  <text x="50" y="564" class="card-sub">use uid 0644 permissions,</text>
+  <text x="50" y="581" class="card-sub">blocking root containers</text>
+  <text x="50" y="598" class="card-sub">from host systemd units.</text>
+  <text x="50" y="618" class="mono-sm">Unset ROS_LOCALHOST_ONLY</text>
+
+  <!-- WAN / VPN Firewall Boundary -->
+  <line x1="268" y1="78" x2="268" y2="658" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="6 6"/>
+  <rect x="247" y="254" width="42" height="90" rx="5" fill="#29200b" stroke="#fbbf24" stroke-width="1"/>
+  <text x="268" y="299" text-anchor="middle" transform="rotate(-90 268 299)" class="mono-warn">VPN ONLY</text>
+
+  <line x1="224" y1="205" x2="312" y2="205" stroke="#22d3ee" stroke-width="2.2" marker-end="url(#r-cyan)" marker-start="url(#r-cyan)"/>
+  <text x="268" y="196" text-anchor="middle" class="mono-sm">WS :9090</text>
+
+  <line x1="312" y1="400" x2="226" y2="400" stroke="#22d3ee" stroke-width="2" marker-end="url(#r-cyan)"/>
+  <text x="262" y="391" text-anchor="middle" class="mono-sm" font-size="9.5">HTTP :8080</text>
+
+  <!-- RIGHT: LOOPBACK HOST -->
+  <rect x="296" y="76" width="964" height="584" rx="12" fill="#0d141f" stroke="#22d3ee" stroke-opacity="0.45" stroke-width="1.5"/>
+  <text x="314" y="100" class="zone">HOST LOOPBACK DOMAIN (127.0.0.1 ONLY · RMW_FASTRTPS_CPP · ROS_DOMAIN_ID=0 · 0 WAN RTPS PACKETS)</text>
+
+  <!-- Shared Gateways Column -->
+  <rect x="314" y="128" width="166" height="154" rx="9" fill="#111824" stroke="#22d3ee" stroke-width="1.6"/>
+  <text x="328" y="153" class="card-h">rosbridge_server</text>
+  <text x="328" y="173" class="mono">Single Gateway :9090</text>
+  <text x="328" y="196" class="card-sub">Multiplexes all three</text>
+  <text x="328" y="213" class="card-sub">namespaces (/drone1,</text>
+  <text x="328" y="230" class="card-sub">/drone2, /drone3) over</text>
+  <text x="328" y="247" class="card-sub">one WebSocket</text>
+
+  <rect x="314" y="316" width="166" height="148" rx="9" fill="#111824" stroke="#263449" stroke-width="1.4"/>
+  <text x="328" y="341" class="card-h">web_video_server</text>
+  <text x="328" y="361" class="mono">Camera HTTP :8080</text>
+  <text x="328" y="383" class="card-sub">ros_gz_bridge remaps</text>
+  <text x="328" y="400" class="card-sub">Gazebo HD sensors to</text>
+  <text x="328" y="420" class="mono-sm">/drone1..3/camera</text>
+  <text x="328" y="440" class="card-sub">(1280×960 @ 45° pitch)</text>
+
+  <rect x="314" y="496" width="166" height="144" rx="9" fill="#0d222d" stroke="#22d3ee" stroke-width="1.6"/>
+  <text x="328" y="521" class="card-h">micro_agent</text>
+  <text x="328" y="541" class="mono">uXRCE-DDS v2.4.2</text>
+  <text x="328" y="563" class="card-sub">Listens on UDP :8888</text>
+  <text x="328" y="580" class="card-sub">before PX4 SITL starts</text>
+  <text x="328" y="601" class="mono-safe">UXRCE_DDS_PTCFG=1</text>
+  <text x="328" y="620" class="card-sub">Bridges 3 PX4 clients</text>
+
+  <!-- Vertical Fast DDS 127.0.0.1 Bus -->
+  <rect x="498" y="128" width="22" height="512" rx="6" fill="#083344" stroke="#22d3ee" stroke-width="1.4"/>
+  <text x="509" y="384" text-anchor="middle" transform="rotate(-90 509 384)" class="mono">FAST DDS LOOPBACK BUS (127.0.0.1)</text>
+
+  <line x1="480" y1="205" x2="498" y2="205" stroke="#22d3ee" stroke-width="2"/>
+  <line x1="480" y1="390" x2="498" y2="390" stroke="#22d3ee" stroke-width="2"/>
+  <line x1="480" y1="568" x2="498" y2="568" stroke="#22d3ee" stroke-width="2"/>
+
+  <!-- LANE 1: /drone1 -->
+  <rect x="538" y="120" width="704" height="164" rx="10" fill="#111824" stroke="#22d3ee" stroke-opacity="0.7" stroke-width="1.5"/>
+  <rect x="552" y="130" width="388" height="24" rx="5" fill="#083344"/>
+  <text x="562" y="146" class="mono">/drone1/*   ·   PX4 Inst 0   ·   MAV_SYS_ID=1   ·   DDS /fmu/</text>
+  <text x="956" y="146" class="mono-safe">Home Pad Spacing &gt;= 76 m</text>
+  <line x1="520" y1="202" x2="538" y2="202" stroke="#22d3ee" stroke-width="2" marker-end="url(#r-cyan)"/>
+
+  <rect x="552" y="162" width="206" height="110" rx="7" fill="#0b1017" stroke="#263449"/>
+  <text x="564" y="182" class="card-h">Containerized Nodes</text>
+  <text x="564" y="201" class="mono-sm">· drone_core (19 services)</text>
+  <text x="564" y="218" class="mono-sm">· drone_patrol (PATROL)</text>
+  <text x="564" y="235" class="mono-sm">· drone_landing (LZ_CHECK)</text>
+  <text x="564" y="252" class="mono-sm">· object_detector + assessor</text>
+
+  <rect x="772" y="162" width="210" height="110" rx="7" fill="#0b2620" stroke="#34d399" stroke-opacity="0.75"/>
+  <text x="784" y="182" class="card-h">Companion Services</text>
+  <text x="784" y="201" class="mono-safe">· geofence_loader (Fence/Rally)</text>
+  <text x="784" y="218" class="mono-safe">· flight_spooler (4 Hz + ULog)</text>
+  <text x="784" y="235" class="mono-safe">· traffic_bridge (ADS-B DAA)</text>
+  <text x="784" y="252" class="mono-safe">· home_publisher (HOME_POS)</text>
+
+  <rect x="1000" y="162" width="110" height="110" rx="7" fill="#29200b" stroke="#fbbf24" stroke-opacity="0.8"/>
+  <text x="1012" y="185" class="card-h">mavhub #1</text>
+  <text x="1012" y="205" class="mono-warn">UDP Fan-out</text>
+  <text x="1012" y="226" class="card-sub">SITL: mavhub</text>
+  <text x="1012" y="244" class="card-sub">HW: TELEM1</text>
+  <text x="1012" y="261" class="mono-sm">921600 RTS</text>
+
+  <rect x="1126" y="162" width="102" height="110" rx="7" fill="#0d222d" stroke="#22d3ee" stroke-width="1.5"/>
+  <text x="1138" y="186" class="card-h">PX4 #0</text>
+  <text x="1138" y="206" class="mono">v1.18.0</text>
+  <text x="1138" y="228" class="mono-sm">/fmu/in/*</text>
+  <text x="1138" y="245" class="mono-sm">/fmu/out/*</text>
+  <text x="1138" y="262" class="card-sub">SYS_ID = 1</text>
+
+  <line x1="982" y1="217" x2="998" y2="217" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#r-amber)"/>
+  <line x1="1110" y1="217" x2="1124" y2="217" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#r-amber)"/>
+
+  <!-- LANE 2: /drone2 -->
+  <rect x="538" y="300" width="704" height="164" rx="10" fill="#111824" stroke="#22d3ee" stroke-opacity="0.55" stroke-width="1.5"/>
+  <rect x="552" y="310" width="424" height="24" rx="5" fill="#083344"/>
+  <text x="562" y="326" class="mono">/drone2/*   ·   PX4 Inst 1   ·   MAV_SYS_ID=2   ·   DDS /px4_1/fmu/</text>
+  <text x="992" y="326" class="card-sub">Baylands: 62 m S, 50 m E of drone1</text>
+  <line x1="520" y1="382" x2="538" y2="382" stroke="#22d3ee" stroke-width="2" marker-end="url(#r-cyan)"/>
+
+  <rect x="552" y="342" width="206" height="110" rx="7" fill="#0b1017" stroke="#263449"/>
+  <text x="564" y="362" class="card-h">Containerized Nodes</text>
+  <text x="564" y="381" class="mono-sm">· drone_core2 (drone2)</text>
+  <text x="564" y="398" class="mono-sm">· drone_patrol2 (PATROL)</text>
+  <text x="564" y="415" class="mono-sm">· drone_landing2 (LZ_CHECK)</text>
+  <text x="564" y="432" class="mono-sm">· object_detector2 (CPU)</text>
+
+  <rect x="772" y="342" width="210" height="110" rx="7" fill="#0b2620" stroke="#34d399" stroke-opacity="0.75"/>
+  <text x="784" y="362" class="card-h">Companion Services #2</text>
+  <text x="784" y="381" class="mono-safe">· geofence_loader (@2)</text>
+  <text x="784" y="398" class="mono-safe">· flight_spooler (@2)</text>
+  <text x="784" y="415" class="mono-safe">· traffic_bridge (@2)</text>
+  <text x="784" y="432" class="mono-safe">· home_publisher (@2)</text>
+
+  <rect x="1000" y="342" width="110" height="110" rx="7" fill="#29200b" stroke="#fbbf24" stroke-opacity="0.8"/>
+  <text x="1012" y="365" class="card-h">mavhub #2</text>
+  <text x="1012" y="385" class="mono-warn">UDP Fan-out</text>
+  <text x="1012" y="406" class="card-sub">Isolated UDP</text>
+  <text x="1012" y="424" class="card-sub">ports per</text>
+  <text x="1012" y="441" class="card-sub">PX4 instance</text>
+
+  <rect x="1126" y="342" width="102" height="110" rx="7" fill="#0d222d" stroke="#22d3ee" stroke-width="1.5"/>
+  <text x="1138" y="366" class="card-h">PX4 #1</text>
+  <text x="1138" y="386" class="mono">v1.18.0</text>
+  <text x="1138" y="408" class="mono-sm">/px4_1/fmu/</text>
+  <text x="1138" y="425" class="card-sub">in &amp; out</text>
+  <text x="1138" y="442" class="card-sub">SYS_ID = 2</text>
+
+  <line x1="982" y1="397" x2="998" y2="397" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#r-amber)"/>
+  <line x1="1110" y1="397" x2="1124" y2="397" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#r-amber)"/>
+
+  <!-- LANE 3: /drone3 -->
+  <rect x="538" y="480" width="704" height="164" rx="10" fill="#111824" stroke="#22d3ee" stroke-opacity="0.55" stroke-width="1.5"/>
+  <rect x="552" y="490" width="424" height="24" rx="5" fill="#083344"/>
+  <text x="562" y="506" class="mono">/drone3/*   ·   PX4 Inst 2   ·   MAV_SYS_ID=3   ·   DDS /px4_2/fmu/</text>
+  <text x="992" y="506" class="card-sub">Baylands: 48 m S, 62 m W of drone1</text>
+  <line x1="520" y1="562" x2="538" y2="562" stroke="#22d3ee" stroke-width="2" marker-end="url(#r-cyan)"/>
+
+  <rect x="552" y="522" width="206" height="110" rx="7" fill="#0b1017" stroke="#263449"/>
+  <text x="564" y="542" class="card-h">Containerized Nodes</text>
+  <text x="564" y="561" class="mono-sm">· drone_core3 (drone3)</text>
+  <text x="564" y="578" class="mono-sm">· drone_patrol3 (PATROL)</text>
+  <text x="564" y="595" class="mono-sm">· drone_landing3 (LZ_CHECK)</text>
+  <text x="564" y="612" class="mono-sm">· object_detector3 (CPU)</text>
+
+  <rect x="772" y="522" width="210" height="110" rx="7" fill="#0b2620" stroke="#34d399" stroke-opacity="0.75"/>
+  <text x="784" y="542" class="card-h">Companion Services #3</text>
+  <text x="784" y="561" class="mono-safe">· geofence_loader (@3)</text>
+  <text x="784" y="578" class="mono-safe">· flight_spooler (@3)</text>
+  <text x="784" y="595" class="mono-safe">· traffic_bridge (@3)</text>
+  <text x="784" y="612" class="mono-safe">· home_publisher (@3)</text>
+
+  <rect x="1000" y="522" width="110" height="110" rx="7" fill="#29200b" stroke="#fbbf24" stroke-opacity="0.8"/>
+  <text x="1012" y="545" class="card-h">mavhub #3</text>
+  <text x="1012" y="565" class="mono-warn">UDP Fan-out</text>
+  <text x="1012" y="586" class="card-sub">Zero port</text>
+  <text x="1012" y="604" class="card-sub">contention</text>
+  <text x="1012" y="621" class="card-sub">across fleet</text>
+
+  <rect x="1126" y="522" width="102" height="110" rx="7" fill="#0d222d" stroke="#22d3ee" stroke-width="1.5"/>
+  <text x="1138" y="546" class="card-h">PX4 #2</text>
+  <text x="1138" y="566" class="mono">v1.18.0</text>
+  <text x="1138" y="588" class="mono-sm">/px4_2/fmu/</text>
+  <text x="1138" y="605" class="card-sub">in &amp; out</text>
+  <text x="1138" y="622" class="card-sub">SYS_ID = 3</text>
+
+  <line x1="982" y1="577" x2="998" y2="577" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#r-amber)"/>
+  <line x1="1110" y1="577" x2="1124" y2="577" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#r-amber)"/>
+</svg>

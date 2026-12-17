@@ -1,40 +1,66 @@
 ---
 title: "ROS 2 Communication"
 order: 5
-description: "Localhost-only DDS onboard and rosbridge/HTTP over VPN."
+description: "Multi-drone namespaces, localhost-only Fast DDS isolation, per-drone MAVLink fan-out, and rosbridge/HTTP gateways."
 ---
-DroneOS uses ROS 2 Humble (`rmw_fastrtps_cpp`) and the eProsima Micro XRCE-DDS Agent on each companion computer (and on the simulation host), keeping all DDS discovery and traffic strictly local to that host.
+DroneOS uses **ROS 2 Humble** (`rmw_fastrtps_cpp`) and the **eProsima Micro XRCE-DDS Agent `v2.4.2`** on each companion computer (and on the simulation host), keeping all DDS discovery and traffic strictly local to `127.0.0.1` on that host.
 
-## Localhost-Only DDS
+<Figure
+  src="/images/diagrams/ros2-topology.svg"
+  alt="Multi-drone ROS 2 topology diagram showing Fleet API and Command Center connecting across a VPN boundary to rosbridge_server :9090 and web_video_server :8080, connected via the 127.0.0.1 Fast DDS loopback bus to /drone1, /drone2, and /drone3 lanes, mavhub instances, and stock PX4 v1.18.0."
+  caption="Multi-drone ROS 2 & MAVLink topology: a single rosbridge (:9090) and web_video_server (:8080) multiplex /drone1, /drone2, and /drone3 over the 127.0.0.1 Fast DDS loopback profile while each drone uses an isolated MAVLink UDP hub (mavhub) and PX4 DDS namespace."
+/>
 
-Every ROS 2 participant and DDS bridge in both `docker/prod/` and `docker/dev/` (plus the simulation host systemd units in `config/sim/scripts/run.sh`) runs with the same configuration:
+## Localhost-Only DDS (`fastdds_localhost.xml`)
 
-- `FASTRTPS_DEFAULT_PROFILES_FILE` pointing at the one Fast DDS profile, `config/dds/fastdds_localhost.xml` (mounted read-only at `/etc/droneos/fastdds_localhost.xml` in every container; a missing file stops the container or unit instead of falling back to Fast DDS's default transports)
+Every ROS 2 participant and DDS bridge in both `docker/prod/` and `docker/dev/` (plus the simulation host systemd units in `config/sim/scripts/run.sh`) runs with the exact same configuration:
+
+- `FASTRTPS_DEFAULT_PROFILES_FILE` pointing at `config/dds/fastdds_localhost.xml` (mounted read-only at `/etc/droneos/fastdds_localhost.xml` in every container; a missing file stops the container or unit instead of falling back to Fast DDS's default transports)
 - `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`
 - `ROS_DOMAIN_ID=0`
 - `network_mode: "host"` and `ipc: "host"` on every ROS 2 / DDS container
-- `UXRCE_DDS_PTCFG=1` in PX4 (`config/px4/x500_companion.params`, `config/sim/px4_params.txt`, and pinned in `config/bvlos_release.json`), which configures PX4's XRCE participant to bind UDPv4 exclusively to `127.0.0.1`
+- `UXRCE_DDS_PTCFG=1` in PX4 (`config/px4/x500_companion.params`, `config/sim/px4_params.txt`, and pinned in `config/bvlos_release.json`), configuring PX4's XRCE participant to bind UDPv4 exclusively to `127.0.0.1`
 
-The profile turns off Fast DDS's builtin transports and uses one UDPv4 transport whitelisted to `127.0.0.1`, so discovery and user sockets bind only on loopback (`127.0.0.1` and `239.255.0.1` on `lo`): no `0.0.0.0:74xx` sockets and no RTPS packets on Wi-Fi, cellular, LAN, or VPN interfaces. It has no shared-memory transport on purpose: Fast DDS creates its `/dev/shm` segments with mode 0644 for the uid that made them, so a root container and a non-root process (the simulation host units run as the login user) can't write to each other, and the two sides silently stop seeing each other. `ROS_LOCALHOST_ONLY` is not set anywhere: in Humble, rmw_fastrtps adds its own UDP and shared-memory transports when it is `1`, after loading the profile. `scripts/ci/test_compose_invariants.py` enforces all of this. Because discovery does not depend on any remote discovery server, onboard services (`drone_core`, `drone_patrol`, `flight_spooler`, `geofence_loader`, `traffic_bridge`, `home_publisher`, `rosbridge_server`, `video_stream`) discover each other immediately even if the WAN/VPN link is down when a container starts or restarts.
+The profile disables Fast DDS's builtin transports and defines a single UDPv4 transport whitelisted to `127.0.0.1`, so discovery and user sockets bind only on loopback (`127.0.0.1` and `239.255.0.1` on `lo`): zero `0.0.0.0:74xx` sockets and zero RTPS packets on Wi-Fi, cellular, LAN, or VPN interfaces.
+
+<Callout type="info" title="Why Shared Memory (SHM) & ROS_LOCALHOST_ONLY=1 Are Disabled">
+  Fast DDS creates `/dev/shm` segments with mode `0644` owned by the UID that created them, preventing `root` Docker containers and non-root host processes (`systemd --user` simulation units or developer shells) from writing to each other. In addition, setting `ROS_LOCALHOST_ONLY=1` in ROS 2 Humble causes `rmw_fastrtps` to re-inject shared-memory transports after loading the XML profile. Keep `ROS_LOCALHOST_ONLY` unset; `scripts/ci/test_compose_invariants.py` enforces this invariant across every Compose file and unit script.
+</Callout>
+
+Because discovery never depends on a remote discovery server, onboard services (`drone_core`, `drone_patrol`, `drone_landing`, `flight_spooler`, `geofence_loader`, `traffic_bridge`, `home_publisher`, `rosbridge_server`, `video_stream`) discover each other immediately even if the WAN/VPN link is down when a container starts or restarts.
+
+## Multi-Drone Namespaces & Per-Drone MAVLink Hubs
+
+In multi-drone simulation (`config/sim/`), three aircraft share the host loopback bus cleanly without topic or port collisions:
+
+| Logical Name | ROS 2 Namespace | PX4 DDS Prefix | `MAV_SYS_ID` | MAVLink Hub |
+|---|---|---|---:|---|
+| `drone1` | `/drone1/*` | `/fmu/` | `1` | `droneos-mavhub@<sim>-1` |
+| `drone2` | `/drone2/*` | `/px4_1/fmu/` | `2` | `droneos-mavhub@<sim>-2` |
+| `drone3` | `/drone3/*` | `/px4_2/fmu/` | `3` | `droneos-mavhub@<sim>-3` |
+
+Each drone's companion daemons (`geofence_loader`, `flight_spooler`, `traffic_bridge`, `home_publisher`) connect through that drone's dedicated MAVLink UDP fan-out hub (`mavhub` in SITL, `mavlink_router` over `/dev/px4-mavlink` on `TELEM1` in hardware), so parameter probes, fence/rally uploads, `SCALED_PRESSURE` streams, and `.ulg` log downloads never contend for a single socket.
 
 ## Ground and Cloud Connectivity (No DDS Over WAN/VPN)
 
-Raw DDS never crosses cellular or VPN links. Instead, ground and cloud services (`fleet_api`, Command Center, plugins) communicate with each drone over two explicit TCP endpoints on the companion computer, carried inside a private mesh VPN:
+Raw DDS never crosses cellular or VPN links. Ground and cloud services (`fleet_api`, Command Center, plugins) communicate with each drone over two explicit TCP endpoints carried inside a private mesh VPN:
 
-- **`rosbridge_server`** (WebSocket on port `9090`) — `fleet_api` subscribes to telemetry and invokes ROS 2 services through it. In production (`docker/prod/docker-compose.web.yml`), `rosbridge_server` runs from the built `drone_core` image so `drone_interfaces` and `px4_msgs` are pre-installed without runtime package installs.
-- **`web_video_server`** (HTTP MJPEG on port `8080`, the `video_stream` service in `docker/prod/docker-compose.web.yml`) — serves the camera (`/<drone>/camera`, published by `camera_service`) to `camera_proxy` / Command Center and plugin snapshots. It is the only server on `8080`; CI checks that no two prod services bind the same host port.
+- **`rosbridge_server`** (WebSocket on port `9090`) — `fleet_api` subscribes to telemetry and invokes ROS 2 services through a single WebSocket connection. In production (`docker/prod/docker-compose.web.yml`), `rosbridge_server` runs from the built `drone_core` image so `drone_interfaces` and `px4_msgs` are pre-installed without runtime package installs.
+- **`web_video_server`** (HTTP MJPEG on port `8080`, the `video_stream` service in `docker/prod/docker-compose.web.yml`) — serves `/<drone>/camera` to `camera_proxy` / Command Center and plugin snapshots. CI verifies that no two production services bind the same host port.
 
-> **Firewall note:** `rosbridge_server` (`9090`) and `web_video_server` (`8080`) listen on host interfaces without application-layer authentication; restrict access to the VPN interface with host firewall rules on the companion computer.
+<Callout type="warn" title="Companion Firewall Requirement">
+  `rosbridge_server` (`:9090`) and `web_video_server` (`:8080`) listen on host interfaces without application-layer authentication. Restrict access strictly to loopback and your private VPN interface with host firewall rules on the companion computer.
+</Callout>
 
 ## Micro XRCE-DDS Agent Provenance
 
-`Micro-XRCE-DDS-Agent` is tracked as a git submodule pinned at upstream tag **`v2.4.2`** (`57d086216d01ec43121845d385894a25987f8a2c`), the release PX4 v1.18 specifies for ROS 2 Humble (`docs/en/middleware/uxrce_dds.md:176-181`).
+`Micro-XRCE-DDS-Agent` is tracked as a git submodule pinned at upstream tag **`v2.4.2`** (`57d086216d01ec43121845d385894a25987f8a2c`), the exact release PX4 `v1.18.0` specifies for ROS 2 Humble (`docs/en/middleware/uxrce_dds.md:176-181`).
 
 Both `docker/prod/docker-compose.yml` (serial `/dev/px4-dds` on `TELEM2` at `921600` baud) and `docker/dev/docker-compose.dev.yml` (UDP port `8888` for SITL) build `docker/prod/micro_agent.Dockerfile`:
 
-- Base image: digest-pinned multi-arch `ros:humble` (`amd64` and `arm64`).
-- Build flags: `-DUAGENT_SUPERBUILD=OFF -DUAGENT_ISOLATED_INSTALL=OFF -DUAGENT_USE_SYSTEM_FASTDDS=ON -DUAGENT_USE_SYSTEM_FASTCDR=ON -DUAGENT_USE_SYSTEM_LOGGER=ON -DUAGENT_P2P_PROFILE=OFF`, linking against Humble's pre-installed `ros-humble-fastrtps` (`2.6.x`) and `ros-humble-fastcdr` (`1.0.x`) with zero network fetches during `docker build`.
-- Local build patch: `docker/patches/agent-findtinyxml2.patch` adjusts `find_package_handle_standard_args` casing (`tinyxml2` to `TinyXML2`) in `cmake/modules/FindTinyXML2.cmake` during image build while keeping the submodule working tree unmodified.
+- **Base image:** digest-pinned multi-arch `ros:humble` (`amd64` and `arm64`).
+- **Offline CMake flags:** `-DUAGENT_SUPERBUILD=OFF -DUAGENT_ISOLATED_INSTALL=OFF -DUAGENT_USE_SYSTEM_FASTDDS=ON -DUAGENT_USE_SYSTEM_FASTCDR=ON -DUAGENT_USE_SYSTEM_LOGGER=ON -DUAGENT_P2P_PROFILE=OFF`, linking against Humble's pre-installed `ros-humble-fastrtps` (`2.6.x`) and `ros-humble-fastcdr` (`1.0.x`) with zero network fetches during `docker build`.
+- **Build-only CMake patch:** `docker/patches/agent-findtinyxml2.patch` normalizes `find_package_handle_standard_args` casing (`tinyxml2` → `TinyXML2`) in `cmake/modules/FindTinyXML2.cmake` inside the image build while keeping the submodule working tree clean.
 
 ## Node Log Verbosity
 

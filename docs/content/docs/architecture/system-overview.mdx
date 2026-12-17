@@ -3,29 +3,19 @@ title: "System Overview"
 order: 1
 description: "How DroneOS connects operator tools, the Fleet API, onboard ROS 2 nodes, and PX4 v1.18.0."
 ---
-DroneOS sits between operator applications and stock PX4 Autopilot `v1.18.0`. PX4 owns flight stabilization, attitude/position control loops, and low-level failsafes, while DroneOS provides onboard C++ services, BVLOS safety daemons, and a single authenticated ground gateway.
+DroneOS sits between operator applications and stock **PX4 Autopilot `v1.18.0`**. PX4 owns flight stabilization, attitude/position control loops, and low-level failsafes, while DroneOS provides onboard C++ services, BVLOS safety daemons, and a single authenticated ground gateway.
 
 ## End-to-End Architecture
 
 Every ground client — the 6-screen Command Center web UI, Python SDK scripts, the `droneos` CLI, the 5 job plugins, and AI agents — goes through the **Fleet API (`:8090`)**:
 
-```text
-GROUND / CLOUD SIDE                                   DRONE / SIMULATION SIDE (localhost-only DDS)
-───────────────────                                   ────────────────────────────────────────────
-Command Center (:3000) ──┐                            ┌─► drone_core (C++ control, safety, DAA)
-  (Fleet, Plan,          │                            ├─► drone_patrol (PX4 PATROL external mode)
-   Preflight, Fly,       │                            ├─► drone_landing + lz_assessor (LZ_CHECK)
-   Review, Settings)     │                            ├─► object_detector (Edge TPU / CPU TFLite)
-Python SDK (droneos) ────┼─► Fleet API (:8090) ──────►│   rosbridge_server (:9090)
-droneos CLI / AI Agent ──┤     (auth, pilot lock,     ├─► geofence_loader + home_publisher
-5 Job Plugins ───────────┘      geofence, 13-check    ├─► flight_spooler + px4_companion_probe
-  (Patrol, Inspect,             preflight, flights)   ├─► traffic_bridge (ADS-B / DAA)
-   Search, Follow,                                    └─► micro_agent + mavlink_router ──► PX4 v1.18.0
-   Dispatch + bridge)
-Camera View / Snapshots ───► camera_proxy (:8080) ───► web_video_server (:8080) ◄── camera_service
-```
+<Figure
+  src="/images/diagrams/system-architecture.svg"
+  alt="DroneOS end-to-end architecture diagram showing Command Center :3000, Python SDK/CLI, 5 Job Plugins, and AI Agents connecting through Fleet API :8090 and rosbridge :9090 to onboard ROS 2 Humble nodes, Micro XRCE-DDS v2.4.2, mavlink_router, and Stock PX4 v1.18.0."
+  caption="DroneOS system architecture across ground/cloud clients, Fleet API (:8090), rosbridge (:9090), localhost-only onboard ROS 2 Humble nodes, Micro XRCE-DDS v2.4.2, and unmodified stock PX4 v1.18.0."
+/>
 
-Key boundaries:
+Key architectural boundaries:
 - **Single ground gateway:** Only `fleet_api` connects to `rosbridge` (`:9090`). Browsers, CLI scripts, plugins, and AI agents never speak ROS 2 or raw DDS.
 - **Localhost-only DDS onboard:** Every ROS 2 node on the simulation host or companion computer loads `config/dds/fastdds_localhost.xml` (UDPv4 bound to `127.0.0.1`) with PX4 `UXRCE_DDS_PTCFG=1`. Raw DDS never crosses Wi-Fi, cellular, or VPN links.
 - **PX4 flies the aircraft:** `drone_core` and onboard external modes (`PATROL`, `LZ_CHECK`) command stock PX4 `v1.18.0` without patching firmware and yield immediately to pilot overrides or PX4 failsafes.
@@ -34,17 +24,18 @@ Key boundaries:
 
 DroneOS uses the exact same software interfaces across two physical topologies:
 
-### Route 1: Single-Machine Simulation
-
-Everything runs on one Ubuntu 22.04+ machine:
-- **1-Drone Quick Start** ([Quick Start (SITL)](/docs/getting-started/quick-start)): `docker/dev/docker-compose.dev.yml` starts `micro_agent`, `drone_core`, `rosbridge`, and `frontend` (`:3000`), stock PX4 `v1.18.0` runs `gz_x500` SITL, and `fleet_api` (`:8090`) + `droneos` run in a local Python virtualenv.
-- **Full 3-Drone BVLOS Stack** (`config/sim/README.md`): `systemd --user` units and `docker/dev/` overlays run 3 simulated drones in Gazebo Baylands alongside `drone_patrol`, `drone_landing`, `object_detector`, `lz_assessor`, `geofence_loader`, `flight_spooler`, `traffic_bridge`, and the 5 job plugins.
-
-### Route 2: Split / Hardware Deployment
-
-The stack splits cleanly across a private mesh VPN:
-- **Drone side** (`docker/prod/docker-compose.yml` + `docker-compose.web.yml` on a companion computer such as a Raspberry Pi 5): runs `micro_agent` (`TELEM2`), `mavlink_router` (`TELEM1`), `drone_core`, `patrol`, `landing`, `lz_assessor`, `geofence_loader`, `flight_spooler`, `traffic_bridge`, `home_publisher`, `rosbridge_server` (`:9090`), and optional `camera_service` + `video_stream` (`:8080`) + `object_detector`.
-- **Command side** (`docker/vps/docker-compose.vps.yml` on a server or workstation): runs `fleet_api` (`:8090`), `frontend` (`:3000`), `camera_proxy`, the 5 plugin services (`patrol`, `inspect`, `search`, `follow`, `dispatch`), and optional `dispatch` AI `bridge`.
+<Tabs items={["Single-Machine Simulation", "Split Hardware + Server"]}>
+  <Tab value="Single-Machine Simulation">
+    Everything runs on one Ubuntu 22.04+ machine:
+    - **1-Drone Quick Start** ([Quick Start (SITL)](/docs/getting-started/quick-start)): `docker/dev/docker-compose.dev.yml` starts `micro_agent`, `drone_core`, `rosbridge`, and `frontend` (`:3000`), stock PX4 `v1.18.0` runs `gz_x500` SITL, and `fleet_api` (`:8090`) + `droneos` run in a local Python virtualenv.
+    - **Full 3-Drone BVLOS Stack** (`config/sim/README.md` & [Multi-Drone Setup](/docs/operations/multi-drone)): `systemd --user` units and `docker/dev/` overlays run 3 simulated drones in Gazebo Baylands alongside `drone_patrol`, `drone_landing`, `object_detector`, `lz_assessor`, `geofence_loader`, `flight_spooler`, `traffic_bridge`, and the 5 job plugins.
+  </Tab>
+  <Tab value="Split Hardware + Server">
+    The stack splits cleanly across a private mesh VPN ([Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment)):
+    - **Drone side** (`docker/prod/docker-compose.yml` + `docker-compose.web.yml` on a companion computer such as a Raspberry Pi 5): runs `micro_agent` (`TELEM2`), `mavlink_router` (`TELEM1`), `drone_core`, `patrol`, `landing`, `lz_assessor`, `geofence_loader`, `flight_spooler`, `traffic_bridge`, `home_publisher`, `rosbridge_server` (`:9090`), and optional `camera_service` + `video_stream` (`:8080`) + `object_detector`.
+    - **Command side** (`docker/vps/docker-compose.vps.yml` on a server or workstation): runs `fleet_api` (`:8090`), `frontend` (`:3000`), `camera_proxy`, the 5 plugin services (`patrol`, `inspect`, `search`, `follow`, `dispatch`), and optional `dispatch` AI `bridge`.
+  </Tab>
+</Tabs>
 
 ## Core Responsibility Split
 
@@ -57,8 +48,25 @@ The stack splits cleanly across a private mesh VPN:
 
 ## Where to Go Next
 
-- [Overview](/docs/getting-started/overview)
-- [Quick Start (SITL)](/docs/getting-started/quick-start)
-- [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment)
-- [ROS 2 Communication](/docs/architecture/ros2-communication)
-- [Plugin Architecture](/docs/architecture/plugins)
+<Cards>
+  <Card
+    title="ROS 2 Communication"
+    href="/docs/architecture/ros2-communication"
+    description="How localhost-only Fast DDS, per-drone namespaces, and mavhub isolate multi-drone communication."
+  />
+  <Card
+    title="Coordinate Frames"
+    href="/docs/architecture/coordinate-frames"
+    description="PX4 Local NED, Gazebo ENU, Home-relative API coordinates, and Pressure/HAE altitude datums."
+  />
+  <Card
+    title="Plugin Architecture"
+    href="/docs/architecture/plugins"
+    description="How autonomous jobs span the Fleet API, sandboxed Command Center iframes, and onboard PX4 modes."
+  />
+  <Card
+    title="Hardware Architecture"
+    href="/docs/architecture/hardware-architecture"
+    description="How DroneOS maps onto Pixhawk flight controllers and Raspberry Pi 5 or Jetson companion computers."
+  />
+</Cards>

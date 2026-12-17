@@ -5,19 +5,24 @@ description: "Simulated HD Gazebo cameras, Raspberry Pi camera_ros remapping, an
 ---
 DroneOS uses per-drone namespaced ROS 2 image topics (`/<drone>/camera`) across simulation, onboard object detection (`object_detector` + `lz_assessor`), and operator video streaming.
 
+<Figure
+  src="/images/command-center/fly-live.png"
+  alt="Command Center Fly screen showing the live MJPEG front camera stream from drone1 pitched 45 degrees downward over Baylands with detector active at 3 fps alongside map telemetry and flight controls."
+  caption="Live MJPEG stream proxied into the Command Center Fly cockpit (/camera/stream?topic=/drone1/camera), showing the 45° downward HD sensor view and active onboard object detector status (detector active · 3 fps)."
+/>
+
 ## End-to-End Streaming Pipeline
 
 Browsers never connect directly to `web_video_server` on the drone or simulation host. Video requests flow through the authenticated Command Center session proxy:
 
-```text
-Browser
-  → Command Center (:3000/camera/stream?topic=/drone1/camera...)
-  → camera_proxy (:8080 on remote VPS, forwarding to SIM_HOST:8080; direct to localhost:8080 in local dev)
-  → web_video_server (:8080, sim_camera in SITL or video_stream on hardware)
-  → ROS 2 /drone1/camera
-```
+1. **Browser (`:3000/camera/stream?topic=/drone1/camera...`)** — requests video with its `HttpOnly` Command Center session cookie (`__Host-droneos_session`).
+2. **Command Center & `camera_proxy` (`:8080` on remote VPS)** — verifies the operator session and forwards the stream request to `SIM_HOST:8080` over the private VPN (or directly to `127.0.0.1:8080` in local dev).
+3. **`web_video_server` (`:8080`, `sim_camera` in SITL or `video_stream` on hardware)** — encodes frames from ROS 2 `/<drone>/camera` as MJPEG / `ros_compressed`.
+4. **Onboard Perception Tap (`object_detector` + `lz_assessor`)** — subscribes locally on `127.0.0.1` to the same `/<drone>/camera` topic (`bgr8`) to confirm mission sightings (`3+` frames) and run `LZ_CHECK` landing-pad occupancy scans during Return pauses.
 
-On the drone or simulation host, `web_video_server` (`8080`) has no application-layer authentication; keep port `8080` restricted to localhost or your private VPN interface.
+<Callout type="warn" title="Restrict Port 8080 on Companion & Simulation Hosts">
+  On the drone or simulation host, `web_video_server` (`:8080`) has no application-layer authentication. Keep port `8080` restricted to `127.0.0.1` or your encrypted private VPN interface via host firewall rules.
+</Callout>
 
 ## Simulation Cameras (Gazebo Harmonic)
 

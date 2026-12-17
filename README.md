@@ -1,6 +1,25 @@
-# DroneOS
+<p align="center">
+  <a href="https://droneos.dev">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/public/brand/droneos-wordmark-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="docs/public/brand/droneos-wordmark-light.svg">
+      <img alt="DroneOS" src="docs/public/brand/droneos-wordmark-light.svg" width="231" height="64">
+    </picture>
+  </a>
+</p>
 
-Open-source software platform for autonomous drone fleets, built on ROS 2 Humble and stock PX4 Autopilot `v1.18.0`.
+<h1 align="center">DroneOS</h1>
+
+<p align="center">
+  Open-source software platform for autonomous drone fleets, built on ROS 2 Humble and stock PX4 Autopilot <code>v1.18.0</code>.
+</p>
+
+<p align="center">
+  <a href="https://droneos.dev"><strong>Website</strong></a> ·
+  <a href="https://docs.droneos.dev"><strong>Documentation</strong></a> ·
+  <a href="#quick-start-simulation"><strong>Quick Start</strong></a> ·
+  <a href="CHANGELOG.md"><strong>Changelog</strong></a>
+</p>
 
 ## Current Status
 
@@ -174,6 +193,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, testing requiremen
 
 - **Project site:** **[droneos.dev](https://droneos.dev)**
 - **Documentation:** **[docs.droneos.dev](https://docs.droneos.dev)**
+- **Changelog:** **[CHANGELOG.md](CHANGELOG.md)**
 
 ## License
 
