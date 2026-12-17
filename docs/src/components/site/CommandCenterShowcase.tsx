@@ -102,7 +102,7 @@ export default function CommandCenterShowcase() {
     <div>
       <div className="flex flex-col gap-6 xl:flex-row xl:items-end xl:justify-between">
         <div className="max-w-xl">
-          <h2 className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
+          <h2 className="font-display text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
             One browser from preflight to flight review
           </h2>
           <p className="mt-3 text-base leading-relaxed text-muted-foreground sm:text-lg">
@@ -147,13 +147,14 @@ export default function CommandCenterShowcase() {
         aria-labelledby={`cc-tab-${current.id}`}
         className="mt-8 overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--frame-shadow)]"
       >
-        <div className="flex items-center justify-between gap-4 border-b border-border bg-muted/50 px-4 py-2.5">
-          <div className="flex items-center gap-2">
-            <span className="h-2.5 w-2.5 rounded-full bg-border" aria-hidden="true" />
-            <span className="h-2.5 w-2.5 rounded-full bg-border" aria-hidden="true" />
-            <span className="h-2.5 w-2.5 rounded-full bg-border" aria-hidden="true" />
-            <span className="ml-2 font-mono text-xs text-muted-foreground">
-              Command Center · {current.route}
+        <div className="flex items-center justify-between gap-4 border-b border-border bg-muted/40 px-4 py-2.5 sm:px-5">
+          <div className="flex items-center gap-2.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
+            <span className="font-mono text-xs font-medium text-foreground">
+              Command Center
+            </span>
+            <span className="font-mono text-xs text-muted-foreground">
+              {current.route}
             </span>
           </div>
           <span className="hidden font-mono text-xs text-muted-foreground sm:inline">

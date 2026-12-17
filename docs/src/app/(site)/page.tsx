@@ -83,65 +83,8 @@ const hardwareSpecs = [
 export default function Home() {
   return (
     <div>
-      {/* 1. Hero */}
-      <Section className="border-b border-border pt-8 pb-14 sm:pt-12 sm:pb-18 lg:pt-12 lg:pb-20">
-        <Container>
-          <div className="max-w-4xl">
-            <h1 className="text-4xl font-bold tracking-[-0.035em] text-foreground sm:text-5xl lg:text-[3.25rem] lg:leading-[1.08]">
-              The open-source operating system for autonomous drone fleets
-            </h1>
-            <p className="mt-4 max-w-2xl text-base leading-relaxed text-muted-foreground sm:text-lg">
-              DroneOS brings fleet command, mission planning, geofences, and onboard BVLOS safety into one open-source stack. Fly from a browser, script missions in Python, or plug in your own autonomy on top of standard flight controllers.
-            </p>
-
-            <div className="mt-6 flex flex-wrap items-center gap-3.5">
-              <Button asChild size="lg">
-                <Link href="/docs/getting-started/quick-start">
-                  <span>Start in Simulation</span>
-                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </Link>
-              </Button>
-              <Button asChild variant="outline" size="lg">
-                <Link href="/docs/getting-started/overview">Read the Docs</Link>
-              </Button>
-              <span className="text-xs text-muted-foreground sm:ml-1">
-                Apache-2.0 · Ubuntu 22.04+ · No flight hardware needed
-              </span>
-            </div>
-          </div>
-
-          {/* Looping Baylands live-flight hero video above the fold */}
-          <HeroVideo />
-
-          {/* 3-column horizontal proof bar */}
-          <div className="mt-8 grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-3">
-            <div className="bg-card px-5 py-4">
-              <div className="font-mono text-sm font-semibold text-foreground">
-                6-screen Command Center
-              </div>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Fly, plan missions, manage geofences, and review flight logs in one web app.
-              </p>
-            </div>
-            <div className="bg-card px-5 py-4">
-              <div className="font-mono text-sm font-semibold text-foreground">
-                13-check BVLOS launch gate
-              </div>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Blocks arming until parameters, fence hashes, and ADS-B checks pass.
-              </p>
-            </div>
-            <div className="bg-card px-5 py-4">
-              <div className="font-mono text-sm font-semibold text-foreground">
-                Sim to flight line
-              </div>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Test multi-drone missions in Gazebo, then deploy the same stack to field airframes.
-              </p>
-            </div>
-          </div>
-        </Container>
-      </Section>
+      {/* 1. Full-Bleed Aerospace Hero */}
+      <HeroVideo />
 
       {/* 2. Interactive 6-Screen Command Center Tour */}
       <Section surface="muted" className="border-b border-border">
@@ -155,7 +98,7 @@ export default function Home() {
         <Container>
           <div className="grid items-start gap-10 lg:grid-cols-[0.88fr_1.12fr] lg:gap-12">
             <div>
-              <h2 className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
+              <h2 className="font-display text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
                 Browser, Python, CLI, or AI agent through one gateway
               </h2>
               <p className="mt-4 text-base leading-relaxed text-muted-foreground sm:text-lg">
@@ -213,7 +156,7 @@ export default function Home() {
         <Container>
           <div className="grid items-start gap-10 lg:grid-cols-[0.82fr_1.18fr] lg:gap-12">
             <div>
-              <h2 className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
+              <h2 className="font-display text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
                 Onboard safety holds if the ground link drops
               </h2>
               <p className="mt-4 text-base leading-relaxed text-muted-foreground sm:text-lg">
@@ -262,7 +205,7 @@ export default function Home() {
       <Section>
         <Container>
           <div className="max-w-2xl">
-            <h2 className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
+            <h2 className="font-display text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
               Test missions in simulation before spinning props
             </h2>
             <p className="mt-3 text-base leading-relaxed text-muted-foreground sm:text-lg">
@@ -341,7 +284,7 @@ export default function Home() {
           {/* Bottom CTA Bar */}
           <div className="mt-12 flex flex-col justify-between gap-6 rounded-2xl border border-border bg-muted/60 p-7 sm:p-9 lg:flex-row lg:items-center">
             <div className="max-w-xl">
-              <h2 className="text-2xl font-semibold tracking-tight text-foreground">
+              <h2 className="font-display text-2xl font-semibold tracking-tight text-foreground">
                 Launch your first simulated flight
               </h2>
               <p className="mt-2 text-sm leading-relaxed text-muted-foreground sm:text-base">
