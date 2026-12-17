@@ -21,11 +21,11 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: {
-    default: "DroneOS: Open-Source Operating System for Autonomous Drone Fleets",
+    default: "DroneOS | Open-Source Software for Autonomous Drone Missions",
     template: "%s | DroneOS",
   },
   description:
-    "Open-source Command Center, Fleet API, Python SDK, job plugins, and onboard BVLOS safety for autonomous drone fleets.",
+    "Run autonomous drone missions without starting from scratch. Open-source Command Center, onboard safety, Python SDK, and simulation for PX4 drones.",
   metadataBase: new URL("https://droneos.dev"),
   alternates: {
     canonical: "https://droneos.dev",
@@ -38,9 +38,9 @@ export const metadata: Metadata = {
     apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
   },
   openGraph: {
-    title: "DroneOS: Open-Source Operating System for Autonomous Drone Fleets",
+    title: "DroneOS | Open-Source Software for Autonomous Drone Missions",
     description:
-      "Open-source Command Center, Fleet API, Python SDK, job plugins, and onboard BVLOS safety for autonomous drone fleets.",
+      "Run autonomous drone missions without starting from scratch. Open-source Command Center, onboard safety, Python SDK, and simulation for PX4 drones.",
     url: "https://droneos.dev",
     siteName: "DroneOS",
     type: "website",
@@ -49,15 +49,15 @@ export const metadata: Metadata = {
         url: "/og-image.png",
         width: 1200,
         height: 630,
-        alt: "DroneOS Command Center flying live over Gazebo Baylands",
+        alt: "DroneOS Command Center live simulated flight",
       },
     ],
   },
   twitter: {
     card: "summary_large_image",
-    title: "DroneOS: Open-Source Operating System for Autonomous Drone Fleets",
+    title: "DroneOS | Open-Source Software for Autonomous Drone Missions",
     description:
-      "Open-source Command Center, Fleet API, Python SDK, job plugins, and onboard BVLOS safety for autonomous drone fleets.",
+      "Run autonomous drone missions without starting from scratch. Open-source Command Center, onboard safety, Python SDK, and simulation for PX4 drones.",
     images: ["/og-image.png"],
   },
   keywords: [

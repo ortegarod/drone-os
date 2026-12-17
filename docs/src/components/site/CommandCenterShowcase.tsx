@@ -25,11 +25,11 @@ const SCREENS: ScreenSpec[] = [
     route: "/fly/drone1",
     imageStem: "fly-live",
     videoSrc: "/videos/hero-flight.mp4",
-    alt: "Command Center Fly cockpit showing live Baylands flight video with front camera stream, object detection, satellite map, and manual controls",
+    alt: "DroneOS Command Center Fly screen showing live simulated flight video with front camera feed, object detection, satellite map, and flight controls",
     summary:
-      "Pilot from a split map and onboard camera view with live object detection, safety alerts, and clear lost-link settings. A single-pilot control lock and 2-second hold Emergency Stop prevent conflicting commands.",
+      "Watch the live map and onboard camera side by side, with object detection, safety alerts, and clear lost-link status. Only one operator or mission can control a drone at a time, and a hold-to-confirm Emergency Stop sits one click away.",
     docHref: "/docs/web-interface/command-center",
-    docLabel: "Cockpit & flight controls",
+    docLabel: "Explore flight controls",
   },
   {
     id: "fleet",
@@ -37,9 +37,9 @@ const SCREENS: ScreenSpec[] = [
     label: "Fleet",
     route: "/fleet",
     imageStem: "fleet-overview",
-    alt: "Command Center Fleet screen showing 3 drones in Gazebo Baylands, drone1 health inspector, and live activity log",
+    alt: "DroneOS Command Center Fleet screen showing three drones on a live map, drone health inspector, and activity log",
     summary:
-      "Track your drones on a live satellite map with battery, GPS, link, and geofence status. Click a drone to check telemetry or read the command log without taking control from an active flight.",
+      "See all connected drones on one live map with battery, GPS, link, and boundary status. Click any drone to check its health or read the activity log without interrupting a flight in progress.",
     docHref: "/docs/web-interface/command-center",
     docLabel: "Command Center overview",
   },
@@ -49,11 +49,11 @@ const SCREENS: ScreenSpec[] = [
     label: "Plan",
     route: "/plan",
     imageStem: "plan-mission",
-    alt: "Command Center Plan screen configuring a 60x40 m Inspect photo grid inside the Baylands geofence",
+    alt: "DroneOS Command Center Plan screen configuring an autonomous Inspect mission inside a flight boundary",
     summary:
-      "Set up Patrol, Inspect, Search, Follow, and Dispatch jobs right on the map. DroneOS checks routes against your stopping-margin geofence and altitude limits before preflight.",
+      "Build Patrol, Inspect, Search, Follow, and Dispatch missions right on the map. DroneOS checks your route against your flight boundaries and altitude limits before takeoff.",
     docHref: "/docs/architecture/plugins",
-    docLabel: "Job plugins architecture",
+    docLabel: "How mission plugins work",
   },
   {
     id: "preflight",
@@ -61,11 +61,11 @@ const SCREENS: ScreenSpec[] = [
     label: "Preflight",
     route: "/plan/preflight",
     imageStem: "preflight-checklist",
-    alt: "Command Center Preflight screen displaying the 13-check BVLOS readiness gate for drone1",
+    alt: "DroneOS Command Center Preflight screen showing automated readiness checks for drone1",
     summary:
-      "Catch bad parameters, missing geofences, or stale ADS-B feeds on the ground. Thirteen checks verify 33 pinned flight settings, battery reserves, and onboard loggers before launch unlocks.",
+      "Catch missing boundaries, low battery reserves, or bad settings before the props spin. Automated preflight checks verify the drone is ready before launch unlocks.",
     docHref: "/docs/operations/preflight",
-    docLabel: "Pre-flight readiness checks",
+    docLabel: "Preflight checklist docs",
   },
   {
     id: "geofence",
@@ -73,11 +73,11 @@ const SCREENS: ScreenSpec[] = [
     label: "Geofence",
     route: "/settings",
     imageStem: "settings-geofence",
-    alt: "Command Center Settings screen editing a 4-corner property geofence synced onboard 3 drones",
+    alt: "DroneOS Command Center Geofence screen editing a property flight boundary synced to three drones",
     summary:
-      "Draw property boundaries, altitude limits, and backup rally pads once. DroneOS computes the stopping-margin flight zone and checks the polygon hash stored on each drone.",
+      "Draw your flying area, altitude ceiling, and backup landing spots once on the map. DroneOS calculates safe braking room inside the boundary and confirms the fence is loaded onboard each drone.",
     docHref: "/docs/operations/bvlos-safety",
-    docLabel: "Geofence & rally-point sync",
+    docLabel: "Geofence and safety docs",
   },
   {
     id: "review",
@@ -85,11 +85,11 @@ const SCREENS: ScreenSpec[] = [
     label: "Review",
     route: "/review",
     imageStem: "flight-review",
-    alt: "Command Center Review screen replaying a recorded Baylands flight with scrubbable timeline and FAA bundle export",
+    alt: "DroneOS Command Center Review screen replaying a recorded flight with a timeline of events and flight record export",
     summary:
-      "Replay GPS tracks next to a timeline of pilot commands, flight modes, and alerts. Export ULog files, FAA CSVs, and SHA-256 verified .bundle.zip archives in one click.",
+      "Replay the flight path alongside a timeline of commands, flight modes, and alerts. Export complete flight records and verification files in one click when you need to audit a mission.",
     docHref: "/docs/operations/bvlos-safety",
-    docLabel: "Flight logs & FAA bundles",
+    docLabel: "Flight logs and exports",
   },
 ];
 
@@ -154,10 +154,10 @@ export default function CommandCenterShowcase() {
             01 / Command Center
           </div>
           <h2 className="font-display mt-3 text-3xl font-bold tracking-[-0.03em] text-foreground sm:text-4xl lg:text-[2.75rem] lg:leading-[1.06]">
-            One cockpit from preflight to flight review
+            Plan, monitor, and review missions in one Command Center
           </h2>
           <p className="mt-4 max-w-xl text-base leading-relaxed text-muted-foreground sm:text-lg">
-            Watch live aircraft over Baylands, check routes against stopping-margin geofences, clear 13 preflight gates, and export signed flight records from one browser app.
+            A flight controller keeps a drone in the air, but real missions also need planning, preflight checks, geofences, lost-link safety, and flight records. Building all of that from scratch slows your team down and leaves room for costly mistakes. DroneOS puts those tools in one browser app.
           </p>
         </div>
 
@@ -225,7 +225,7 @@ export default function CommandCenterShowcase() {
 
           <div className="flex shrink-0 items-center gap-3">
             <span className="hidden font-mono text-[11px] tracking-wide text-slate-400 sm:inline">
-              {current.videoSrc ? "2x · Gazebo Baylands · 3-drone SITL" : "Gazebo Baylands · 3-drone SITL"}
+              {current.videoSrc ? "Live 3-drone simulation (2x speed)" : "3-drone simulation"}
             </span>
             {current.videoSrc && (
               <button
@@ -295,9 +295,9 @@ export default function CommandCenterShowcase() {
         <div className="flex flex-col justify-between gap-4 border-t border-white/10 bg-[#080c12] px-5 py-4 sm:flex-row sm:items-center sm:px-6">
           <p className="max-w-3xl text-sm leading-relaxed text-slate-300">
             <strong className="font-display font-semibold text-white">
-              {current.index} {current.label}
+              {current.index} {current.label}:
             </strong>{" "}
-            — {current.summary}
+            {current.summary}
           </p>
           <Link
             href={current.docHref}
