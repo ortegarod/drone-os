@@ -23,7 +23,7 @@ const SCREENS: ScreenSpec[] = [
     imageStem: "fleet-overview",
     alt: "Command Center Fleet screen showing 3 drones in Gazebo Baylands, drone1 health inspector, and live activity log",
     summary:
-      "Watch every aircraft on one live satellite map with real-time battery, GPS, link, and geofence health. Click any drone to inspect telemetry or review the command log without pulling pilot control away from an active flight.",
+      "Track your drones on a live satellite map with battery, GPS, link, and geofence status. Click a drone to check telemetry or read the command log without taking control from an active flight.",
     docHref: "/docs/web-interface/command-center",
     docLabel: "Command Center overview",
   },
@@ -34,7 +34,7 @@ const SCREENS: ScreenSpec[] = [
     imageStem: "fly-live",
     alt: "Command Center Fly cockpit showing live front camera stream, Baylands map, telemetry safety bar, and manual flight controls",
     summary:
-      "Fly manually with split map and onboard camera video, live object detection, active alerts, and explicit lost-link behavior. A single-pilot control lock and 2-second hold Emergency Stop keep every handoff clear.",
+      "Pilot from a split map and onboard camera view with live object detection, safety alerts, and clear lost-link settings. A single-pilot control lock and 2-second hold Emergency Stop prevent conflicting commands.",
     docHref: "/docs/web-interface/command-center",
     docLabel: "Cockpit & flight controls",
   },
@@ -45,7 +45,7 @@ const SCREENS: ScreenSpec[] = [
     imageStem: "plan-mission",
     alt: "Command Center Plan screen configuring a 60x40 m Inspect photo grid inside the Baylands geofence",
     summary:
-      "Configure Patrol, Inspect, Search, Follow, and Dispatch jobs directly on the map. Routes validate live against your stopping-margin geofence and altitude band before you ever reach preflight.",
+      "Set up Patrol, Inspect, Search, Follow, and Dispatch jobs right on the map. DroneOS checks routes against your stopping-margin geofence and altitude limits before preflight.",
     docHref: "/docs/architecture/plugins",
     docLabel: "Job plugins architecture",
   },
@@ -56,7 +56,7 @@ const SCREENS: ScreenSpec[] = [
     imageStem: "preflight-checklist",
     alt: "Command Center Preflight screen displaying the 13-check BVLOS readiness gate for drone1",
     summary:
-      "Catch bad parameters, missing geofences, or stale ADS-B feeds on the ground. Thirteen automated checks verify 33 pinned PX4 settings, battery reserves, and onboard loggers before launch unlocks.",
+      "Catch bad parameters, missing geofences, or stale ADS-B feeds on the ground. Thirteen checks verify 33 pinned flight settings, battery reserves, and onboard loggers before launch unlocks.",
     docHref: "/docs/operations/preflight",
     docLabel: "Pre-flight readiness checks",
   },
@@ -67,7 +67,7 @@ const SCREENS: ScreenSpec[] = [
     imageStem: "settings-geofence",
     alt: "Command Center Settings screen editing a 4-corner property geofence synced onboard 3 drones",
     summary:
-      "Draw property boundaries, altitude ceilings, cruise floors, and backup rally pads once. DroneOS computes the stopping-margin flight area and verifies the exact polygon hash loaded on every flight controller.",
+      "Draw property boundaries, altitude limits, and backup rally pads once. DroneOS computes the stopping-margin flight zone and checks the polygon hash stored on each drone.",
     docHref: "/docs/operations/bvlos-safety",
     docLabel: "Geofence & rally-point sync",
   },
@@ -78,7 +78,7 @@ const SCREENS: ScreenSpec[] = [
     imageStem: "flight-review",
     alt: "Command Center Review screen replaying a recorded Baylands flight with scrubbable timeline and FAA bundle export",
     summary:
-      "Replay GPS tracks against a synchronized timeline of pilot commands, mode changes, and alerts. Export MAVLink ULogs, FAA CSVs, and SHA-256 verified .bundle.zip evidence archives in one click.",
+      "Replay GPS tracks next to a timeline of pilot commands, flight modes, and alerts. Export ULog files, FAA CSVs, and SHA-256 verified .bundle.zip archives in one click.",
     docHref: "/docs/operations/bvlos-safety",
     docLabel: "Flight logs & FAA bundles",
   },
@@ -103,10 +103,10 @@ export default function CommandCenterShowcase() {
       <div className="flex flex-col gap-6 xl:flex-row xl:items-end xl:justify-between">
         <div className="max-w-xl">
           <h2 className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
-            Run every sortie from preflight to FAA evidence in one browser.
+            One browser from preflight to flight review
           </h2>
           <p className="mt-3 text-base leading-relaxed text-muted-foreground sm:text-lg">
-            Monitor a multi-drone fleet, validate routes against live geofences, clear the 13-check launch gate, fly with live onboard video, and export signed flight records.
+            Watch your fleet on a live map, validate routes against site geofences, clear preflight checks, fly with onboard video, and export signed flight records.
           </p>
         </div>
 

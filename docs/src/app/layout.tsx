@@ -15,11 +15,11 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: {
-    default: "DroneOS: Autonomous Drone Fleets on Stock PX4 and ROS 2",
+    default: "DroneOS: Open-Source Operating System for Autonomous Drone Fleets",
     template: "%s | DroneOS",
   },
   description:
-    "Fly autonomous PX4 fleets without building the ground stack from scratch. Open-source Command Center, Fleet API, Python SDK, job plugins, and onboard BVLOS safety.",
+    "Open-source Command Center, Fleet API, Python SDK, job plugins, and onboard BVLOS safety for autonomous drone fleets.",
   metadataBase: new URL("https://droneos.dev"),
   alternates: {
     canonical: "https://droneos.dev",
@@ -32,9 +32,9 @@ export const metadata: Metadata = {
     apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
   },
   openGraph: {
-    title: "DroneOS: Autonomous Drone Fleets on Stock PX4 and ROS 2",
+    title: "DroneOS: Open-Source Operating System for Autonomous Drone Fleets",
     description:
-      "Fly autonomous PX4 fleets without building the ground stack from scratch. Open-source Command Center, Fleet API, Python SDK, and onboard BVLOS safety on stock PX4 v1.18.0.",
+      "Open-source Command Center, Fleet API, Python SDK, job plugins, and onboard BVLOS safety for autonomous drone fleets.",
     url: "https://droneos.dev",
     siteName: "DroneOS",
     type: "website",
@@ -49,9 +49,9 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "DroneOS: Autonomous Drone Fleets on Stock PX4 and ROS 2",
+    title: "DroneOS: Open-Source Operating System for Autonomous Drone Fleets",
     description:
-      "Fly autonomous PX4 fleets without building the ground stack from scratch. Open-source Command Center, Fleet API, Python SDK, and onboard BVLOS safety on stock PX4 v1.18.0.",
+      "Open-source Command Center, Fleet API, Python SDK, job plugins, and onboard BVLOS safety for autonomous drone fleets.",
     images: ["/og-image.png"],
   },
   keywords: [

@@ -10,72 +10,72 @@ const gatewayCapabilities = [
     icon: ShieldCheck,
     title: "Single-pilot control locks",
     detail:
-      "Only one pilot or job plugin commands an aircraft at a time. Viewers and map checks can watch live telemetry without interrupting an active flight.",
+      "One pilot or job plugin commands an aircraft at a time. Viewers and map checks watch live telemetry without interrupting flight.",
   },
   {
     icon: Radio,
-    title: "Client machines stay ROS-free",
+    title: "No ROS 2 on client machines",
     detail:
-      "Web browsers, Python scripts, and AI agents connect over standard HTTP and WebSockets (:8090), leaving ROS 2 and Fast DDS isolated onboard.",
+      "Browsers, Python scripts, and AI agents connect over HTTP and WebSockets (:8090). ROS 2 and Fast DDS stay on the aircraft side.",
   },
   {
     icon: Cpu,
-    title: "Drop-in autonomous job plugins",
+    title: "Live job plugins",
     detail:
-      "Add new mission types while the stack is running with droneos plugins install. If a plugin crashes or a pilot steps in, the aircraft holds or returns home safely.",
+      "Add new mission types while the stack runs with droneos plugins install. If a plugin crashes or a pilot steps in, the aircraft holds or returns home.",
   },
   {
     icon: Terminal,
-    title: "Complete operator audit trail",
+    title: "Full command audit log",
     detail:
-      "Every arm command, waypoint, control handoff, object sighting, and signed preflight receipt records who triggered it and when.",
+      "Arm commands, waypoints, control handoffs, object detections, and signed preflight receipts log who triggered them and when.",
   },
 ];
 
 const safetySpecs = [
   {
-    title: "Autonomous lost-link return",
-    locus: "PX4 Autopilot",
+    title: "Lost-link return",
+    locus: "Flight Controller",
     detail:
-      "If ground heartbeats drop for 10 seconds, PX4 holds for 5 seconds and flies home autonomously with zero exempt modes while the Fleet API blocks new plugin commands.",
+      "If ground heartbeats drop for 10 seconds, the aircraft holds for 5 seconds and returns home with zero exempt modes while the Fleet API blocks new plugin commands.",
   },
   {
     title: "Stopping-margin geofences",
-    locus: "PX4 + Companion",
+    locus: "Autopilot + Companion",
     detail:
-      "DroneOS insets your property boundary by JARUS SORA 2.5 GNSS, reaction, and braking margins, loads backup rally pads, and verifies the onboard fence hash before takeoff.",
+      "DroneOS insets your property boundary by JARUS SORA 2.5 GNSS, reaction, and braking margins, loads backup rally pads, and checks the onboard fence hash before takeoff.",
   },
   {
-    title: "Onboard ADS-B traffic avoidance",
+    title: "Onboard ADS-B avoidance",
     locus: "Companion",
     detail:
-      "Tracks cooperative ADS-B traffic against pressure and ellipsoidal altitude datums and registers live PX4 arming checks so conflict maneuvers run onboard even across WAN outages.",
+      "Tracks cooperative ADS-B traffic across pressure and ellipsoidal altitude datums and registers live arming checks so avoidance maneuvers run onboard during WAN drops.",
   },
   {
-    title: "Camera landing-zone check",
+    title: "Landing-zone camera check",
     locus: "Companion",
     detail:
-      "Before descending on return, the onboard camera scans Home and backup rally pads for people or vehicles, diverting to a clear pad or holding overhead until the spot is safe.",
+      "Before descending on return, the onboard camera scans Home and backup rally pads for people or vehicles, diverting to a clear pad or holding overhead.",
   },
   {
     title: "Gap-free FAA flight bundles",
     locus: "Companion + Fleet API",
     detail:
-      "Spools 4 Hz telemetry onboard through link drops, pulls PX4 .ulg logs after disarm, backfills gaps on reconnect, and exports signed .bundle.zip archives with SHA256SUMS.txt.",
+      "Spools 4 Hz telemetry onboard through link drops, pulls ULog files after disarm, backfills gaps on reconnect, and exports signed .bundle.zip archives with SHA256SUMS.txt.",
   },
 ];
 
 const simSpecs = [
-  "1-drone quick start and 3-drone Gazebo Harmonic Baylands simulation out of the box",
-  "Unmodified PX4 v1.18.0 paired with ROS 2 Humble and Micro XRCE-DDS v2.4.2",
+  "1-drone quick start and 3-drone Gazebo Harmonic Baylands worlds out of the box",
+  "Stock PX4 v1.18.0 paired with ROS 2 Humble and Micro XRCE-DDS v2.4.2",
   "Live camera streams, CPU or Edge TPU object detection, polygon geofences, and traffic drills",
-  "All 5 bundled job plugins (Patrol, Inspect, Search, Follow, Dispatch) verified in CI",
+  "Patrol, Inspect, Search, Follow, and Dispatch plugins verified in CI",
 ];
 
 const hardwareSpecs = [
-  "Built for Holybro X500 V2 airframes with Pixhawk 6C running stock PX4 v1.18.0",
-  "Containerized onboard stack for Raspberry Pi 5 or Jetson Orin Nano companion computers",
-  "Localhost-only DDS discovery keeps flight control isolated from cellular and VPN jitter",
+  "Built for Holybro X500 V2 airframes with Pixhawk 6C on unmodified PX4 v1.18.0",
+  "Containerized onboard stack for Raspberry Pi 5 or Jetson Orin Nano companion boards",
+  "Localhost DDS discovery keeps flight control isolated from cellular and VPN jitter",
   "Same Fleet API, CLI, and Command Center over WireGuard, Tailscale, or LTE/5G (X500 field validation gates v0.1.0)",
 ];
 
@@ -87,25 +87,25 @@ export default function Home() {
         <Container>
           <div className="max-w-3xl">
             <h1 className="text-4xl font-bold tracking-[-0.035em] text-foreground sm:text-5xl lg:text-[3.5rem] lg:leading-[1.08]">
-              Fly autonomous PX4 fleets without building the stack from scratch.
+              The open-source operating system for autonomous drone fleets
             </h1>
             <p className="mt-5 max-w-2xl text-lg leading-relaxed text-muted-foreground sm:text-xl">
-              PX4 handles flight control, yet every team still ends up rebuilding fleet command, geofences, preflight gates, and flight logs on their own. DroneOS gives you the open-source Command Center, Fleet API, Python SDK, and onboard BVLOS safety stack on unmodified PX4 v1.18.0.
+              DroneOS brings fleet command, mission planning, geofences, and onboard BVLOS safety into one open-source stack. Fly from a browser, script missions in Python, or plug in your own autonomy on top of standard flight controllers.
             </p>
 
             <div className="mt-8 flex flex-wrap items-center gap-3.5">
               <Button asChild size="lg">
                 <Link href="/docs/getting-started/quick-start">
-                  <span>Launch a Simulated Fleet</span>
+                  <span>Start in Simulation</span>
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </Link>
               </Button>
               <Button asChild variant="outline" size="lg">
-                <Link href="/docs/getting-started/overview">Explore the Docs</Link>
+                <Link href="/docs/getting-started/overview">Read the Docs</Link>
               </Button>
             </div>
             <p className="mt-3.5 text-xs text-muted-foreground">
-              Apache-2.0 open source. Runs locally on Ubuntu 22.04+ with zero drone hardware required.
+              Apache-2.0 open source. Runs on Ubuntu 22.04+ with no flight hardware needed.
             </p>
           </div>
 
@@ -113,10 +113,10 @@ export default function Home() {
           <div className="mt-10 grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-3">
             <div className="bg-card px-5 py-4">
               <div className="font-mono text-sm font-semibold text-foreground">
-                Zero PX4 firmware patches
+                6-screen Command Center
               </div>
               <p className="mt-1 text-sm text-muted-foreground">
-                Runs on stock PX4 v1.18.0 so upstream updates stay drop-in.
+                Fly, plan missions, manage geofences, and review flight logs in one web app.
               </p>
             </div>
             <div className="bg-card px-5 py-4">
@@ -124,15 +124,15 @@ export default function Home() {
                 13-check BVLOS launch gate
               </div>
               <p className="mt-1 text-sm text-muted-foreground">
-                Blocks arming until 33 PX4 params, fence hashes, and ADS-B checks pass.
+                Blocks arming until parameters, fence hashes, and ADS-B checks pass.
               </p>
             </div>
             <div className="bg-card px-5 py-4">
               <div className="font-mono text-sm font-semibold text-foreground">
-                One stack from SITL to X500
+                Sim to flight line
               </div>
               <p className="mt-1 text-sm text-muted-foreground">
-                Prove missions on your laptop, then run the same containers on Pixhawk 6C.
+                Test multi-drone missions in Gazebo, then deploy the same stack to field airframes.
               </p>
             </div>
           </div>
@@ -185,10 +185,10 @@ export default function Home() {
           <div className="grid items-start gap-10 lg:grid-cols-[0.88fr_1.12fr] lg:gap-12">
             <div>
               <h2 className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
-                Fly from the browser, Python, CLI, or an AI agent through one gateway.
+                Browser, Python, CLI, or AI agent through one gateway
               </h2>
               <p className="mt-4 text-base leading-relaxed text-muted-foreground sm:text-lg">
-                Skip raw ROS 2 topics and custom DDS glue on client machines. Every human operator, automation script, and job plugin talks to the same authenticated Fleet API with identical control locks, geofence checks, and audit trails.
+                Client machines skip raw ROS 2 topics and DDS setup. Operators, scripts, and mission plugins talk to the same authenticated Fleet API with shared control locks, geofence checks, and audit logs.
               </p>
 
               <div className="mt-8 flex flex-col gap-5">
@@ -243,10 +243,10 @@ export default function Home() {
           <div className="grid items-start gap-10 lg:grid-cols-[0.82fr_1.18fr] lg:gap-12">
             <div>
               <h2 className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
-                When the ground link drops, safety keeps running onboard.
+                Onboard safety holds if the ground link drops
               </h2>
               <p className="mt-4 text-base leading-relaxed text-muted-foreground sm:text-lg">
-                Flight stabilization, geofence braking, and link-loss return live inside stock PX4. Companion-computer daemons keep recording flight data, tracking ADS-B traffic, and checking landing pads even if cellular or Wi-Fi goes dark.
+                Stabilization, geofence braking, and link-loss return run on the flight controller. Companion daemons keep logging telemetry, tracking ADS-B traffic, and checking landing pads through cellular or Wi-Fi outages.
               </p>
 
               <div className="mt-6 rounded-xl border border-border bg-card p-5">
@@ -254,7 +254,7 @@ export default function Home() {
                   config/bvlos_release.json
                 </div>
                 <p className="mt-2 text-sm leading-relaxed text-foreground">
-                  Turn on BVLOS Mode and the Fleet API rejects arm, takeoff, and mission start (<code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">HTTP 409</code>) until all 13 preflight checks and 33 pinned PX4 parameters pass. Every cleared flight writes an <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">HMAC-SHA256</code> launch receipt directly into the flight log.
+                  In BVLOS Mode, the Fleet API blocks arm, takeoff, and mission start (<code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">HTTP 409</code>) until all 13 preflight checks and 33 pinned flight parameters pass. Each cleared flight writes an <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">HMAC-SHA256</code> launch receipt into the flight record.
                 </p>
                 <Link
                   href="/docs/operations/bvlos-safety"
@@ -292,10 +292,10 @@ export default function Home() {
         <Container>
           <div className="max-w-2xl">
             <h2 className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
-              Break missions in simulation before spinning real props.
+              Test missions in simulation before spinning props
             </h2>
             <p className="mt-3 text-base leading-relaxed text-muted-foreground sm:text-lg">
-              Test new plugins, geofence edges, and failsafe drills in 1-drone or 3-drone Gazebo Harmonic SITL on your workstation, then run the exact same software on your airframe.
+              Run new plugins, geofence edges, and failsafe drills in 1-drone or 3-drone Gazebo Harmonic simulation, then deploy the same stack to real airframes.
             </p>
           </div>
 
@@ -311,7 +311,7 @@ export default function Home() {
                   </span>
                 </div>
                 <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  Fly a full multi-drone fleet with live cameras, object detection, and ADS-B traffic on Ubuntu 22.04+ with zero flight hardware.
+                  Fly a multi-drone fleet with live cameras, object detection, and ADS-B traffic on Ubuntu 22.04+ with no flight hardware.
                 </p>
                 <ul className="mt-6 flex flex-col gap-3 text-sm text-foreground">
                   {simSpecs.map((line) => (
@@ -344,7 +344,7 @@ export default function Home() {
                   </span>
                 </div>
                 <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  Move from laptop simulation to companion hardware without rewriting a single mission or API call.
+                  Move from laptop simulation to companion hardware without rewriting missions or API calls.
                 </p>
                 <ul className="mt-6 flex flex-col gap-3 text-sm text-foreground">
                   {hardwareSpecs.map((line) => (
@@ -371,16 +371,16 @@ export default function Home() {
           <div className="mt-12 flex flex-col justify-between gap-6 rounded-2xl border border-border bg-muted/60 p-7 sm:p-9 lg:flex-row lg:items-center">
             <div className="max-w-xl">
               <h2 className="text-2xl font-semibold tracking-tight text-foreground">
-                Put a simulated drone in the air in minutes.
+                Launch your first simulated flight
               </h2>
               <p className="mt-2 text-sm leading-relaxed text-muted-foreground sm:text-base">
-                Clone the repository, start stock PX4 SITL, and command <code className="rounded bg-card px-1.5 py-0.5 font-mono text-xs text-foreground">drone1</code> from the CLI and Command Center on your own machine.
+                Clone DroneOS, start the simulator, and command <code className="rounded bg-card px-1.5 py-0.5 font-mono text-xs text-foreground">drone1</code> from the CLI and Command Center on your workstation.
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
               <Button asChild size="lg">
-                <Link href="/docs/getting-started/quick-start">Launch a Simulated Fleet</Link>
+                <Link href="/docs/getting-started/quick-start">Start in Simulation</Link>
               </Button>
               <Button asChild variant="outline" size="lg">
                 <Link href="/docs/architecture/system-overview">Read the Architecture</Link>
