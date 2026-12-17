@@ -1,36 +1,71 @@
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
-import { RootProvider } from 'fumadocs-ui/provider/next';
+import { Geist, JetBrains_Mono } from "next/font/google";
+import { RootProvider } from "fumadocs-ui/provider/next";
 import "./globals.css";
 
-const inter = Inter({
-  variable: "--font-inter",
+const geistSans = Geist({
+  variable: "--font-geist-sans",
+  subsets: ["latin"],
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  variable: "--font-jetbrains-mono",
   subsets: ["latin"],
 });
 
 export const metadata: Metadata = {
   title: {
-    default: "DroneOS — Programmable Drone SDK & Command Center",
+    default: "DroneOS — Autonomous Drone Fleets on Stock PX4 & ROS 2",
     template: "%s | DroneOS",
   },
-  description: "A programmable drone SDK and command center on PX4 and ROS 2.",
+  description:
+    "Open-source autonomy, 6-screen Command Center, Fleet API, Python SDK & CLI, live job plugins, and onboard BVLOS safety for stock PX4 and ROS 2.",
   metadataBase: new URL("https://droneos.dev"),
   alternates: {
     canonical: "https://droneos.dev",
   },
+  icons: {
+    icon: [
+      { url: "/favicon.ico", sizes: "48x48" },
+      { url: "/brand/droneos-mark.svg", type: "image/svg+xml" },
+    ],
+    apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+  },
   openGraph: {
-    title: "DroneOS — Programmable Drone SDK & Command Center",
-    description: "A programmable drone SDK and command center on PX4 and ROS 2.",
+    title: "DroneOS — Autonomous Drone Fleets on Stock PX4 & ROS 2",
+    description:
+      "6-screen Command Center, Fleet API, Python SDK & CLI, live job plugins, and onboard BVLOS safety on stock PX4 v1.18.0 and ROS 2.",
     url: "https://droneos.dev",
     siteName: "DroneOS",
     type: "website",
+    images: [
+      {
+        url: "/og-image.png",
+        width: 1200,
+        height: 630,
+        alt: "DroneOS Command Center flying live over Gazebo Baylands",
+      },
+    ],
   },
   twitter: {
     card: "summary_large_image",
-    title: "DroneOS — Programmable Drone SDK & Command Center",
-    description: "A programmable drone SDK and command center on PX4 and ROS 2.",
+    title: "DroneOS — Autonomous Drone Fleets on Stock PX4 & ROS 2",
+    description:
+      "6-screen Command Center, Fleet API, Python SDK & CLI, live job plugins, and onboard BVLOS safety on stock PX4 v1.18.0 and ROS 2.",
+    images: ["/og-image.png"],
   },
-  keywords: ["drone", "autonomous", "PX4", "ROS 2", "SDK", "command center", "open source", "DroneOS", "robotics"],
+  keywords: [
+    "drone",
+    "autonomous",
+    "PX4",
+    "ROS 2",
+    "BVLOS",
+    "SDK",
+    "command center",
+    "open source",
+    "DroneOS",
+    "robotics",
+  ],
 };
 
 export default function RootLayout({
@@ -39,9 +74,15 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" suppressHydrationWarning className={inter.variable}>
-      <body className="flex flex-col min-h-screen">
-        <RootProvider>{children}</RootProvider>
+    <html
+      lang="en"
+      suppressHydrationWarning
+      className={`${geistSans.variable} ${jetbrainsMono.variable}`}
+    >
+      <body className="flex min-h-screen flex-col">
+        <RootProvider theme={{ defaultTheme: "dark", enableSystem: true }}>
+          {children}
+        </RootProvider>
       </body>
     </html>
   );

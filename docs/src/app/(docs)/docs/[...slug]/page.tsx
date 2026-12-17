@@ -40,7 +40,7 @@ export async function generateMetadata(props: PageProps<'/docs/[...slug]'>): Pro
   const page = source.getPage(params.slug);
   if (!page) notFound();
 
-  const canonicalUrl = `https://docs.droneos.dev${page.url}`;
+  const canonicalUrl = `https://droneos.dev${page.url}`;
 
   return {
     title: page.data.title,

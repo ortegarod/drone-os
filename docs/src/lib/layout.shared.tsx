@@ -1,19 +1,22 @@
-import type { BaseLayoutProps } from 'fumadocs-ui/layouts/shared';
+import type { BaseLayoutProps } from "fumadocs-ui/layouts/shared";
 
 export function baseOptions(): BaseLayoutProps {
   return {
-    githubUrl: 'https://github.com/ortegarod/drone-os',
+    githubUrl: "https://github.com/ortegarod/drone-os",
     nav: {
+      url: "/",
       title: (
-        <span className="inline-flex items-center gap-2 font-semibold">
+        <span className="inline-flex items-center gap-2.5 font-bold tracking-tight text-foreground">
           <img
-            src="/droneos-logo.svg"
+            src="/brand/droneos-mark.svg"
             alt=""
-            width="28"
-            height="28"
-            className="h-7 w-7 rounded-md"
+            width="26"
+            height="26"
+            className="h-[26px] w-[26px] shrink-0 rounded-[6px]"
           />
-          <span>DroneOS</span>
+          <span>
+            Drone<span className="text-primary">OS</span>
+          </span>
         </span>
       ),
     },
