@@ -111,6 +111,17 @@ export default function Navbar() {
               </svg>
               <span>GitHub</span>
             </a>
+
+            <Link
+              href="/docs/getting-started/quick-start"
+              className={`inline-flex h-9 items-center justify-center rounded-full px-4 text-sm font-semibold no-underline transition-colors ${
+                overHero
+                  ? "bg-white text-[#05070a] hover:bg-slate-200"
+                  : "bg-primary text-primary-foreground hover:opacity-90"
+              }`}
+            >
+              Start in Simulation
+            </Link>
           </nav>
 
           <div className="flex items-center gap-2 md:hidden">
@@ -173,6 +184,13 @@ export default function Navbar() {
               </svg>
               <span>GitHub</span>
             </a>
+            <Link
+              href="/docs/getting-started/quick-start"
+              onClick={() => setIsOpen(false)}
+              className="mt-2 inline-flex h-10 items-center justify-center rounded-full bg-primary px-4 text-sm font-semibold text-primary-foreground no-underline transition-opacity hover:opacity-90"
+            >
+              Start in Simulation
+            </Link>
           </div>
         </div>
       )}

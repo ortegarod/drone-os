@@ -14,8 +14,8 @@ const CODE_TABS: CodeTab[] = [
   {
     id: "cli",
     label: "CLI",
-    filename: "terminal — droneos",
-    code: `# Inspect live fleet state and 13-check BVLOS readiness
+    filename: "terminal · droneos",
+    code: `# Check live drone status and preflight readiness
 droneos drones
 droneos preflight drone1
 
@@ -23,7 +23,7 @@ droneos preflight drone1
 droneos takeoff drone1 --alt 30
 droneos patrol drone1 "40,0 40,30 -10,30" --alt 30 --loops 2
 
-# Export signed FAA waiver evidence bundle (.zip + SHA256SUMS)
+# Export the flight record bundle
 droneos flights bundle 20261216T200948Z_drone1 -o ./evidence`,
   },
   {
@@ -73,7 +73,7 @@ app = plugin.app`,
     id: "api",
     label: "Fleet API",
     filename: "HTTP /api/v1",
-    code: `# Query 13-check pre-flight gate for drone1
+    code: `# Check preflight readiness for drone1
 curl -sS -H "Authorization: Bearer ***" \\
   http://127.0.0.1:8090/api/v1/drones/drone1/preflight
 
