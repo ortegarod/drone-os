@@ -1,16 +1,16 @@
 ---
 title: "Preflight Checklist"
 order: 3
-description: "Pre-flight verification, automated 13-check gate, and layered failsafes for simulation and real hardware."
+description: "Pre-flight verification, automated 13-check BVLOS readiness gate, HMAC launch receipts, and layered failsafes."
 ---
 Run through this checklist before any flight operation in simulation or on real hardware.
 
-## Automated Pre-Flight Gate (`droneos preflight`)
+## Automated 13-Check Pre-Flight Gate (`droneos preflight`)
 
-DroneOS provides a live **13-check pre-flight gate** in the Fleet API, accessible from both the Command Center (`Preflight` screen) and the `droneos` CLI:
+DroneOS evaluates a live **13-check pre-flight gate** inside the Fleet API (`GET /api/v1/drones/{name}/preflight`), surfaced identically in the Command Center **Preflight** screen (`/plan/preflight`) and the `droneos` CLI:
 
 ```bash
-# Check fleet connectivity and telemetry
+# Check fleet connectivity and live telemetry
 droneos drones
 droneos status drone1
 
@@ -18,23 +18,46 @@ droneos status drone1
 droneos preflight drone1
 ```
 
-The gate evaluates:
+<Figure
+  src="/images/command-center/preflight-checklist.png"
+  alt="Command Center Preflight gate screen for drone1 displaying 11 passed checks and 3 warnings grouped across Aircraft, Mission and area, Safety and legal, and Airspace and weather, with warning acknowledgment checkbox and Authorize & start button."
+  caption="The Command Center Preflight screen evaluating drone1 across Aircraft, Mission & Area, Safety & Legal, and Airspace checks before unlocking Authorize & start."
+/>
 
-1. `software` — PX4 `1.18.0` firmware version, frozen Fleet API + `drone_core` git SHAs (no `-dirty` tree), and fresh companion MAVLink link (`<= 5 s`)
-2. `px4_params` — all **33** pinned PX4 parameters match live PX4, plus `RTL_RETURN_ALT` ceiling headroom and `RTL_DESCEND_ALT` bounds
-3. `can_arm` — PX4 `health.can_arm` is `true`
-4. `failsafe` — no active PX4 failsafe or `failsafe_reasons`
-5. `geofence` — property flight area synced and hash-verified onboard PX4, stopping margin satisfied by live speed/accel limits, usable backup rally points (`>= 10 m` from Home), and cruise floor configured
-6. `gps` — 3D fix or better, minimum satellite count, HDOP within threshold, no jamming/spoofing
-7. `battery` — above DroneOS launch minimum (`min_battery_percent`)
-8. `battery_reserve` — launch minimum plus `2 × RTL_LAND_DELAY` hover reserve at PX4's live current estimate (`BAT1_CAPACITY` + `BAT_AVRG_CURRENT`)
-9. `airspace` — fresh ADS-B feed (`<= 15 s`), healthy onboard DAA surveillance, and no caution/warning traffic conflict
-10. `logger` — companion `flight_spooler` running
-11. `remote_id` — healthy PX4 Open Drone ID (`COM_ARM_ODID >= 1`) or current standalone module attestation
-12. `onboard_checks` — `PATROL`, `LZ_CHECK`, and both onboard DAA arming checks (`DAA_PATROL`, `DAA_LANDING`) registered in PX4
-13. `landing_check` — landing pads loaded in `drone_landing` (warns if `object_detector` is offline, falling back to `"not checked"` landing after `RTL_LAND_DELAY`)
+### Check States (`PASS`, `WARN`, `BLOCK`) & HMAC Launch Receipts
 
-When **BVLOS Mode** is enabled (`droneos bvlos on`), the Fleet API refuses `arm`, `takeoff`, `patrol`, and job start (HTTP `409`) unless all 13 checks pass, and records an HMAC-SHA256 signed receipt in the flight report. See [BVLOS Safety](/docs/operations/bvlos-safety) and [BVLOS CLI commands](/docs/sdk-reference/bvlos-cli) for full details.
+Each check resolves to a clear operational disposition depending on whether **BVLOS Mode** (`droneos bvlos on`) is active:
+
+- **`PASS`:** The live telemetry, parameter read-back, or subsystem heartbeat satisfies the active release manifest (`config/bvlos_release.json` or a runtime `frozen-*` release).
+- **`WARN`:** When BVLOS Mode is **off** (visual/bench testing), non-flight-blocking compliance items (such as an unfrozen development SHA, unsynced optional site geofence, or an expired standalone Remote ID attestation — or `landing_check` when `object_detector` is offline and `RTL_LAND_DELAY` provides `"not checked"` fallback) surface as explicit warnings. In the Command Center, the pilot must check **"I've read the warnings and accept them for this flight"** before **Authorize & start** unlocks.
+- **`BLOCK` (`FAIL`):** Any hard aircraft/link fault — or **any failing check among all 13 checks when BVLOS Mode is `ON`** — blocks launch completely. The Fleet API refuses `arm`, `takeoff`, `patrol`, and job start with **HTTP `409 Conflict`** (`droneos preflight` exits with code `3`).
+- **HMAC-SHA256 Launch Receipt:** Whenever a BVLOS launch passes all 13 checks, the Fleet API writes an **HMAC-SHA256 signed pre-flight receipt** (binding drone name, operator, timestamp, frozen release hashes, and check verdicts) to the append-only audit log (`fleet_api_log.jsonl`) and embeds it into the post-flight report (`<flight_id>.report.json`) and `.bundle.zip` archive.
+
+<Callout type="warn" title="Fail-Closed Gate Design">
+  If `config/bvlos_release.json` is missing or invalid, every check except `logger` fails closed. Likewise, if the BVLOS Mode state file on disk is unreadable or corrupted, BVLOS Mode remains forced `ON` rather than silently downgrading to visual mode.
+</Callout>
+
+### All 13 Gate Checks
+
+| # | Check ID | UI Section | Passes When |
+|---:|---|---|---|
+| 1 | `software` | Safety and legal | PX4 reports `1.18.0`, Fleet API and `drone_core` git SHAs match the frozen release (neither ends in `-dirty`), and the companion MAVLink link is fresh (`<= 5 s`) |
+| 2 | `px4_params` | Aircraft | All **33** pinned PX4 parameters match live PX4, `RTL_RETURN_ALT` keeps `>= 5 m` headroom below `GF_MAX_VER_DIST` / flight-area ceiling, and `RTL_DESCEND_ALT` lies within `[cruise_floor, RTL_RETURN_ALT]` |
+| 3 | `can_arm` | Aircraft | PX4 reports `health.can_arm: true` (missing counts as `false`) |
+| 4 | `failsafe` | Aircraft | PX4 has zero active failsafe flags or `failsafe_reasons` |
+| 5 | `geofence` | Mission and area | Stored site fence is valid, inset flight area and `GF_MAX_VER_DIST` are hash-verified onboard PX4, live speed/accel limits fit inside the SORA 2.5 stopping margin, `>= min_rally_points` backup pads (`>= 10 m` from Home) exist, and cruise floor is set |
+| 6 | `gps` | Aircraft | 3D fix or better, `>= 10` satellites (`min_satellites`), `HDOP <= 2.0` (`max_hdop`), and zero GPS jamming/spoofing flags |
+| 7 | `battery` | Aircraft | Charge meets or exceeds DroneOS's launch minimum (`min_battery_percent = 60%`) |
+| 8 | `battery_reserve` | Safety and legal | Charge covers `min_battery_percent` **plus `2 × RTL_LAND_DELAY` (`60 s`)** of hover at PX4's live draw estimate (`BAT1_CAPACITY` + `BAT_AVRG_CURRENT`) |
+| 9 | `airspace` | Airspace and weather | ADS-B feed is healthy and `<= 15 s` old, onboard DAA surveillance is healthy, and no caution/warning traffic conflicts with this drone |
+| 10 | `logger` | Aircraft | Companion `flight_spooler` is active, PX4 `SDLOG_BACKEND` bit 0 is enabled, and `>= 64 MiB` disk space is free |
+| 11 | `remote_id` | Safety and legal | PX4 Open Drone ID is healthy (`COM_ARM_ODID >= 1`), or an admin standalone module attestation is within `12 h` (`remote_id_attestation_max_age_h`) |
+| 12 | `onboard_checks` | Safety and legal | `PATROL` mode, `LZ_CHECK` mode, and both onboard DAA arming checks (`DAA_PATROL`, `DAA_LANDING`) are registered in PX4 with fresh heartbeats |
+| 13 | `landing_check` | Safety and legal | Valid landing pads are loaded in `drone_landing` (passes with `"warn": true` if `object_detector` is offline, falling back to `"not checked"` landing after `RTL_LAND_DELAY`) |
+
+*(Note: On the Command Center Preflight card, contextual rows for selected plan geometry and optional weather feeds render as `N/A` when performing a manual takeoff or when no external weather provider is configured.)*
+
+See [BVLOS Safety](/docs/operations/bvlos-safety) and [BVLOS CLI commands](/docs/sdk-reference/bvlos-cli) for full configuration and CLI workflows.
 
 ## Simulation (SITL)
 
@@ -46,7 +69,9 @@ When **BVLOS Mode** is enabled (`droneos bvlos on`), the Fleet API refuses `arm`
 
 ## Real Hardware
 
-> **Validation note:** Full Holybro X500 flight validation of the stock PX4 `v1.18.0` + BVLOS stack is pending prior to the first tagged release. Complete the bench qualification in [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment) before any flight test.
+<Callout type="info" title="Holybro X500 Validation Status">
+  Full Holybro X500 V2 flight validation of the stock PX4 `v1.18.0` + BVLOS stack is pending prior to the first tagged release. Complete the 12-step bench qualification in [Quick Start (Pixhawk)](/docs/getting-started/pixhawk_drone_deployment) before any outdoor flight test.
+</Callout>
 
 1. **Physical inspection** — frame, arms, motors, and propellers undamaged and torqued; battery secured with voltage verified; GPS mast clear; **USB cable unplugged** (`CBRK_USB_CHK=0` blocks arming with USB attached)
 2. **RC safety pilot ready** — RC transmitter powered on with verified manual mode switch so a safety pilot can take direct control at any time during visual testing

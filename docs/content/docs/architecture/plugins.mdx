@@ -1,59 +1,66 @@
 ---
 title: "Plugin Architecture"
 order: 6
-description: "How DroneOS jobs and plugins work across the Fleet API, onboard modes, and the Command Center UI."
+description: "How DroneOS jobs and plugins work across the Fleet API, onboard PX4 modes, and sandboxed Command Center UIs."
 ---
-Status: built. Jobs, the plugin registry and the plugin proxy live in the fleet API; Patrol, Dispatch, Inspect, Search and Follow are plugins. Every job UI ships with its plugin (a plain ES module using window.DroneOS), plugins install live, and the fleet API checks that each running job's plugin still answers. Python plugins use the plugin SDK (`droneos.plugin`: the job is one function; Inspect, Search and Follow are written with it). Developer guide: [Writing a Plugin](/docs/sdk-reference/plugins).
+A **job** is an autonomous mission a drone executes beyond manual stick or point-to-point flight: patrolling a perimeter, surveying a structure, sweeping a search box, tracking a moving subject, or responding to a live incident. DroneOS packages every autonomous mission type as a modular **plugin**, shipping five bundled plugins out of the box (**Inspect**, **Patrol**, **Search**, **Follow**, and **Dispatch**) alongside live runtime installation for custom plugins.
 
-## The idea
-A **job** is what a drone is doing beyond being flown by hand: patrol a route, respond to an incident, inspect a roof, search an area, follow a person... We can't write them all, so job types are **plugins**. Patrol, Dispatch, Inspect, Search and Follow are the five bundled plugins.
+Developer guide for building your own plugin: [Writing a Plugin](/docs/sdk-reference/plugins).
 
-**One job per drone at a time.** A drone on patrol is not also on a dispatch. The fleet API enforces it, the same way it enforces one pilot per drone.
+<Figure
+  src="/images/command-center/plan-mission.png"
+  alt="Command Center Plan screen showing the 5 bundled job plugins (Inspect, Patrol, Search, Follow, Dispatch) in the Mission type selector, an interactive 60x40m Inspect photo grid inside the Baylands geofence, settings inspector, and live route/margin/altitude validation pills."
+  caption="The Command Center Plan screen hosting all 5 bundled job plugins (Inspect, Patrol, Search, Follow, Dispatch). Each plugin renders inside a sandboxed iframe and validates routes live against the SORA 2.5 geofence margin and approved altitude band."
+/>
 
-## What a plugin is
-A manifest plus up to three parts. Each part is optional.
+## Core Model: One Job per Drone
 
-| Part | Runs | Job | Example |
+Just as the Fleet API enforces a single-pilot control lock per aircraft, it enforces **at most one active job per drone**. A drone running `Patrol` cannot simultaneously be assigned a `Dispatch` or `Inspect` job until the active job finishes or an operator steps in.
+
+### Anatomy of a Plugin
+
+A plugin consists of a JSON manifest (`droneos-plugin.json`) plus up to three optional components:
+
+| Component | Where It Runs | Role | Bundled Example |
 |---|---|---|---|
-| Cloud service | its own process on the command center | the job's logic: decides, sequences, records | dispatch: incidents → pick the closest drone; patrol: route, photos, report |
-| Onboard part | on the drone, as its **own ROS 2 node in its own container** next to drone_core (usually a PX4 external mode via px4-ros2-interface-lib); drone_core only selects the mode and relays its status | whatever must keep working if the link drops | patrol: the PATROL mode flies the loop and goes home on its own |
-| UI part | in the command center (`Plan`, `Fly`, `Review` + map) | start it (planner), watch it (live), look back (history) | patrol: draw route, progress, photo report |
+| **Cloud / Ground Service** | Separate HTTP process (`127.0.0.1`) behind Fleet API | Validates arguments, sequences mission legs, captures photos, and writes job reports | `inspect` (`:8092`), `search` (`:8093`), `follow` (`:8094`), `dispatch` (`:8081`) |
+| **Onboard Node** | Dedicated ROS 2 container alongside `drone_core` | Registers a PX4 external mode via `px4-ros2-interface-lib` for link-independent execution | `patrol` (`drone_patrol` container registering PX4 `PATROL` mode) |
+| **Sandboxed UI Module** | Command Center (`Plan`, `Fly`, `Review` + map) | Plain ES module (`window.DroneOS`) providing `Planner`, `Live`, `Report`, and map overlays | `plugins/*/ui/job.js` and `dispatch/ui/job.js` |
 
-Manifest (`droneos-plugin.json`): id, name, version, which parts it has, the UI bundle URL, the service URL, and the onboard capability it needs (e.g. external mode "PATROL").
+The manifest (`droneos-plugin.json`) declares `id`, `name`, `version`, `operator`, `service_url`, optional `ui` path, and any required `onboard_mode` capability (such as `"PATROL"`).
 
-## Rules (same for every plugin)
-- **A plugin flies drones only through the fleet API**, with its own operator name (e.g. "patrol", "dispatch"). No ROS from the cloud side. Everything it does lands in the activity log.
-- **Starting a job takes the drone's control** under the plugin's name. A human or agent can take over at any time (force take control). That **ends or pauses the job**, and the plugin is told.
-- **Safety commands always win:** land, return home and kill from anyone **end** the job; **hold pauses it** (resume continues from the current point, as patrol does today). PX4 failsafes and the geofence apply as always; a plugin can't switch them off.
-- **Onboard parts must be safe alone:** if the cloud service or the link dies mid-job, the drone finishes or holds/returns home by itself (patrol already does: process dies → PX4 RTL in ~1 s).
+## Universal Safety Rules
 
-## Fleet API additions
-- `GET /api/v1/plugins`: the plugins, bundled (folders in a plugins dir, re-read when it changes) and installed (`POST /api/v1/plugins` with a manifest, admins only; each gets its own operator token, shown once, stored hashed; `DELETE /api/v1/plugins/{id}` revokes it, refused while its job runs).
-- `GET /api/v1/drones/{name}/job`: the active job or null: `{plugin, id, started, operator, status text ("point 3 of 4"), progress 0-1, links}`.
-- `POST /api/v1/drones/{name}/job` (plugin starts a job; refused if the drone already has one), `PATCH` (plugin adds status text / links), `DELETE` (ends it, with a result: completed / stopped / failed + a link to its report).
-- **Progress comes from the drone**, not from the plugin: drone_core already reports it (mission status / PatrolStatus), so a dead cloud service doesn't freeze what operators see.
-- **How a job ended** is decided by the fleet API: control taken by someone → "stopped by operator"; PX4 failsafe set → "failsafe"; landed + disarmed after the plan finished → "completed"; otherwise "failed". (On PX4 v1.18 an RTL that lands publishes mode_completed (success) once landed and repeats it until disarm (`rtl_direct.cpp:119-121`, `navigator_main.cpp:926-929`), so px4-ros2-interface-lib's executor `rtl()` now ends with Success; landed + disarmed after the plan stays the signal for "completed".)
-- `GET /api/v1/jobs?drone=&plugin=`: history (the `Review` screen lists every job, any plugin).
-- **Event stream** (WebSocket `/api/v1/events`): mode_completed, control taken/released, job started/updated/ended, failsafe on/off, so plugins react instead of polling.
-- **Capabilities per drone:** drone_core publishes a retained `/<drone>/capabilities` topic containing registered onboard modes (`modes`: `name`, `nav_state`, `registered`, `heartbeat_fresh`, `version`) alongside build identity (`drone_core_git_sha`, `drone_core_image_digest`, `drone_core_build`), live PX4 firmware/link status (`px4_firmware_version`, `px4_git_sha`, `px4_link_ok`), `remote_id`, `onboard_logger_ok`, `onboard_disk_free_mb`, and live safety `px4_params` (see [drone_core (C++)](/docs/sdk-reference/drone-core)). The UI only offers jobs the drone can do. Always refer to modes **by name**: nav_state numbers depend on registration order (PATROL is 24 on drone1, 23 on drone2/3).
+Every bundled and third-party plugin obeys the same architectural invariants:
 
-## UI contract
-The command center loads a plugin's UI bundle (an ES module from its manifest URL) and gives it: the drone, its live state, a command runner (fleet API), and a small map API (draw a route/markers, ask for map clicks, show photo spots). It renders on the `Plan` screen (planner when idle), `Fly` screen (live view while its job runs), and `Review` screen (completed job history), while admins install or remove plugins from the `Settings` screen (`/settings`). Every plugin UI runs in a sandboxed iframe (opaque origin, no network of its own); the command center makes the fleet API calls it may make (its own `/plugins/<id>/...`, a few reads, starting its own jobs) and refuses the rest.
+- **Fleet API is the sole flight doorway:** Plugins command drones exclusively over HTTP through the Fleet API (`:8090`) using their own dedicated operator identity and hashed bearer token. No cloud plugin speaks ROS 2 or `rosbridge`, and every command is recorded in the audited activity log.
+- **Job start claims pilot control:** Starting a job acquires the drone's control lock under the plugin's operator name. Any human pilot or admin can force-take control at any moment, immediately stopping the job and notifying the plugin (`POST /jobs/{id}/stopped`).
+- **Safety commands always win:** `land`, `return_home`, and `kill` from any authorized operator terminate the active job immediately; `hold` pauses it (`resume` continues onboard missions from the current waypoint). Plugins cannot bypass PX4 failsafes, onboard DAA lockouts, or the site geofence.
+- **Bounded failure on service crash:** The Fleet API polls `GET /jobs/{id}` every `5 s`; if a cloud plugin stops answering for `15 s`, the Fleet API marks the job `failed` and commands the drone home (`AUTO_RTL`) — unless an `onboard_mode` (such as `PATROL`) is actively flying the mission on the companion computer, which finishes and returns on its own.
 
-## Migration
-1. **Patrol becomes plugin #1:** move the route store and the report recorder (patrols.py) out of the fleet API into a patrol service; the onboard PATROL mode stays as it is.
-2. **Dispatch:** already a separate service (dispatch_service + bridge). Make it use the job API; fold the useful bits of the /dispatch page (incident queue) into its UI part, then delete the old page.
-3. Write the plugin SDK docs + a tiny example plugin (e.g. "orbit a point for N minutes and take photos"). Done: `droneos.plugin` + plugins/inspect.
+## Fleet API Job & Plugin Endpoints
 
-## Onboard rules
-- **One container per plugin**, all from one image: a crash takes out only its own mode, and PX4 drops a dead mode by itself once it is not selected and the drone is disarmed (or `COM_MODE_ARM_CHK = 1`) (`ModeManagement.cpp:389-421`).
-- **drone_core also refuses a second job** while one is running or paused (STOP first). The fleet API stays the main check.
-- **PX4 v1.18 limits:** at most 8 external modes (EXTERNAL1-8) and 5 executors per drone (`ModeManagement.hpp:59`, `:85`). Modes and plain arming checks share 8 external-check slots (`externalChecks.hpp:46`), so PATROL, LZ_CHECK and the two DAA checks leave 4 for plugins. New registrations are refused **while armed** unless `COM_MODE_ARM_CHK = 1` (`ModeManagement.cpp:389-405`); it defaults to 0 on hardware (`commander_params.yaml:767-772`) and SITL sets 1 (`ROMFS/px4fmu_common/init.d-posix/px4-rc.simulator:11`), so no installing/restarting a plugin mid-flight on the X500. A plain arming check that stops answering is dropped after 4 missed 300 ms requests (~1.2 s; 11 before its first reply), and arming is **not** blocked: it fails open (`externalChecks.hpp:69-75`, `externalChecks.cpp:275-283`). A dead mode that is still selected blocks arming (drone_core switches to Hold after 3 s to clear it; PX4 also picks Hold on disarm if the mode is already unresponsive, `ModeManagement.cpp:494-515`). px4-ros2-interface-lib pinned at `release/1.18`.
-- Today a manual mode change mid-job only shows onboard as "deactivated"; QGC/RC switches look the same. Hence the fleet API rule above for how a job ended.
+- **`GET /api/v1/plugins`:** Lists bundled plugins (watched live in `plugins/`) and dynamically installed plugins (`POST /api/v1/plugins` by admins; `DELETE /api/v1/plugins/{id}` revokes its token and is refused while a job is active).
+- **`GET /api/v1/drones/{name}/job`:** Active job snapshot (`{plugin, id, started, operator, status, progress, links}`) or `null`.
+- **`POST` / `PATCH` / `DELETE /api/v1/drones/{name}/job`:** Starts, updates status/links, or closes a job (`completed`, `stopped`, or `failed`).
+- **Drone-sourced progress & terminal verdict:** Waypoint progress comes directly from `drone_core` (`PatrolStatus`), so a stalled cloud service never freezes operator telemetry. Terminal job outcome is determined authoritatively by the Fleet API: operator takeover → `"stopped by operator"`; PX4 failsafe → `"failsafe"`; landed + disarmed after plan completion → `"completed"`; otherwise `"failed"`.
+- **`GET /api/v1/jobs?drone=&plugin=`:** Historical job index surfaced on the Command Center **Review** screen.
+- **Event WebSocket (`/api/v1/events`):** Streams `mode_completed`, control lock changes, job lifecycle transitions, confirmed object sightings (`detected`), and failsafe events in real time so plugins react without polling.
+- **Retained Capabilities (`/<drone>/capabilities`):** `drone_core` publishes registered onboard external modes (`name`, `nav_state`, `registered`, `heartbeat_fresh`, `version`) alongside build SHAs, live PX4 firmware/link health, `remote_id`, `onboard_logger_ok`, and live safety `px4_params`. The Command Center only offers plugins whose required onboard mode is healthy on the selected drone. Always reference modes **by name** (`nav_state` slot numbers depend on registration order).
 
-## Questions we asked (answered above)
-1. Packaging onboard parts: one container per plugin (like patrol_node today) or one shared plugin host node?
-2. Capabilities: is listening to PX4's registered external modes (register_ext_component / vehicle_status nav states) enough to say "this drone can PATROL", or should drone_core publish an explicit capabilities topic?
-3. Job arbitration onboard: should drone_core also refuse a second job (defence in depth), or is the fleet API enough?
-4. Taking over mid-job: a manual command during PATROL switches PX4 out of the mode; does the onboard part reliably notice and report "stopped by operator" vs "failed"?
-5. Limits of external modes on PX4 we should design around (number of modes, the dead-mode can_arm catch, etc.).
+## Sandboxed UI Contract
+
+The Command Center loads each plugin's `ui/job.js` ES module inside `<iframe sandbox="allow-scripts">` with an opaque origin, zero storage/cookies, and `Content-Security-Policy: connect-src 'none'`. Through structured message passing on `window.DroneOS`, a plugin UI can only:
+
+1. Call its own `/api/v1/plugins/<id>/...` routes (including `blobUrl()` for mission JPEGs)
+2. Read `/geofence`, `/config`, `/me`, `/drones`, `/drones/<drone>`, `/drones/<drone>/job`, and `/jobs?plugin=<id>`
+3. Start jobs of its own plugin ID (`POST /drones/<drone>/job`) or trigger `ctx.returnHome()`
+
+All other endpoints return `403`. Plugins render on **Plan** (`Planner`), **Fly** (`Live` + map `overlay`), and **Review** (`Report`), while admins install or remove plugins from **Settings** (`/settings`).
+
+## Onboard External Mode Rules (Stock PX4 `v1.18.0`)
+
+- **One container per onboard mode:** Packaging each onboard mode in its own container (`drone_patrol`, `drone_landing`) isolates faults. If a container exits, PX4 drops the unselected mode automatically once disarmed (or immediately when `COM_MODE_ARM_CHK = 1`).
+- **Defense-in-depth job lock:** `drone_core` independently refuses a second onboard mission while one is active or paused (`STOP` required first), backing up the Fleet API's job lock.
+- **PX4 `v1.18.0` external-slot limits:** Stock PX4 supports at most **8 external modes** (`EXTERNAL1..8`) and **5 executors** per vehicle (`ModeManagement.hpp:59,85`), sharing **8 external arming-check slots** (`externalChecks.hpp:46`). DroneOS reserves 4 slots (`PATROL`, `LZ_CHECK`, `DAA_PATROL`, and `DAA_LANDING`), leaving **4 external slots** for custom onboard plugins.
+- **Registration while armed:** PX4 refuses new external mode registrations while armed unless `COM_MODE_ARM_CHK = 1` (`ModeManagement.cpp:389-405`). Hardware defaults to `0` (`commander_params.yaml:767-772`), so onboard mode containers cannot be installed or restarted mid-flight on physical aircraft (SITL sets `COM_MODE_ARM_CHK = 1`). If an active external mode stops responding, `drone_core` switches PX4 to `Hold` after `3 s` (and PX4 selects `Hold` on disarm) so a dead mode never leaves the vehicle unarmable.

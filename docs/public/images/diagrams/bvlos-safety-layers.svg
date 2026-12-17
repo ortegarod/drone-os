@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 680" width="1280" height="680" role="img" aria-labelledby="bvlos-title bvlos-desc">
+  <title id="bvlos-title">DroneOS Layered BVLOS Safety Geometry and Onboard Safeguards</title>
+  <desc id="bvlos-desc">Technical diagram of JARUS SORA 2.5 outer property boundary, 32 m horizontal and 8 m vertical stopping-margin insets, PX4 onboard flight area, 25 to 50 m altitude band, backup rally pads, and the 5 onboard safety pillars.</desc>
+  <defs>
+    <style>
+      .title { font: 700 16px 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #e7eef5; letter-spacing: 0.04em; }
+      .zone { font: 700 11px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94a3b8; letter-spacing: 0.07em; }
+      .card-h { font: 600 13px 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #e7eef5; }
+      .card-sub { font: 400 11px 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #94a3b8; }
+      .mono { font: 600 11px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #22d3ee; }
+      .mono-sm { font: 500 10px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #cbd5e1; }
+      .mono-safe { font: 600 10.5px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #34d399; }
+      .mono-warn { font: 600 10.5px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #fbbf24; }
+    </style>
+    <marker id="b-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="b-cyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#22d3ee"/>
+    </marker>
+    <pattern id="b-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.8" fill="#1e293b"/>
+    </pattern>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1280" height="680" rx="16" fill="#0b1017"/>
+  <rect width="1280" height="680" rx="16" fill="url(#b-grid)" opacity="0.75"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="678.5" rx="15.25" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="20" y="18" width="1240" height="44" rx="10" fill="#111824" stroke="#1e293b"/>
+  <circle cx="42" cy="40" r="5" fill="#34d399"/>
+  <text x="56" y="45" class="title">LAYERED BVLOS SAFETY GEOMETRY (JARUS SORA 2.5) &amp; ONBOARD SAFEGUARDS</text>
+  <rect x="920" y="27" width="324" height="26" rx="6" fill="#083344" stroke="#22d3ee" stroke-width="1"/>
+  <text x="1082" y="44" text-anchor="middle" class="mono">config/bvlos_release.json · 33 Pinned Params</text>
+
+  <!-- TOP LEFT: HORIZONTAL CONTAINMENT (PLAN VIEW) -->
+  <rect x="20" y="76" width="606" height="386" rx="12" fill="#0d141f" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="38" y="100" class="zone">HORIZONTAL CONTAINMENT (TOP-DOWN PLAN VIEW)</text>
+
+  <!-- Outer Property Boundary -->
+  <rect x="44" y="118" width="558" height="324" rx="12" fill="#29200b" fill-opacity="0.38" stroke="#fbbf24" stroke-width="2" stroke-dasharray="8 5"/>
+  <text x="60" y="140" class="mono-warn">OUTER PROPERTY BOUNDARY (CONTINGENCY VOLUME EDGE)</text>
+  <text x="60" y="156" class="card-sub" font-size="10.5">SORA 2.5 Horizontal Inset: S_CV = 32 m (GNSS + Pos + Map + React + Brake)</text>
+
+  <!-- 32m Inset Dimension Arrows -->
+  <line x1="46" y1="292" x2="112" y2="292" stroke="#fbbf24" stroke-width="1.6" marker-start="url(#b-amber)" marker-end="url(#b-amber)"/>
+  <rect x="52" y="268" width="54" height="18" rx="4" fill="#0b1017" stroke="#fbbf24" stroke-width="1"/>
+  <text x="79" y="281" text-anchor="middle" class="mono-warn">32 m</text>
+
+  <!-- Inner Flight Area (Uploaded to PX4) -->
+  <rect x="114" y="172" width="430" height="244" rx="10" fill="#0b2620" fill-opacity="0.65" stroke="#34d399" stroke-width="2.2"/>
+  <text x="130" y="194" class="mono-safe">PX4 ONBOARD FLIGHT AREA (GF_ACTION = 3: HOLD 5s → AUTO_RTL)</text>
+  <text x="130" y="210" class="card-sub">Hash-verified onboard by geofence_loader · Enforced by Fleet API, Plugins &amp; PX4</text>
+
+  <!-- Grown Exclusion Zone inside Flight Area -->
+  <rect x="384" y="232" width="140" height="94" rx="8" fill="#29200b" stroke="#fbbf24" stroke-width="1.4" stroke-dasharray="5 4"/>
+  <rect x="404" y="250" width="100" height="58" rx="5" fill="#1a1207" stroke="#f87171" stroke-width="1.4"/>
+  <text x="454" y="276" text-anchor="middle" class="mono-warn">NO-FLY ZONE</text>
+  <text x="454" y="294" text-anchor="middle" class="card-sub">+32 m buffer</text>
+
+  <!-- Home Pad & Standoff Disc -->
+  <circle cx="212" cy="306" r="46" fill="#22d3ee" fill-opacity="0.08" stroke="#22d3ee" stroke-opacity="0.5" stroke-dasharray="4 4"/>
+  <circle cx="212" cy="306" r="14" fill="#083344" stroke="#22d3ee" stroke-width="2"/>
+  <text x="212" y="310" text-anchor="middle" class="mono">H</text>
+  <text x="212" y="336" text-anchor="middle" class="mono-sm">PX4 HOME</text>
+  <text x="212" y="366" text-anchor="middle" class="card-sub">28 m LZ_CHECK disc</text>
+
+  <!-- Backup Rally Pads -->
+  <circle cx="328" cy="262" r="12" fill="#0b2620" stroke="#34d399" stroke-width="2"/>
+  <text x="328" y="266" text-anchor="middle" class="mono-safe">R1</text>
+  <text x="328" y="290" text-anchor="middle" class="mono-sm">Rally Pad 1</text>
+
+  <circle cx="348" cy="364" r="12" fill="#0b2620" stroke="#34d399" stroke-width="2"/>
+  <text x="348" y="368" text-anchor="middle" class="mono-safe">R2</text>
+  <text x="348" y="392" text-anchor="middle" class="mono-sm">Rally Pad 2 (&gt;=10 m)</text>
+
+  <!-- Divert arrow Home -> R1 -->
+  <path d="M 226 298 Q 272 268 314 264" fill="none" stroke="#22d3ee" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#b-cyan)"/>
+  <text x="274" y="246" text-anchor="middle" class="mono-sm">Divert if occupied</text>
+
+  <!-- TOP RIGHT: VERTICAL ALTITUDE PROFILE -->
+  <rect x="646" y="76" width="614" height="386" rx="12" fill="#0d141f" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="664" y="100" class="zone">VERTICAL ALTITUDE PROFILE (METERS ABOVE PX4 HOME)</text>
+
+  <!-- 50m Property Ceiling -->
+  <rect x="730" y="126" width="508" height="48" fill="#29200b" fill-opacity="0.55"/>
+  <line x1="730" y1="126" x2="1238" y2="126" stroke="#fbbf24" stroke-width="2" stroke-dasharray="8 5"/>
+  <text x="718" y="130" text-anchor="end" class="mono-warn">50 m</text>
+  <text x="744" y="146" class="mono-warn">Property Ceiling (max_altitude_m = 50 m)</text>
+  <text x="744" y="164" class="card-sub">Vertical Stopping Margin ΔH = 8 m (Baro 1m + Climb/Reaction Braking 6.85m)</text>
+
+  <!-- 42m PX4 Vertical Fence -->
+  <rect x="730" y="174" width="508" height="36" fill="#083344" fill-opacity="0.65"/>
+  <line x1="730" y1="174" x2="1238" y2="174" stroke="#22d3ee" stroke-width="2"/>
+  <text x="718" y="178" text-anchor="end" class="mono">42 m</text>
+  <text x="744" y="196" class="mono">PX4 Vertical Fence (GF_MAX_VER_DIST = 42 m) · 5 m RTL Headroom</text>
+
+  <!-- 25m - 37m Safe Cruise & RTL Band -->
+  <rect x="730" y="210" width="508" height="104" fill="#0b2620" fill-opacity="0.72"/>
+  <line x1="730" y1="210" x2="1238" y2="210" stroke="#34d399" stroke-width="1.4" stroke-dasharray="5 4"/>
+  <text x="718" y="214" text-anchor="end" class="mono-safe">37 m</text>
+  <text x="744" y="234" class="mono-safe">APPROVED MISSION &amp; RTL BAND (25 m – 37 m above Home)</text>
+  <text x="744" y="254" class="card-sub">· Plugins bound altitude to [min_cruise_altitude_m, flight_area.max - 5 m]</text>
+  <text x="744" y="272" class="card-sub">· RTL_RETURN_ALT &lt;= 37 m stays clear of strict 42 m PX4 vertical fence</text>
+  <text x="744" y="290" class="card-sub">· ADS-B DAA DESCEND_HOLD brakes &amp; descends to Cruise Floor (25 m)</text>
+
+  <!-- 25m Cruise Floor & Return Pause -->
+  <line x1="730" y1="314" x2="1238" y2="314" stroke="#34d399" stroke-width="2.2"/>
+  <text x="718" y="318" text-anchor="end" class="mono-safe">25 m</text>
+  <rect x="730" y="314" width="508" height="106" fill="#111824"/>
+  <text x="744" y="336" class="mono">Above-Tree Cruise Floor &amp; Return Pause (RTL_DESCEND_ALT = 25 m)</text>
+  <text x="744" y="356" class="card-sub">· Vertical Climb/Descent Corridor Only (no lateral cruise below 25 m)</text>
+  <text x="744" y="374" class="card-sub" font-size="10.5">· Return pauses ≤30 s (RTL_LAND_DELAY): 45° camera checks pad at 25–28 m</text>
+
+  <!-- Ground Datum 0m -->
+  <line x1="730" y1="420" x2="1238" y2="420" stroke="#94a3b8" stroke-width="2"/>
+  <text x="718" y="424" text-anchor="end" class="mono-sm">0 m</text>
+  <rect x="746" y="408" width="96" height="12" rx="3" fill="#22d3ee"/>
+  <text x="854" y="418" class="mono-sm" font-size="10">PX4 Home &amp; Verified Rally Pads (spacing ≥76 m)</text>
+
+  <!-- BOTTOM: 5 BVLOS SAFETY PILLARS -->
+  <rect x="20" y="478" width="1240" height="182" rx="12" fill="#0d141f" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="38" y="502" class="zone">FIVE VERIFIED BVLOS SAFETY PILLARS (STOCK PX4 v1.18.0 + COMPANION)</text>
+
+  <!-- Pillar 1 -->
+  <rect x="38" y="516" width="228" height="126" rx="9" fill="#111824" stroke="#34d399" stroke-width="1.4"/>
+  <text x="52" y="540" class="mono-safe">01 · 13-CHECK GATE</text>
+  <text x="52" y="562" class="card-h">Pre-Flight Readiness</text>
+  <text x="52" y="582" class="card-sub">33 pinned PX4 params, clean</text>
+  <text x="52" y="599" class="card-sub">git SHAs, 2×30s battery</text>
+  <text x="52" y="616" class="card-sub">reserve &amp; HMAC receipt</text>
+
+  <!-- Pillar 2 -->
+  <rect x="282" y="516" width="228" height="126" rx="9" fill="#111824" stroke="#22d3ee" stroke-width="1.4"/>
+  <text x="296" y="540" class="mono">02 · LOST-LINK RTL</text>
+  <text x="296" y="562" class="card-h">Onboard Link Failsafe</text>
+  <text x="296" y="582" class="card-sub">10 s loss (COM_DL_LOSS_T)</text>
+  <text x="296" y="599" class="card-sub">→ 5 s Hold → AUTO_RTL</text>
+  <text x="296" y="616" class="card-sub">(COM_DLL_EXCEPT = 0)</text>
+
+  <!-- Pillar 3 -->
+  <rect x="526" y="516" width="228" height="126" rx="9" fill="#111824" stroke="#34d399" stroke-width="1.4"/>
+  <text x="540" y="540" class="mono-safe">03 · ADS-B DAA</text>
+  <text x="540" y="562" class="card-h">Single Onboard Authority</text>
+  <text x="540" y="582" class="card-sub">610 m × 76 m · 45 s window</text>
+  <text x="540" y="599" class="card-sub">HOLD / DESCEND_HOLD / LAND</text>
+  <text x="540" y="616" class="card-sub">10 s feed-loss Return</text>
+
+  <!-- Pillar 4 -->
+  <rect x="770" y="516" width="228" height="126" rx="9" fill="#111824" stroke="#34d399" stroke-width="1.4"/>
+  <text x="784" y="540" class="mono-safe">04 · ONBOARD LZ_CHECK</text>
+  <text x="784" y="562" class="card-h">Pad Occupancy Scan</text>
+  <text x="784" y="582" class="card-sub">5 s look from 45° camera</text>
+  <text x="784" y="599" class="card-sub">standoff; diverts to rally</text>
+  <text x="784" y="616" class="card-sub">pad if person/car within 8 m</text>
+
+  <!-- Pillar 5 -->
+  <rect x="1014" y="516" width="228" height="126" rx="9" fill="#111824" stroke="#22d3ee" stroke-width="1.4"/>
+  <text x="1028" y="540" class="mono">05 · FAA EVIDENCE ZIP</text>
+  <text x="1028" y="562" class="card-h">Spooler &amp; Audit Trail</text>
+  <text x="1028" y="582" class="card-sub">4 Hz companion spooler,</text>
+  <text x="1028" y="599" class="card-sub">MAVLink .ulg SHA-256 &amp;</text>
+  <text x="1028" y="616" class="card-sub">exportable .bundle.zip</text>
+</svg>

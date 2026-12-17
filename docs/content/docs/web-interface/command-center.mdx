@@ -1,69 +1,140 @@
 ---
 title: "Command Center"
 order: 1
-description: "The 6-screen React and Vite web ground control station built on the Fleet API."
+description: "Visual tour, architecture, and security model of the 6-screen React and Vite web ground control station."
 ---
-The DroneOS Command Center (`web_interface/frontend/`) is a 6-screen React 18, TypeScript, Vite 6, and Leaflet web application for monitoring fleets, planning autonomous jobs, verifying BVLOS pre-flight readiness, flying manually, reviewing flight logs, and administering site settings.
+The DroneOS Command Center (`web_interface/frontend/`) is a 6-screen React 18, TypeScript, Vite 6, and Leaflet web ground control station for monitoring multi-drone fleets, planning autonomous plugin jobs, enforcing the 13-check BVLOS readiness gate, flying manually, replaying flight logs, and administering site geofences and operators.
 
-The browser communicates **exclusively with the Fleet API (`:8090`)** (proxied through the frontend server on `:3000`); it never connects directly to ROS 2 or `rosbridge`, and there is no in-page AI chat widget (AI agents operate alongside humans via the Fleet API and `droneos` CLI).
+The browser communicates **exclusively with the Fleet API (`:8090`)** (proxied through the frontend Express server on `:3000`). It never connects directly to ROS 2 or `rosbridge`, and there is no embedded AI chat widget — AI agents operate alongside human pilots through the audited Fleet API and `droneos` CLI.
 
-```text
-Browser ──HTTP + WebSocket──► frontend server (:3000) ──proxy /api/v1──► Fleet API (:8090) ──rosbridge (:9090)──► drone_core
-                                       │                                        └── /api/v1/plugins/<id> ──► plugin services
-                                       └── /camera ──► camera_proxy / web_video_server (:8080)
-```
+## Six-Screen Visual Tour
 
-## Six Screens
+Every top-bar view shares persistent fleet status indicators on the top right: active fleet count (`3 drones · 1 flying`), live alert counter pill (`2 alerts`), Fleet API connection lamp (`Fleet API`), signed-in operator identity and role (`admin Admin`), and the admin **Settings** gear button.
 
-- **Fleet (`/fleet`)** — Fleet rail sorted by attention priority, full-bleed Leaflet map, selected-drone health inspector, and live activity log. Selecting a drone never claims pilot control.
-- **Plan (`/plan`)** — Mission planner for the 5 bundled plugins (`Patrol`, `Inspect`, `Search`, `Follow`, `Dispatch`) and any live-installed plugins, with live geofence and altitude-band validation.
-- **Preflight (`/plan/preflight`)** — 13-check BVLOS readiness checklist grouped across aircraft, mission/area, safety/legal, and airspace, gating mission launch when BVLOS Mode is active.
-- **Fly (`/fly/:drone`)** — Split, Video, and Map cockpit layouts, telemetry safety bar, manual flight controls (`takeoff`, `goto`, `hold`, `orbit`, `return_home`, `land`), active plugin live panel, alert overlay, and a 2-second hold Emergency Stop (`kill`).
-- **Review (`/review`)** — Post-flight GPS track replay, scrubbable multi-lane telemetry timeline, compliance findings, completed plugin job reports, FAA CSV export, and signed/hashed FAA `.zip` waiver evidence bundle download.
-- **Settings (`/settings`, admins)** — Property polygon geofence and backup rally-point editor, BVLOS Mode gate and Remote ID attestation, operator accounts and roles (`admin`, `pilot`, `viewer`), live plugin installation/removal, and raw telemetry diagnostics.
+### 1. Fleet (`/fleet`) — Fleet Situational Awareness
 
-## Running in Docker
+<Figure
+  src="/images/command-center/fleet-overview.png"
+  alt="Command Center Fleet screen showing the attention-sorted Fleet rail on the left, Baylands satellite map with SORA 2.5 inset geofence in the center, selected-drone health and control inspector on the right, and audited Activity log drawer along the bottom."
+  caption="Screen 1 — Fleet (/fleet): attention-sorted aircraft rail, full-bleed Baylands map with yellow SORA 2.5 inset flight area, non-intrusive drone health inspector, and filterable real-time Activity audit stream."
+/>
 
-### Local simulation (`docker-compose.dev.yml`)
+- **Attention-Sorted Fleet Rail (left):** Lists every discovered aircraft (`drone1`, `drone2`, `drone3`) ordered by operational priority — airborne or alerting drones (`FLYING · LOITER`) surface above grounded aircraft (`READY`), showing height above Home, battery percentage, link latency, satellite count, and current pilot lock (`admin` vs `no pilot`).
+- **Full-Bleed Airspace & Geofence Map (center):** Displays live aircraft headings and altitude tags over satellite or street tiles, the yellow dashed **PX4 Flight Area** (inset inside the property boundary by the SORA 2.5 stopping margin), outer surveillance perimeter, and map zoom/layer/fit/recenter controls.
+- **Selected-Drone Inspector (right):** **Selecting a drone never claims pilot control.** Operators safely inspect live **Health** (`Battery` alongside PX4's live `low 15% / critical 7% / emergency 5%` thresholds, `Control link`, `GPS` fix and satellites, `Geofence` containment, `Remote ID` broadcast state, and `Video` status), active **Mission** progress, and quick actions (`Open in Fly`, `Plan`, `Release`, `Hold`).
+- **Audited Activity Drawer (bottom):** Real-time event stream filterable by **All**, **People**, **AI · Plugins**, and **Safety**, recording every accepted or rejected command and onboard DAA/safety alert with timestamps and operator attribution.
 
-```bash
-docker compose -f docker/dev/docker-compose.dev.yml up -d frontend
-```
+### 2. Plan (`/plan`) — Plugin Mission Planner & Live Validation
 
-On first start on a fresh clone, the `frontend` container automatically runs `npm run build` if `dist/index.html` is missing, then serves the production bundle on `http://localhost:3000` via `node server.js` (proxying `/api/v1` to `fleet_api` on `127.0.0.1:8090` and `/camera` to `127.0.0.1:8080`). Start `fleet_api` on `:8090` (see [Quick Start (SITL)](/docs/getting-started/quick-start)) so login and `/api/v1/*` requests succeed.
+<Figure
+  src="/images/command-center/plan-mission.png"
+  alt="Command Center Plan screen showing the 4-step workflow bar (Plan, Preflight, Fly, Review), the 5 bundled job plugins (Inspect, Patrol, Search, Follow, Dispatch), an interactive 60x40 m Inspect lawnmower grid on the map, Inspect settings on the right, and green validation pills along the bottom."
+  caption="Screen 2 — Plan (/plan): sandboxed mission planner for Inspect, Patrol, Search, Follow, and Dispatch with interactive map geometry tools and pre-takeoff geofence/altitude-band validation."
+/>
 
-### Remote server / VPS (`docker-compose.vps.yml`)
+- **4-Step Launch Stepper (top center):** Guides operators cleanly through `1 Plan` → `2 Preflight` → `3 Fly` → `4 Review`.
+- **Mission Type & Target Selector (left):** Selects among the **5 bundled job plugins** (`Inspect` photo grid, `Patrol` route loop, `Search` expanding sweep, `Follow` target tracker, `Dispatch` incident response) plus any live-installed custom plugins, paired with the active site geofence and target aircraft (`drone1 READY`).
+- **Interactive Geometry Toolbar & Canvas (center):** Provides `Rectangle`, `Polygon`, `Circle`, and `Clear` drawing tools with draggable vertex handles and live pass/photo estimates (`60 × 40 m · 3 passes · ~15 photos`) constrained inside the yellow dashed flight area.
+- **Plugin Parameter Inspector (right):** Renders the selected plugin's sandboxed `Planner` panel (`Area`, `Photo every`, `Altitude above Home`, `Speed`, `Camera` pitch, `Report title`, and advanced lane/return options).
+- **Live Safety Validation Bar (bottom):** Continuously verifies the draft route before pre-flight, displaying green/red status pills for **`Route valid`**, **`Inside geofence · 29 m margin`**, **`40 m · band 25–45 m`** (enforcing `[min_cruise_altitude_m, flight_area.max_altitude_m - 5 m]`), estimated flight duration, `Save mission`, and **`Continue to preflight →`**.
 
-In split deployments (`docker/vps/docker-compose.vps.yml`), `:3000` is the only network-exposed port while `fleet_api`, `camera_proxy`, and plugin services bind to `127.0.0.1`. `docker restart frontend_node` rebuilds `dist/` and restarts `server.js`.
+### 3. Preflight (`/plan/preflight`) — 13-Check BVLOS Readiness Gate
 
-Every origin operators browse to must be listed in `DRONEOS_WEB_ORIGINS` (defaults to `http://localhost:3000,http://127.0.0.1:3000`; e.g. `http://cc.example.ts.net:3000,https://cc.example.ts.net`). Requests with any other `Host` receive `421`.
+<Figure
+  src="/images/command-center/preflight-checklist.png"
+  alt="Command Center Preflight modal for drone1 showing 3 warnings and 11 passed items across Aircraft, Mission and area, Safety and legal, and Airspace and weather, with mandatory warning acknowledgment checkbox and Authorize & start button."
+  caption="Screen 3 — Preflight (/plan/preflight): live 13-check readiness evaluation against config/bvlos_release.json with expandable check details, explicit warning acceptance, and fail-closed BVLOS gating."
+/>
 
-## Local Development & Testing (Vite 6)
+- **Header Summary & Release Stamp:** Identifies the target drone, planned takeoff or mission, pilot, active BVLOS Mode state (`BVLOS on` vs `BVLOS off`), frozen release identifier, and live `warnings` / `passed` counters.
+- **Four Structured Verification Groups:**
+  - **Aircraft:** `Battery` vs launch minimum (`60%`), `GPS` 3D fix/satellites/HDOP, `PX4 pre-flight checks` (`can_arm`), `No active PX4 failsafe`, `Flight controller parameters` (all **33** pinned PX4 parameters), and `Onboard flight logger` (`flight_spooler` + PX4 `SDLOG_BACKEND`).
+  - **Mission and area:** Selected mission geometry and `Geofence` onboard PX4 hash verification, stopping margin, cruise floor, and usable backup rally pads (`>= 10 m` from Home).
+  - **Safety and legal:** `Remote ID` broadcast or 12-hour module attestation, live `If link is lost` failsafe readout (`COM_DL_LOSS_T` → `COM_FAIL_ACT_T` → `NAV_DLL_ACT=2`), `Software release` SHA freeze check, `battery_reserve` (`2 × RTL_LAND_DELAY` hover margin), `onboard_checks` (`PATROL`, `LZ_CHECK`, `DAA_PATROL`, `DAA_LANDING`), and `landing_check` pad readiness.
+  - **Airspace and weather:** Live `ADS-B feed` freshness (`<= 15 s`) and conflict status, plus optional weather integration.
+- **Launch Gate & HMAC Receipt:** Expandable `Details >` rows explain exact thresholds. When BVLOS Mode is off, any `WARN` items require explicit pilot acknowledgment (`I've read the warnings and accept them for this flight`) before **`Authorize & start`** unlocks; when **BVLOS Mode is on**, every single check must be `PASS` (`HTTP 409` otherwise), generating an HMAC-SHA256 launch receipt.
 
- The `frontend` Docker container serves static `dist/` builds rather than hot-reloading source edits. For live hot-module replacement during UI development, run Vite locally with **Node.js `24+`**:
+### 4. Fly (`/fly/:drone`) — Live Flight Cockpit & Emergency Controls
 
-```bash
-cd web_interface/frontend
-npm install
-npm run dev           # Vite 6 dev server on :3000 (same session login & /api/v1 + /camera proxies as server.js)
-npm run build         # Production Vite bundle -> dist/ (plus sandboxed plugin-frame runtime)
-npm start             # node server.js on :3000
-```
+<Figure
+  src="/images/command-center/fly-live.png"
+  alt="Command Center Fly screen in Split layout showing Fleet rail, critical Remote ID alert card with quick Hold/Return buttons, live 45-degree front camera feed with detector active at 3 fps, active flight and lost-link failsafe panel, bottom telemetry safety strip, flight command bar, and 2-second hold Emergency Stop."
+  caption="Screen 4 — Fly (/fly/:drone): Split cockpit combining live map tracking, session-proxied MJPEG camera stream, real-time alert actions, live PX4 failsafe summary, telemetry strip, and 2-second hold Emergency Stop."
+/>
 
-Automated server and Playwright UI tests run without a simulator or live Fleet API (all `/api/v1` HTTP and WebSocket endpoints are mocked in-process):
+- **Layout Switcher & Link Lamps (bottom left):** Toggles instantly between **`Split`**, **`Video`**, and **`Map`** views while displaying independent green/amber health dots for `Control`, `Telemetry`, and `Video`.
+- **Actionable Alert Overlay (upper center-left):** Surfaces active safety notifications (such as `Remote ID not broadcasting` `CRITICAL`, `gps_alert`, `traffic_avoidance`, or running `LZ_CHECK` pad diversions) with one-click **`Return home`** and **`Hold`** buttons.
+- **Authenticated Live Camera Panel (upper right):** Streams `/camera/stream?topic=/drone1/camera` (`LIVE · drone1 · front camera`) with reticle overlay, fullscreen toggle, gimbal/zoom status, and live onboard detector frame rate (`detector active · 3 fps`).
+- **Active Flight & Failsafe Card (middle right):** Shows current flight state (`Flying · LOITER` or the running plugin's sandboxed `Live` view), manual flight commands, target distance, and the live **If link is lost** chain read directly from PX4 parameters (`10 s` loss → `5 s` Hold → `Return`, plus expandable `PX4 failsafes`).
+- **Telemetry Safety Strip (bottom center):** High-contrast tabular readouts for **`Altitude`** (m above Home), **`Speed`** (m/s), **`Battery`** (%), **`Link`** (`OK` + RTT), **`Fence`** (`INSIDE` / breach), and **`Remote ID`** (`ON` / `OFF`).
+- **Pilot Control Bar & 2-Second Emergency Stop (bottom):** Displays active pilot lock (`In control: admin (you)` + `Release`), primary flight actions (`Hold`, `Resume`, `Abort mission`, `Return home`, `Land`), and the isolated red **`EMERGENCY STOP`** button requiring a deliberate **2-second press-and-hold** before sending PX4 force-disarm (`kill`).
 
-```bash
-cd web_interface/frontend
-npm run test:server   # Host/Origin guard, session login, proxy, and auto-login tests
-npm run test:install  # One-time headless Chromium install
-npm test              # Playwright E2E suite across all 6 screens and sandboxed plugin UIs
-```
+### 5. Review (`/review`) — Post-Flight Replay & FAA Waiver Bundles
+
+<Figure
+  src="/images/command-center/flight-review.png"
+  alt="Command Center Review screen showing recorded flights and jobs on the left with OK and WARN verdicts, satellite GPS flight trace in the center, Photos and Findings compliance card on the top right, and scrubbable multi-lane telemetry timeline with FAA CSV and FAA bundle (.zip) export buttons at the bottom."
+  caption="Screen 5 — Review (/review): recorded arm-to-disarm flight index, GPS trajectory map, compliance Findings inspector, scrubbable 7-lane timeline, and one-click FAA CSV / .bundle.zip export."
+/>
+
+- **Recorded Flights & Jobs Rail (left):** Filterable by drone and date, badging every arm-to-disarm flight with its automated compliance verdict (`OK` or `WARN`) and headline finding (such as an `LZ_CHECK` occupied-pad hold/diversion or pending `.ulg` hash verification).
+- **Trajectory Map & Findings Panel (center & upper right):** Plots the recorded GPS track over the site imagery alongside mission **`Photos`** and post-flight **`Findings`** (DAA response latency, link-loss return latency, rally-pad touchdown verification, and version-stamp checks).
+- **Scrubbable Multi-Lane Timeline & Exports (bottom):** Displays flight summary metrics (`Duration`, `Max above Home`, `Photos`, `Alerts`, `Takeovers`, `PX4 log` ID, onboard `ULog` SHA-256 verification status, and `Pilot`), synchronized playback lanes (`Altitude`, `People` commands, `AI / plugins`, PX4 `Mode` transitions, `Photos`, `Alerts`, and `Link / video`) with `Play` / speed controls, and one-click **`Job report`**, **`FAA CSV`**, and **`FAA bundle (.zip)`** downloads.
+
+### 6. Settings (`/settings`) — Geofence, BVLOS, RBAC & Plugins (Admins)
+
+<Figure
+  src="/images/command-center/settings-geofence.png"
+  alt="Command Center Settings screen opened to Sites and geofences showing the active Property geofence card with drone1, drone2, and drone3 SYNCED badges, Baylands polygon and Home marker on the map, Edit corners and Sync to drones toolbar, and Property site rules panel at the bottom."
+  caption="Screen 6 — Settings (/settings): admin-only configuration for property geofences, SORA 2.5 ceiling/cruise-floor rules, onboard per-drone PX4 sync verification, operator RBAC, and live plugin installation."
+/>
+
+- **Five Admin Sections (left rail):** `Sites and geofences`, `Drones` (BVLOS Mode toggle, release freeze, and standalone Remote ID attestation), `People and roles` (`admin`, `pilot`, `viewer` token management), `Plugins` (live manifest install, token rotation, and removal), and `Diagnostics` (raw telemetry inspection). Every administrative change is logged under the admin's operator name.
+- **Sites & Onboard Sync Status (upper left & map):** Manages property inclusion/exclusion polygons and backup rally pads (`Edit corners`, `Sync to drones`, `Clear`) while showing live per-drone PX4 read-back confirmation (`drone1 · SYNCED`, `drone2 · SYNCED`, `drone3 · SYNCED`).
+- **Property Site Rules Editor (bottom):** Configures `Max altitude` (`50 m` property ceiling), above-tree `Min cruise floor` (`25 m`), `Return-home altitude` (`30 m`), live PX4 breach behavior (`Fence breach → Hold 5 s → Return (GF_ACTION=3)`), and allowed site drones. Fences can only be edited while all affected drones are landed.
+
+## Running & Developing the Command Center
+
+<Tabs items={["Local Simulation (Docker)", "Remote Server / VPS", "Vite 6 Dev & E2E Tests"]}>
+  <Tab value="Local Simulation (Docker)">
+    ```bash
+    docker compose -f docker/dev/docker-compose.dev.yml up -d frontend
+    ```
+
+    On first start on a fresh clone, the `frontend` container automatically runs `npm run build` if `dist/index.html` is missing, then serves the production bundle on `http://localhost:3000` via `node server.js` (proxying `/api/v1` to `fleet_api` on `127.0.0.1:8090` and `/camera` to `127.0.0.1:8080`). Start `fleet_api` on `:8090` (see [Quick Start (SITL)](/docs/getting-started/quick-start)) so login and `/api/v1/*` requests succeed.
+  </Tab>
+  <Tab value="Remote Server / VPS">
+    In split deployments (`docker/vps/docker-compose.vps.yml`), `:3000` is the **only** network-exposed port while `fleet_api`, `camera_proxy`, and plugin services bind strictly to `127.0.0.1`. Running `docker restart frontend_node` rebuilds `dist/` and restarts `server.js`.
+
+    Every origin operators browse to must be listed in `DRONEOS_WEB_ORIGINS` (defaults to `http://localhost:3000,http://127.0.0.1:3000`; e.g. `http://cc.example.ts.net:3000,https://cc.example.ts.net`). Requests with any other `Host` header receive HTTP `421`.
+  </Tab>
+  <Tab value="Vite 6 Dev & E2E Tests">
+    For live hot-module replacement during UI development, run Vite 6 locally with **Node.js `24+`**:
+
+    ```bash
+    cd web_interface/frontend
+    npm install
+    npm run dev           # Vite 6 dev server on :3000 (same session login & /api/v1 + /camera proxies)
+    npm run build         # Production Vite bundle -> dist/ (plus sandboxed plugin-frame runtime)
+    npm start             # node server.js on :3000
+    ```
+
+    Automated server and Playwright E2E tests run without a simulator or live Fleet API (all `/api/v1` HTTP and WebSocket endpoints are mocked in-process):
+
+    ```bash
+    cd web_interface/frontend
+    npm run test:server   # Host/Origin guard, session login, proxy, and auto-login tests
+    npm run test:install  # One-time headless Chromium install
+    npm test              # Playwright E2E suite across all 6 screens and sandboxed plugin UIs
+    ```
+  </Tab>
+</Tabs>
 
 ## Communication & Backend Dependencies
 
-All browser state and commands flow through `src/api/fleet.ts` over Fleet API HTTP endpoints (`/api/v1/*`) and three authenticated WebSocket streams:
-- `/api/v1/telemetry` — consolidated fleet state up to 10 Hz
-- `/api/v1/events` — real-time command log, job lifecycle, object-detection sightings, and PX4 mode completion events
+All browser state and commands flow through `src/api/fleet.ts` over Fleet API HTTP endpoints (`/api/v1/*`, proxied via `:3000`) and three authenticated WebSocket streams:
+- `/api/v1/telemetry` — consolidated fleet state up to `10 Hz`
+- `/api/v1/events` — real-time command log, job lifecycle, confirmed object sightings, and PX4 mode completion events
 - `/api/v1/traffic/stream` — merged ADS-B / onboard / injected air-traffic snapshots and DAA conflict tiers
 
 | Service | Port | Role |
@@ -73,11 +144,11 @@ All browser state and commands flow through `src/api/fleet.ts` over Fleet API HT
 | `camera_proxy` / `web_video_server` | `8080` | Optional MJPEG camera streams served via `/camera` |
 | Plugin services | `8091–8094`, `8081` | Optional job backends (`patrol`, `inspect`, `search`, `follow`, `dispatch`) proxied via `/api/v1/plugins/<id>/...` |
 
-## Login and Security
+## Login and Security Model
 
-- **Zero keys in browser storage:** Logging in sends the operator key once to `POST /api/session`. `server.js` verifies it against `GET /api/v1/me`, keeps the key server-side, and issues an `HttpOnly`, `SameSite=Strict` session cookie (`__Host-droneos_session` with `Secure` over HTTPS). Sessions expire after 2 hours idle (`DRONEOS_WEB_SESSION_IDLE_S`), 12 hours max (`DRONEOS_WEB_SESSION_MAX_S`), on logout, or immediately if the token is revoked. Setting `DRONEOS_WEB_SESSIONS` persists sessions across web-server restarts (`mode 600`).
+- **Zero keys in browser storage:** Logging in sends the operator key once to `POST /api/session`. `server.js` verifies it against `GET /api/v1/me`, keeps the bearer token server-side, and issues an `HttpOnly`, `SameSite=Strict` session cookie (`__Host-droneos_session` with `Secure` over HTTPS). Sessions expire after `2 hours` idle (`DRONEOS_WEB_SESSION_IDLE_S`), `12 hours` max (`DRONEOS_WEB_SESSION_MAX_S`), on logout, or immediately if the token is revoked. Setting `DRONEOS_WEB_SESSIONS` persists sessions across restarts (`mode 600`).
 - **Host, Origin, and framing protections:** Unsafe requests and WebSocket upgrades must carry an allowed `Origin` from `DRONEOS_WEB_ORIGINS` (`403` otherwise), and all responses set `X-Frame-Options: DENY` and `frame-ancestors 'none'`. Optional dev auto-login (`AUTO_LOGIN_OPERATOR` + `AUTO_LOGIN_ALLOW_CIDRS`) permits only `pilot` or `viewer` accounts — never `admin`.
 - **Sandboxed plugin UIs:** Plugin panels (`Planner`, `Live`, `Report`) execute inside `<iframe sandbox="allow-scripts">` (`connect-src 'none'`, opaque origin) and can only request their own `/plugins/<id>/...` routes, read-only fleet/fence state, and start jobs of their own plugin ID.
-- **Firewall requirement for `rosbridge`:** `rosbridge` (`:9090`) and `web_video_server` (`:8080`) on the drone or simulation host have no application-layer authentication. Keep them reachable only from the Command Center / Fleet API host over a private network or VPN firewall.
+- **Firewall requirement for `rosbridge`:** `rosbridge` (`:9090`) and `web_video_server` (`:8080`) on the drone or simulation host have no application-layer authentication. Keep them reachable only from the Command Center / Fleet API host over loopback or a private VPN firewall.
 
 **Tech stack:** React 18, TypeScript, Vite 6, Express (`server.js`), Leaflet, esbuild (`plugin-frame`), Playwright.

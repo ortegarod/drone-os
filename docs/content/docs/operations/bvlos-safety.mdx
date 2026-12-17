@@ -1,9 +1,15 @@
 ---
 title: "BVLOS Safety"
 order: 4
-description: "How DroneOS handles lost link, flight logs, the pre-flight gate, the geofence, detect-and-avoid, GPS loss, landing checks and Remote ID, and what each one can't do."
+description: "How DroneOS handles lost link, flight logs, the pre-flight gate, SORA 2.5 geofences, detect-and-avoid, GPS loss, landing checks and Remote ID, and what each one can't do."
 ---
-This page covers each safety feature DroneOS adds for flights beyond visual line of sight (BVLOS): where it runs, what triggers it, and what it does. DroneOS runs on stock PX4 v1.18.0; PX4 behavior below cites the v1.18.0 source (paths relative to the PX4-Autopilot tree). SITL measurements quoted below (latencies, overspeeds) were taken on PX4 v1.15.4. The [Known limitations](#known-limitations) section lists what is not covered yet.
+This page covers each safety feature DroneOS adds for flights beyond visual line of sight (BVLOS): where it runs, what triggers it, and what it does. DroneOS runs on stock PX4 `v1.18.0`; PX4 behavior below cites the `v1.18.0` source (paths relative to the `PX4-Autopilot` tree). SITL measurements quoted below (latencies, overspeeds) were taken on PX4 `v1.15.4`. The [Known limitations](#known-limitations) section lists what is not covered yet.
+
+<Figure
+  src="/images/diagrams/bvlos-safety-layers.svg"
+  alt="Layered BVLOS safety diagram showing the outer property boundary, JARUS SORA 2.5 32 m horizontal and 8 m vertical stopping margins, PX4 onboard flight area, 25 to 37 m approved mission altitude band above the 25 m cruise floor, backup rally pads, and the 5 onboard safety pillars."
+  caption="DroneOS BVLOS containment and safety layers: JARUS SORA 2.5 stopping-margin inset (32 m horizontal, 8 m vertical), 25–37 m approved cruise/RTL band, backup rally pads, and five independent onboard/gate safeguards."
+/>
 
 Where things run:
 
@@ -36,6 +42,12 @@ Every flight is recorded from arm to disarm, in two places:
 
 If the ground link drops mid-flight, the fleet API report has a gap. The report is marked incomplete (`recording.backfill_pending: true`) and gets a WARNING finding saying so. When the drone reconnects, the fleet API downloads its onboard log, merges the missing samples and events, and rebuilds the report. Until then, the evidence bundle export is refused with HTTP 409.
 
+<Figure
+  src="/images/command-center/flight-review.png"
+  alt="Command Center Review screen displaying post-flight compliance verdicts, Findings panel, MAVLink ULog download status, scrubbable 7-lane telemetry timeline, and FAA CSV / FAA bundle (.zip) export buttons."
+  caption="Post-flight compliance review and export in Command Center (/review): automated verdict badges, ULog SHA-256 verification status, synchronized command/mode/alert lanes, and one-click FAA .bundle.zip export."
+/>
+
 Exports (see [BVLOS CLI commands](/docs/sdk-reference/bvlos-cli)):
 
 - the FAA CSV, the raw JSONL, and the report
@@ -43,7 +55,9 @@ Exports (see [BVLOS CLI commands](/docs/sdk-reference/bvlos-cli)):
 
 ## Pre-flight gate (BVLOS Mode)
 
-With BVLOS Mode on, the fleet API refuses arm, takeoff, patrol and job start (HTTP 409 with the failing checks) unless all **13** checks pass for that drone:
+<Callout type="info" title="13-Check Fail-Closed Launch Gate">
+  With **BVLOS Mode** enabled (`droneos bvlos on`), the Fleet API refuses `arm`, `takeoff`, `patrol`, and job start (`HTTP 409`) unless all **13** checks pass for that drone, and writes an **HMAC-SHA256 signed launch receipt** to the audit log and flight report. If `config/bvlos_release.json` is missing/invalid or the BVLOS state file is unreadable, the gate fails closed.
+</Callout>
 
 | Check | Passes when |
 |---|---|
@@ -60,8 +74,6 @@ With BVLOS Mode on, the fleet API refuses arm, takeoff, patrol and job start (HT
 | `remote_id` | PX4 Open Drone ID is healthy with `COM_ARM_ODID >= 1`, or a recent operator attestation exists (see [Remote ID](#remote-id)) |
 | `onboard_checks` | `PATROL` mode, `LZ_CHECK` mode, and both onboard DAA arming checks (`DAA_PATROL` from `drone_patrol` and `DAA_LANDING` from `drone_landing`) are registered in force in PX4 with fresh heartbeats |
 | `landing_check` | `drone_landing` has valid landing pads from the onboard fence loader; if the object detector is not reporting, this check passes with `"warn": true` because landing `"not checked"` after `RTL_LAND_DELAY` is the designed fallback |
-
-When every check passes, the fleet API writes a signed receipt (HMAC-SHA256) to the command log, and the flight report includes it. If the release config is missing or invalid, every check fails except `logger`, so the gate fails closed. If the BVLOS mode state file exists on disk and cannot be read or parsed, BVLOS Mode stays enabled (`enabled: true`) with an `error` message rather than falling back to the environment default.
 
 ### Release config
 
@@ -108,6 +120,12 @@ A site has one fence. It's set from the Command Center or the API, and holds:
 - a return-home altitude (`rtl_return_alt_m`), validated so `rtl_return_alt_m + max(0, highest rally alt_m) <= flight_area.max_altitude_m - 5 m` so PX4's return climb stays clear of the strict vertical fence; near-pad return behavior is pinned at `RTL_MIN_DIST = 10` m (matching `PAD_RADIUS_M`) and `RTL_CONE_ANG = 45`°
 - up to 32 **backup landing spots** (PX4 rally points). Each must lie inside the inset flight area, outside every grown exclusion, and at least 3 m from any flight-area or grown-exclusion edge.
 
+<Figure
+  src="/images/command-center/settings-geofence.png"
+  alt="Command Center Settings screen showing an active 4-corner Property geofence synced onboard drone1, drone2, and drone3, with 50 m ceiling, 25 m cruise floor, and 30 m return-home altitude rules."
+  caption="Configuring the site property geofence in Command Center (/settings): geofence_loader uploads the SORA 2.5 inset flight area to PX4 and confirms per-drone onboard read-back hashes (drone1..3 · SYNCED)."
+/>
+
 The fence applies to every drone whose Home is inside the property's inclusion polygon. `geofence_loader` writes the computed **flight area** (not the raw property boundary) into PX4 as its fence polygons, rally points and `GF_MAX_VER_DIST`, confirms the hash back to the fleet API, and re-verifies onboard read-back periodically and on sync: if a read-back fails, it keeps the hash and counts but sets `error: "unverified: ..."` with `verified_at` from the last good check (so `onboard` becomes `false` until a subsequent verify succeeds). PX4 enforces the flight area onboard: it holds and returns on a breach (`GF_ACTION = 3`) and keeps the vertical fence at `GF_MAX_VER_DIST <= 50` m. `GF_ACTION`, `RTL_TYPE` and the ceiling to restore when the fence is cleared come from the active release manifest's pins: the fleet API sends them in the optional `px4` block of the fence message (included in its hash, so a manifest change re-applies them), and the loader writes only the values that block contains. The fleet API also refuses any command or job that would cross the flight area, fly above the flight-area ceiling, fly below the cruise floor, or leave the Home/rally pads with unknown altitude when a cruise floor is set; the plugin SDK likewise refuses job start (HTTP 422) if `/api/v1/geofence` cannot be fetched, and plugins (`inspect`, `patrol`, `search`, `follow`) bound their operating altitudes, defaults and geometry to `[min_cruise_altitude_m, flight_area.max_altitude_m - 5 m]` (`Plugin.fence_for` / `altitude_band`), refusing out-of-band altitudes with HTTP 422 before takeoff. If the stored fence file is corrupt or fails validation against the active release manifest, the fleet API keeps the error state without publishing a null fence, fails the pre-flight `geofence` check, and refuses movement commands for affected drones while still allowing safety commands (`land`, `hold`, `return_home`, `kill`). Fences can only be changed while every drone is on the ground.
 
 PX4's Return ignores rally points closer than 10 m to Home, so the pre-flight gate doesn't count them as backup spots.
@@ -151,7 +169,9 @@ Both margins are computed deterministically from the active release manifest (`p
 - Flight commands (`goto`, `orbit`, `patrol`, `takeoff`) check points, full path segments and altitudes against the flight area and name both numbers when refusing (for example, `outside the flight area (32 m inside the property boundary so the drone can stop in time)` or `above the flight area's 42 m ceiling (property ceiling 50 m - 8 m stopping margin)`).
 - Pre-flight `geofence` recomputes the margin each drone needs from its live PX4 parameters and fails if a live parameter requires a wider margin than the flight area provides or if live speed/braking limits are unknown.
 
-**Manual-mode limitation:** `MPC_XY_VEL_MAX` caps horizontal speed only in PX4's velocity-controlled modes (Position, Hold/go-to, Orbit, Return, Mission/Patrol, Offboard). Manual non-position modes (**Stabilized**, **Altitude**, **Acro**) have no horizontal speed cap, so the stopping margin is not guaranteed if a pilot flies manually in those modes, though PX4's fence trigger still fires on crossing.
+<Callout type="warn" title="Manual-Mode Stopping-Margin Limitation">
+  `MPC_XY_VEL_MAX` caps horizontal speed only in PX4's velocity-controlled modes (`Position`, `Hold`/go-to, `Orbit`, `Return`, `Mission`/`Patrol`, `Offboard`). Manual non-position modes (**Stabilized**, **Altitude**, **Acro**) have no horizontal speed cap, so the SORA 2.5 stopping margin is not guaranteed if a pilot flies manually in those modes, though PX4's fence trigger still fires on crossing.
+</Callout>
 
 ## Detect and avoid
 
@@ -164,7 +184,11 @@ DroneOS has **one onboard traffic-avoidance authority**:
 
 ### Altitude datums (never AMSL)
 
-ADS-B reports pressure altitude (`alt_baro`, referenced to ISA 1013.25 hPa) and/or geometric height above the WGS84 ellipsoid (`alt_geom`, HAE), whereas `DroneState.altitude` is MSL (EGM96 geoid). Comparing AMSL against either ADS-B altitude introduces weather or geoid errors of up to tens of metres, so `parse_feed`, `TrafficReport`, `traffic_bridge` and `fleet_api` keep both datums separate and compare like-for-like in strict priority order:
+<Callout type="warn" title="Never Compare ADS-B Altitudes Against AMSL">
+  ADS-B reports standard pressure altitude (`alt_baro`, ISA `1013.25 hPa`) and/or WGS84 ellipsoid height (`alt_geom`, HAE), whereas `DroneState.altitude` is Mean Sea Level (`EGM96` geoid). Mixing AMSL against either ADS-B datum introduces tens of metres of weather or geoid error — see [Coordinate Frames](/docs/architecture/coordinate-frames) for a visual comparison.
+</Callout>
+
+`parse_feed`, `TrafficReport`, `traffic_bridge` and `fleet_api` keep both datums separate and compare like-for-like in strict priority order:
 
 - **`DATUM_PRESSURE` (`+15 m` vertical uncertainty margin)**: aircraft `alt_pressure_m` (`alt_baro`) minus own standard pressure altitude, computed with the ISA relation from PX4's raw static pressure, MAVLink `SCALED_PRESSURE.press_abs` (raw `sensor_baro` instance 0, `src/modules/mavlink/streams/SCALED_PRESSURE.hpp:64,75`; 1 Hz in Onboard mode, `mavlink_main.cpp:1798`, so own pressure altitude counts as stale after 3 s). DroneOS no longer uses `ALTITUDE.altitude_monotonic` with `SENS_BARO_QNH` for this: it is PX4's calibrated baro altitude (`VehicleAirData.cpp:212,304`), and with `SENS_BAR_AUTOCAL = 1` (the default since v1.17) PX4 shifts and saves the baro offset on the ground so that this altitude matches GNSS altitude (`VehicleAirData.cpp:263-264, 484-569`), which is not a pressure altitude. So `SENS_BAR_AUTOCAL` is left at PX4's default and `SENS_BARO_QNH` (still pinned to `1013.25` hPa) does not enter the DAA datum.
 - **`DATUM_HAE` (`+30 m` vertical uncertainty margin)**: aircraft `alt_hae_m` (`alt_geom`) minus own `DroneState.altitude_ellipsoid` (`VehicleGlobalPosition.alt_ellipsoid`).

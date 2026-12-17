@@ -3,34 +3,39 @@ title: "Overview"
 order: 1
 description: "What DroneOS is, how the stack fits together, and what works today."
 ---
-DroneOS is an open-source software platform for autonomous drone fleets, built on ROS 2 Humble and stock PX4 Autopilot `v1.18.0`.
+DroneOS is an open-source software platform for autonomous drone fleets, built on **ROS 2 Humble** and unmodified stock **PX4 Autopilot `v1.18.0`**.
 
-Instead of publishing raw DDS topics to a flight controller, DroneOS provides the onboard C++ control and safety layer alongside a unified ground gateway: operators, Python scripts, CLI workflows, job plugins, and AI agents all share one API.
+Instead of publishing raw DDS topics directly to a flight controller, DroneOS provides an onboard C++ control and BVLOS safety layer paired with a single authenticated ground gateway: human operators, Python scripts, CLI workflows, autonomous job plugins, and AI agents all share one consistent API.
+
+<Figure
+  src="/images/command-center/fleet-overview.png"
+  alt="DroneOS Command Center Fleet screen over Gazebo Baylands showing three drones (drone1 flying in LOITER at 28 m above Home, drone2 and drone3 ready on the ground), health inspector, and live audited activity log."
+  caption="The 6-screen DroneOS Command Center monitoring a live 3-drone PX4 v1.18.0 simulation in Gazebo Baylands, with drone1 airborne inside the SORA 2.5 inset flight area and drone2/drone3 standing by."
+/>
 
 ## Current Status
 
 - **Built and verified in stock PX4 `v1.18.0` simulation today:**
-  - **1-drone and 3-drone Gazebo Harmonic SITL** ([Quick Start](/docs/getting-started/quick-start) and `config/sim/README.md`)
+  - **1-drone and 3-drone Gazebo Harmonic SITL** ([Quick Start (SITL)](/docs/getting-started/quick-start) and [Multi-Drone Setup](/docs/operations/multi-drone))
   - **Fleet API (`:8090`)** — operator authentication and roles (`admin`, `pilot`, `viewer`), single-pilot control lock, polygon geofence checks, 13-check pre-flight gate, audited command log, and live WebSocket telemetry
   - **Command Center (`:3000`)** — 6-screen React/Vite web ground station (`Fleet`, `Plan`, `Preflight`, `Fly`, `Review`, `Settings`)
-  - **Python SDK & `droneos` CLI** — script or fly drones through the Fleet API with zero ROS 2 dependencies on the client
-  - **5 live job plugins** — `Patrol`, `Inspect`, `Search`, `Follow`, and `Dispatch`, plus live installation of custom plugins
-  - **BVLOS safety stack** — lost-link RTL, GPS polygon geofence with SORA 2.5 stopping-margin inset and backup rally pads (`geofence_loader`), cooperative ADS-B traffic detect-and-avoid (`traffic_bridge` + `drone_core`), onboard camera landing-zone occupancy check (`drone_landing` + `object_detector`), companion telemetry spooler (`flight_spooler`), and FAA-exportable flight reports and evidence bundles
-- **Pending before the first official tagged release:**
-  - **Real Holybro X500 hardware flight validation** (Pixhawk + companion computer bench and flight test campaign).
+  - **Python SDK & `droneos` CLI** — script or fly drones through the Fleet API using only the Python standard library on the client
+  - **5 live job plugins** — `Patrol`, `Inspect`, `Search`, `Follow`, and `Dispatch`, plus live runtime installation of custom plugins
+  - **BVLOS safety stack** — lost-link RTL, GPS polygon geofence with JARUS SORA 2.5 stopping-margin inset and backup rally pads (`geofence_loader`), cooperative ADS-B traffic detect-and-avoid (`traffic_bridge` + `drone_core`), onboard camera landing-zone occupancy check (`drone_landing` + `object_detector`), companion telemetry spooler (`flight_spooler`), and FAA-exportable flight reports and `.bundle.zip` evidence archives
+
+<Callout type="info" title="Hardware Validation Gate">
+  All onboard companion containers, dual-UART wiring rules, and BVLOS safety services run end-to-end against stock PX4 `v1.18.0` in SITL today. Physical bench and flight validation on the reference **Holybro X500 V2** (Pixhawk 6C + Raspberry Pi 5) is the final release gate ahead of cutting `v0.1.0` — see the [Roadmap](/docs/roadmap/overview).
+</Callout>
 
 ## How the Stack Connects
 
-Every operator interface and higher-level application talks exclusively to the **Fleet API (`:8090`)**, which bridges over `rosbridge` (`:9090`) to the onboard ROS 2 nodes and stock PX4 `v1.18.0`:
+Every operator interface and higher-level application communicates exclusively with the **Fleet API (`:8090`)**, which bridges over `rosbridge` (`:9090`) to the onboard ROS 2 Humble nodes, Micro XRCE-DDS `v2.4.2`, and stock PX4 `v1.18.0`:
 
-```text
-Browser (Command Center :3000) ─┐
-Python SDK (droneos) ───────────┼─► Fleet API (:8090) ─► rosbridge (:9090) ─► Onboard ROS 2 nodes ─► PX4 v1.18.0
-droneos CLI / AI Agents ────────┤                                              (drone_core, patrol,
-5 Job Plugins ──────────────────┘                                               landing, geofence,
-                                                                                spooler, traffic,
-                                                                                object_detector)
-```
+<Figure
+  src="/images/diagrams/system-architecture.svg"
+  alt="DroneOS end-to-end architecture diagram showing Command Center, Python SDK/CLI, 5 Job Plugins, and AI Agents connecting through Fleet API :8090 and rosbridge :9090 to onboard ROS 2 Humble nodes, Micro XRCE-DDS v2.4.2, and Stock PX4 v1.18.0."
+  caption="End-to-end DroneOS architecture: ground clients speak HTTP/WebSocket to Fleet API (:8090), while all ROS 2 and Fast DDS traffic stays strictly bound to localhost (127.0.0.1) on the drone or simulation host."
+/>
 
 Nothing on the ground or cloud side speaks raw DDS or connects directly to `rosbridge` from the browser.
 
@@ -44,9 +49,32 @@ Nothing on the ground or cloud side speaks raw DDS or connects directly to `rosb
 | [Job Plugins](/docs/sdk-reference/plugins) | `droneos.plugin` SDK + sandboxed UIs | Autonomous missions (`Patrol`, `Inspect`, `Search`, `Follow`, `Dispatch`) installed live |
 | [`drone_core` (C++)](/docs/sdk-reference/drone-core) | Onboard ROS 2 C++ SDK | High-level PX4 flight services, safety guards, capabilities, and onboard traffic avoidance |
 
-## Running It
+## Deployment Modes
 
-- **Local simulation:** Everything runs on a single Ubuntu 22.04+ machine — Docker runs `micro_agent`, `drone_core`, `rosbridge`, and the `frontend`, PX4 `v1.18.0` runs in Gazebo Harmonic SITL, and `fleet_api` + `droneos` run locally.
+- **Local simulation:** Everything runs on a single Ubuntu 22.04+ machine — Docker runs `micro_agent`, `drone_core`, `rosbridge`, and `frontend`, stock PX4 `v1.18.0` runs in Gazebo Harmonic SITL, and `fleet_api` + `droneos` run locally.
 - **Split / hardware deployment:** The Command Center, Fleet API, and job plugins run on a server or VPS (`docker/vps/docker-compose.vps.yml`), while each drone runs the onboard ROS 2 stack (`docker/prod/docker-compose.yml` + `docker-compose.web.yml`) on a companion computer connected over a private mesh VPN.
 
-→ Continue to [Prerequisites](/docs/getting-started/prerequisites) or jump straight to the [Quick Start (SITL)](/docs/getting-started/quick-start).
+## Explore the Documentation
+
+<Cards>
+  <Card
+    title="Quick Start (SITL)"
+    href="/docs/getting-started/quick-start"
+    description="Clone DroneOS, launch stock PX4 v1.18.0 SITL, fly from the CLI, and open the Command Center on one Ubuntu machine."
+  />
+  <Card
+    title="Command Center"
+    href="/docs/web-interface/command-center"
+    description="Take a visual tour of all 6 operator screens: Fleet, Plan, Preflight, Fly, Review, and Settings."
+  />
+  <Card
+    title="System Architecture"
+    href="/docs/architecture/system-overview"
+    description="Understand how Fleet API, localhost-only Fast DDS, onboard ROS 2 modes, and stock PX4 v1.18.0 fit together."
+  />
+  <Card
+    title="BVLOS Safety"
+    href="/docs/operations/bvlos-safety"
+    description="Deep dive into SORA 2.5 geofences, lost-link RTL, ADS-B detect-and-avoid, LZ_CHECK, and the 13-check gate."
+  />
+</Cards>

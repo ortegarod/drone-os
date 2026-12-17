@@ -1,39 +1,97 @@
 ---
 title: "Roadmap"
 order: 1
-description: "Current state of DroneOS in PX4 v1.18.0 simulation, upcoming X500 flight validation, and unscheduled backlog."
+description: "Engineering readiness matrix, v0.1.0 Holybro X500 release gate, post-v0.1 roadmap, and DroneOS validation standards."
 ---
-DroneOS tracks progress by what is built and verified rather than speculative calendar quarters. Below is what runs end-to-end today, the immediate validation gate before the first tagged release, and longer-term backlog items.
+DroneOS tracks engineering progress by **verified operational capability** rather than speculative calendar dates. Every feature moves through automated unit/invariant suites, multi-drone Gazebo Harmonic SITL on unmodified stock PX4 `v1.18.0`, and physical aircraft validation before release sign-off.
 
-## Completed in Stock PX4 `v1.18.0` Simulation
+## Status Legend
 
-All core flight, fleet, plugin, perception, and BVLOS safety capabilities are built and verified against unmodified stock PX4 Autopilot `v1.18.0` in 1-drone and 3-drone Gazebo Harmonic simulation:
+| Status | Meaning |
+|---|---|
+| **`Verified in SITL`** | Implemented, unit-tested, and verified end-to-end against unmodified stock PX4 `v1.18.0` in 1-drone and 3-drone Gazebo Harmonic simulation. |
+| **`Next Gate: X500 Validation`** | Production companion containers, wiring harnesses, `udev` rules, and PX4 parameter baselines are built; physical bench and outdoor flight sign-off on the Holybro X500 V2 is the active release gate. |
+| **`Planned`** | Scoped post-`v0.1.0` engineering milestones scheduled after physical X500 release qualification. |
+| **`Research / Backlog`** | Longer-horizon autonomy and perception capabilities requiring additional onboard compute, sensors, or flight-envelope characterization. |
 
-- **Onboard C++ SDK (`drone_core`) & ROS 2 Humble:** high-level flight control (`takeoff_to`, `goto_location`, `orbit`, `hold`, `land`, `return_to_launch`, offboard position control, and mission upload/execution), PX4 external mode integration, and localhost-only Fast DDS isolation (`config/dds/fastdds_localhost.xml` + Micro XRCE-DDS `v2.4.2`).
-- **Fleet API:** single HTTP/WebSocket gateway (`:8090`) with role-based operator authentication (`admin`, `pilot`, `viewer`), per-drone single-pilot control locks, geofence and altitude-band enforcement, and append-only command auditing.
-- **6-Screen Command Center:** React + Vite web ground station (`Fleet`, `Plan`, `Preflight`, `Fly`, `Review`, `Settings`) with session-cookie auth, sandboxed plugin UI frames, and authenticated MJPEG camera proxying.
-- **Python SDK & `droneos` CLI:** unified client library (`from droneos import Drone, fleet`) and subcommand CLI (`droneos`) for scripted missions, operator workflows, and AI agents.
-- **5 Live Job Plugins:** `Patrol`, `Inspect`, `Search`, `Follow`, and `Dispatch`, plus live runtime plugin installation (`sdk/python` plugin harness).
-- **Coral Edge TPU & CPU Object Detection:** ROS 2 `object_detector` node supporting both Google Coral USB Edge TPU acceleration and CPU TFLite fallback for people and vehicle detection.
-- **BVLOS Safety Stack:**
-  - Onboard PX4 lost-link Return (`NAV_DLL_ACT = 2`, `COM_DLL_EXCEPT = 0`), battery Return/Land (`COM_LOW_BAT_ACT = 3`), and GPS-loss fallback
-  - Property polygon geofence with deterministic JARUS SORA 2.5 Annex A stopping-margin inset, cruise floor, and up to 32 backup rally pads (`geofence_loader`)
-  - Single-authority onboard cooperative ADS-B traffic detect-and-avoid (`traffic_bridge` + `drone_core`) using pressure-altitude and WGS84 HAE datums (never AMSL)
-  - Onboard camera landing-spot occupancy verification (`LZ_CHECK` via `drone_landing` + `lz_assessor`) during Return pauses
-  - Resilient companion 4 Hz flight telemetry recorder and MAVLink `.ulg` SHA-256 verifier (`flight_spooler`) with automatic link-drop backfill
-  - **13-check pre-flight readiness gate** (`config/bvlos_release.json`, 33 pinned PX4 parameters, HMAC-SHA256 launch receipts) and FAA-exportable CSV, JSON, and `.bundle.zip` evidence bundles
+## Subsystem Readiness Matrix
 
-## Current Focus
+| Subsystem | Verified Capabilities Today | Current Status |
+|---|---|---|
+| **Flight Core (`drone_core`)** | C++17 ROS 2 Humble SDK exposing **19** flight, mission, and safety services (`takeoff_to`, `goto_location`, `orbit`, `hold`, `land`, `return_to_launch`, `kill`, mission upload/control, 10 Hz position-only `OffboardControl`), retained `/<drone>/capabilities` manifest, and single-authority onboard ADS-B DAA executor (`HOLD`, `DESCEND_HOLD`, `LAND`, command lockout). | `Verified in SITL` |
+| **Fleet API (`fleet_api`)** | Unified FastAPI HTTP + 3-WebSocket gateway (`:8090`), hashed bearer tokens with RBAC (`admin`, `pilot`, `viewer`), per-drone single-pilot and single-job locks, deterministic SORA 2.5 geofence & altitude-band validation, 13-check BVLOS pre-flight gate, HMAC-SHA256 launch receipts, and append-only JSONL command auditing. | `Verified in SITL` |
+| **Command Center (`web_interface`)** | 6-screen React 18, TypeScript, Vite 6, and Leaflet web ground station (`Fleet`, `Plan`, `Preflight`, `Fly`, `Review`, `Settings`), server-side `HttpOnly` session cookies (`__Host-droneos_session`), `Host`/`Origin` CSRF guards, sandboxed plugin iframes (`connect-src 'none'`), authenticated MJPEG camera proxy, and mocked Playwright E2E suite. | `Verified in SITL` |
+| **Python SDK & CLI (`sdk/python`)** | Zero-dependency standard-library `Drone` and `Client` classes, `droneos` CLI shared by human operators, shell scripts, and AI agents, `droneos.plugin` single-function job framework, and BVLOS/geofence/evidence-bundle subcommands. | `Verified in SITL` |
+| **Job Plugins (`plugins/`, `dispatch/`)** | **5** bundled autonomous mission plugins (`Patrol` backed by onboard PX4 `PATROL` mode, `Inspect` survey/orbit photo grids, `Search` multi-point sighting sweeps, `Follow` real-time target tracking, and `Dispatch` incident response with least-privilege `viewer` AI `bridge.py`), plus live runtime plugin installation and token rotation. | `Verified in SITL` |
+| **Perception & Landing Check (`object_detector`, `drone_landing`)** | Google Coral USB Edge TPU and CPU TFLite people/vehicle detection (`/<drone>/detections`), 3-frame sighting confirmation, per-pad ground projection (`lz_assessor`), and onboard `LZ_CHECK` PX4 external mode executing a 5 s 45°-camera standoff scan during Return pauses with automatic diversion to clear backup rally pads. | `Verified in SITL` |
+| **BVLOS Safety & Compliance** | Stock PX4 `v1.18.0` onboard lost-link Return (`NAV_DLL_ACT=2`, `COM_DLL_EXCEPT=0`), JARUS SORA 2.5 stopping-margin inset (`32 m` horizontal, `8 m` vertical) + up to 32 rally pads (`geofence_loader`), Pressure/HAE ADS-B conflict detection (`traffic_bridge`, never AMSL), resilient 4 Hz `flight_spooler` with link-drop backfill and MAVLink `.ulg` SHA-256 verification, **33** pinned PX4 parameters (`config/bvlos_release.json`), and FAA CSV / `.bundle.zip` exports. | `Verified in SITL` |
+| **Simulation Stack (`config/sim/`, `docker/dev/`)** | 1-drone fresh-clone Quick Start and 3-drone Gazebo Harmonic Baylands stack (`x500_mono_cam_hd` `1280x960 @ 15fps`), localhost-only Fast DDS (`fastdds_localhost.xml` + `UXRCE_DDS_PTCFG=1`), `>= 76 m` `LZ_CHECK` Home pad spacing check, custom world generator (`set_world_origin.py`), and automated full-speed fence-stop containment drill (`fence_stop_drill.py`). | `Verified in SITL` |
+| **Hardware Companion Stack (`docker/prod/`, `config/px4/`, `scripts/hw/`)** | Digest-pinned multi-arch (`arm64`/`amd64`) production Docker Compose stack, `x500_companion.params` dual-UART baseline (`TELEM1` MAVLink RTS/CTS + `TELEM2` uXRCE-DDS at `921600` baud, `CBRK_USB_CHK=0`), persistent `udev` symlink generator (`write_udev_rules.sh`), Raspberry Pi 5 `camera_ros` (`1536x864 @ 5fps`), Telit cellular diagnostics, and 12-point bench checklist (optional Jetson Orin Nano integration in progress). | `Next Gate: X500 Validation` |
 
-1. **Repository & Documentation Sync:** keep every setup script, Docker Compose file, CLI/SDK reference, and operational guide aligned with a clean fresh-clone simulation run on Ubuntu 22.04+.
-2. **Real Holybro X500 Bench & Flight Validation:** execute the bench qualification and flight test campaign on the reference Holybro X500 V2 airframe (Pixhawk 6C running stock PX4 `v1.18.0` + companion computer), including real-flight barometric noise characterization and end-to-end BVLOS safety drills.
-3. **First Tagged Release:** cut the initial versioned DroneOS release once both fresh-clone simulation and physical X500 flight validation pass end-to-end.
+## Current Milestone — `v0.1.0` Release Gate
 
-## Future / Backlog (Unscheduled)
+Cutting the first tagged release (`v0.1.0`) requires passing two engineering gates in full:
 
-These capabilities are intentionally deferred until after X500 validation and the first tagged release:
+### Gate A: Fresh-Clone Simulation Readiness (`Verified in SITL` — Complete)
 
-- **Browser & Companion Vehicle Setup:** guided companion/browser setup workflows for serial links, firmware/parameter checks, and calibration status to reduce day-to-day dependency on QGroundControl.
-- **Automated Mission Capture & Inspection Reports:** scheduled waypoint still/video capture paired with structured customer-facing inspection deliverables.
-- **Multi-Drone Separation & Relief Coordination:** automated horizontal/vertical deconfliction across co-located fleet jobs and battery-relief handoffs on long missions.
-- **Vision Tracking & Precision Landing:** closed-loop visual target tracking and fiducial/pad-locked precision touchdown.
+- **Stock PX4 `v1.18.0` without firmware patches:** All three historical PX4 `v1.15.4` SITL workarounds are retired upstream; CI (`scripts/ci/test_px4_flight_patches.py`) enforces zero flight-firmware modifications.
+- **Deterministic startup & loopback DDS isolation:** Documented and enforced `micro_agent`-before-PX4 startup order, `PX4_PARAM_UXRCE_DDS_PTCFG=1` standalone loopback discovery, and `config/dds/fastdds_localhost.xml` across root containers and non-root host units (`ROS_LOCALHOST_ONLY` unset).
+- **Zero-friction fresh clone:** Self-building `drone_core` and `frontend` dev containers, `rosbridge` workspace-build wait guard, PEP 668 virtualenv workflow, and user-owned `~/.local/state/droneos` flight storage defaults.
+- **Documentation & visual verification:** Unified documentation site with live Baylands UI captures, geometric SVG architecture/safety diagrams, internal link linting, and Playwright layout/image verification.
+
+### Gate B: Holybro X500 V2 Bench & Flight Validation Campaign (`Next Gate: X500 Validation`)
+
+<Callout type="info" title="Active Hardware Qualification Gate">
+  No tagged DroneOS release will be cut until the complete stock PX4 `v1.18.0` + BVLOS companion stack completes all four stages below on physical **Holybro X500 V2** hardware (Pixhawk 6C + Raspberry Pi 5).
+</Callout>
+
+1. **Bench Power, Comms & Failsafe Qualification (Props Off):**
+   - Execute all 12 steps in [Quick Start (Pixhawk) — Bench Qualification Checklist](/docs/getting-started/pixhawk_drone_deployment#bench-qualification-checklist): isolated 5.1 V / 5 A companion BEC rail, 5-wire RTS/CTS `TELEM1` and `TELEM2` links at `921600` baud with zero TX/DDS errors over `10 min`, persistent `/dev/px4-dds` and `/dev/px4-mavlink` symlinks across replugs, `CBRK_USB_CHK=0` USB arming refusal, `<= 5 s` `TELEM1`/`TELEM2` cable-pull fault detection, `3×` arbitrary-order Pi/Pixhawk power-cycle recovery, `0` non-loopback RTPS packets (`tcpdump`), and 5-minute armed MAVLink `.ulg` download SHA-256 verification.
+2. **Hover, Current Draw & Barometric Noise Characterization:**
+   - Measure steady-state X500 hover current (`BAT_AVRG_CURRENT`) with Raspberry Pi 5, CSI camera, Coral USB Edge TPU, and cellular modem active, and configure `BAT1_CAPACITY` so pre-flight `battery_reserve` accurately enforces `min_battery_percent + 2 × RTL_LAND_DELAY` (`60 s` hover reserve).
+   - Fly at least **3** instrumented flights across the planned envelope (`5+ min` hover at `10–50 m`, full `MPC_XY_VEL_MAX` horizontal transitions, and near-ground prop wash) with PX4 estimator-replay logging enabled to verify `EKF2_BARO_NOISE` (`estimator_innovation_test_ratios.baro_vpos` `p99 < 0.3` and zero `estimator_aid_src_baro_hgt.innovation_rejected` spikes).
+3. **Field Safety & BVLOS Subsystem Drills:**
+   - **SORA 2.5 Geofence Containment:** Verify onboard `geofence_loader` hash read-back and confirm horizontal/vertical `GF_ACTION=3` Hold-and-Return stops cleanly inside the outer property boundary and ceiling.
+   - **Lost-Link Return:** Sever the ground/VPN link in flight and confirm `COM_DL_LOSS_T` (`10 s`) → `COM_FAIL_ACT_T` (`5 s` Hold) → `AUTO_RTL` executes onboard while `flight_spooler` records uninterrupted `4 Hz` telemetry and backfills the Fleet API upon reconnection.
+   - **Cooperative ADS-B Detect-and-Avoid:** Inject simulated/live ADS-B warning tracks and verify onboard `traffic_bridge` + `drone_core` executes `HOLD` or `DESCEND_HOLD` to the cruise floor, locks out motion commands, and recovers cleanly after `20 s` clear.
+   - **Onboard `LZ_CHECK` Pad Verification:** Confirm `camera_service` (`1536x864 @ 5fps`, `bgr8`) + `object_detector` (`>= 2.5 fps` on Edge TPU/CPU) detects a person/vehicle on Home from the 45° Return standoff, diverts autonomously to a clear backup rally pad, and stands down immediately on simulated emergency battery.
+4. **End-to-End Frozen Release & FAA Evidence Bundle:**
+   - Pin live `fleet_api` and `drone_core` git SHAs with `droneos bvlos freeze`, enable `droneos bvlos on`, pass all **13** pre-flight checks (`HMAC-SHA256` launch receipt), complete an autonomous `Patrol` and `Inspect` mission, and archive the resulting verified `.bundle.zip` (`SHA256SUMS.txt` + `PX4_ULOG.sha256`).
+
+## Post-`v0.1` Planned Roadmap
+
+The milestones below are intentionally sequenced **after** physical X500 `v0.1.0` qualification so hardware flight safety remains the top priority.
+
+### 1. Browser-Based Vehicle Setup & Calibration (`Planned`)
+
+- Guided companion and Command Center provisioning workflows for serial port discovery (`TELEM1`/`TELEM2`), `udev` symlink verification, PX4 `v1.18.0` firmware check, and one-click parameter baseline diffing against `config/px4/x500_companion.params` and `config/bvlos_release.json`.
+- Live sensor health, compass/accelerometer calibration status, battery capacity (`BAT1_CAPACITY` / `BAT_AVRG_CURRENT`) configuration, and interactive bench-qualification tracking in Command Center **Settings** — reducing day-to-day field dependency on QGroundControl while keeping QGC fully compatible for initial firmware flashing.
+
+### 2. Automated Mission Capture & Inspection Reports (`Planned`)
+
+- Distance-interval, waypoint-dwell, and camera-pitch capture triggers integrated into `droneos.plugin` and onboard mission execution so structural and perimeter surveys record crisp, non-motion-blurred frames.
+- Structured inspection report deliverables in **Review** (`/review`) pairing high-resolution mission imagery with WGS84/Home-relative coordinates, headings, confirmed detector sightings, operator annotations, and exportable PDF/HTML summaries alongside the FAA compliance bundle.
+
+### 3. Multi-Drone Separation & Relief Coordination (`Planned`)
+
+- Fleet-level horizontal and altitude-slot deconfliction across co-located autonomous jobs (`Patrol`, `Inspect`, `Search`, `Dispatch`) operating inside a shared site geofence.
+- Coordinated Return sequencing and rally-pad assignment when multiple drones return simultaneously (`>= 76 m` pad standoff awareness), plus automated battery-relief handoffs where a fresh `READY` aircraft launches and relieves an airborne drone approaching its low-battery Return threshold.
+
+### 4. Closed-Loop Vision Tracking & Precision Landing (`Research / Backlog`)
+
+- Production container profile and GStreamer/TensorRT camera pipeline for **NVIDIA Jetson Orin Nano** companion boards running higher-rate multi-stream vision models.
+- Smooth velocity/gimbal-assisted closed-loop visual target tracking (extending the discrete reposition loop in `plugins/follow`) and fiducial/pad-locked precision landing (`AUTO_PRECLAND`) to tighten touchdown accuracy on compact pads.
+- Evaluation of stereo/depth and rangefinder sensors required before introducing any local 3D obstacle avoidance claims (keeping RGB object detection strictly scoped to sightings and `LZ_CHECK` pad occupancy).
+
+## How Progress Is Tracked
+
+Every DroneOS change is gated across three verification tiers before it is considered complete:
+
+1. **Automated Unit, Invariant & E2E Suites (Every Commit):**
+   - C++ GoogleTest suites for `drone_core`, `drone_patrol`, and `drone_landing`.
+   - Python `pytest` suites covering `fleet_api`, `sdk/python`, all 5 job plugins, `geofence_loader`, `flight_spooler`, `traffic_bridge`, `lz_assessor`, pad spacing (`test_pad_spacing.py`), and repository-wide CI invariants (`scripts/ci/` verifying localhost-only Fast DDS, zero `ROS_LOCALHOST_ONLY`, zero PX4 flight patches, port uniqueness, and `udev` rules).
+   - Playwright browser E2E suites verifying all 6 Command Center screens, sandboxed plugin iframes, and static documentation rendering.
+2. **Gazebo Harmonic Multi-Drone SITL (Every Flight/Safety Change):**
+   - End-to-end verification against unmodified stock PX4 `v1.18.0` in 1-drone and 3-drone Baylands simulation, including full-speed SORA 2.5 fence-stop ULog drills (`fence_stop_drill.py`), link-loss spooler backfill, ADS-B conflict injection, and occupied-pad `LZ_CHECK` diversions.
+3. **Physical Holybro X500 Flight Validation (Release Gate):**
+   - Props-off 12-point bench qualification followed by witnessed outdoor flight drills with archived `.ulg` SHA-256 and `.bundle.zip` evidence. Capabilities run in SITL are always labeled `Verified in SITL` until physical flight logs prove them in the air.

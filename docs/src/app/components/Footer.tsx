@@ -9,6 +9,7 @@ const docLinks = [
 
 const projectLinks = [
   { label: "Roadmap", href: "/docs/roadmap/overview", external: false },
+  { label: "Changelog", href: "/docs/changelog/overview", external: false },
   { label: "GitHub", href: "https://github.com/ortegarod/drone-os", external: true },
   { label: "Issues", href: "https://github.com/ortegarod/drone-os/issues", external: true },
 ];
