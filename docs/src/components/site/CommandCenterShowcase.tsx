@@ -155,13 +155,13 @@ export default function CommandCenterShowcase() {
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-end lg:gap-10">
         <div className="lg:col-span-6">
           <h2 className="font-display text-3xl font-bold tracking-[-0.03em] text-foreground sm:text-4xl lg:text-[2.6rem] lg:leading-[1.08]">
-            Plan, monitor, and review missions in one Command Center
+            Everything between a PX4 drone and an autonomous mission
           </h2>
         </div>
 
         <div className="lg:col-span-6">
           <p className="text-base leading-relaxed text-muted-foreground sm:text-lg">
-            A flight controller keeps a drone in the air, but real missions also need planning, preflight checks, geofences, lost-link safety, and flight records. DroneOS puts those tools in one browser app so your team does not have to build them from scratch.
+            PX4 flies a single drone, but real operations also need a web Command Center, preflight checks, onboard geofences, and recorded flight logs. DroneOS brings the entire mission layer together in one open-source stack you can test live in simulation.
           </p>
         </div>
       </div>
