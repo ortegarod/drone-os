@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Container, Section } from "@/components/site/marketing";
 import CommandCenterShowcase from "@/components/site/CommandCenterShowcase";
 import CodeShowcase from "@/components/site/CodeShowcase";
+import HeroVideo from "@/components/site/HeroVideo";
 
 const gatewayCapabilities = [
   {
@@ -137,38 +138,8 @@ export default function Home() {
             </div>
           </div>
 
-          {/* Wide framed Baylands Command Center screenshot */}
-          <figure className="mt-10 overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--frame-shadow)]">
-            <div className="flex items-center justify-between border-b border-border bg-muted/50 px-4 py-2.5">
-              <div className="flex items-center gap-2">
-                <span className="h-2.5 w-2.5 rounded-full bg-border" aria-hidden="true" />
-                <span className="h-2.5 w-2.5 rounded-full bg-border" aria-hidden="true" />
-                <span className="h-2.5 w-2.5 rounded-full bg-border" aria-hidden="true" />
-                <span className="ml-2 font-mono text-xs text-muted-foreground">
-                  DroneOS Command Center · Live Flight (/fly/drone1)
-                </span>
-              </div>
-              <span className="hidden font-mono text-xs text-muted-foreground sm:inline">
-                PX4 v1.18.0 · ROS 2 Humble
-              </span>
-            </div>
-            <div className="bg-[#05070a]">
-              <picture>
-                <source
-                  srcSet="/images/command-center/fly-live.webp"
-                  type="image/webp"
-                />
-                <img
-                  src="/images/command-center/fly-live.png"
-                  alt="DroneOS Command Center live flight view over Baylands showing 3 drones, onboard front camera feed, Remote ID alert, and flight controls"
-                  width={1920}
-                  height={1080}
-                  fetchPriority="high"
-                  className="block h-auto w-full"
-                />
-              </picture>
-            </div>
-          </figure>
+          {/* Looping Baylands live-flight hero video with poster fallback */}
+          <HeroVideo />
         </Container>
       </Section>
 
