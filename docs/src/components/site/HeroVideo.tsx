@@ -7,15 +7,15 @@ import { Pause, Play } from "lucide-react";
 const PILLARS = [
   {
     label: "Web Command Center",
-    detail: "Plan missions, watch live video, and review flight logs in your browser.",
+    detail: "Plan, fly, and review missions in your browser.",
   },
   {
     label: "Onboard Safety",
-    detail: "Geofences, landing checks, traffic avoidance, and automatic return if the link drops.",
+    detail: "Geofences, landing checks, and lost-link return-home.",
   },
   {
-    label: "Sim to Real Hardware",
-    detail: "Run the exact same software in Ubuntu Linux simulation and on PX4 drones.",
+    label: "Sim to Hardware",
+    detail: "Same software in Linux simulation and on PX4 drones.",
   },
 ];
 
@@ -118,7 +118,7 @@ export default function HeroVideo() {
           </h1>
 
           <p className="mt-5 max-w-xl text-base leading-relaxed text-slate-200 sm:text-lg sm:leading-relaxed">
-            Command drones from a web Command Center, Python, or AI, with onboard geofences, lost-link safety, and Linux simulation built in.
+            Fly from a web Command Center, Python, or AI, with onboard safety and Linux simulation built in.
           </p>
 
           <div className="mt-7 flex flex-wrap items-center gap-3.5">

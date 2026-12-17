@@ -12,19 +12,19 @@ const proofFacts = [
 
 const outcomes = [
   {
-    title: "One fleet interface for people, Python, and AI",
+    title: "One API for people, Python, and AI",
     detail:
-      "Operators fly from the browser while scripts and AI agents dispatch missions through the same locked, audited Fleet API.",
+      "Operators, scripts, and AI agents fly through one locked, audited Fleet API.",
   },
   {
-    title: "Safety stays onboard if the link drops",
+    title: "Safety stays on the drone",
     detail:
-      "Polygon geofences, landing-zone checks, traffic avoidance, and automatic return-home run on the drone rather than in the browser.",
+      "Geofences, landing checks, traffic avoidance, and return-home keep running if the link drops.",
   },
   {
-    title: "Open source you can inspect and extend",
+    title: "Live mission plugins",
     detail:
-      "Ship with Patrol, Inspect, Search, Follow, and Dispatch plugins under Apache-2.0, or install custom Python mission plugins live.",
+      "Run Patrol, Inspect, Search, Follow, and Dispatch, or load custom Python plugins.",
   },
 ];
 
@@ -37,15 +37,15 @@ const planSteps = [
   },
   {
     step: "Step 2",
-    title: "Run missions and safety checks",
+    title: "Run missions and checks",
     detail:
-      "Fly from the Command Center, Python SDK, or CLI with geofences, preflight gates, and recorded flight logs.",
+      "Fly from the Command Center, Python, or CLI with geofences and flight logs.",
   },
   {
     step: "Step 3",
-    title: "Deploy to your PX4 drone",
+    title: "Deploy to your drone",
     detail:
-      "Move the exact same software onto your Pixhawk and Linux companion computer.",
+      "Move the exact same software onto your Pixhawk and companion computer.",
   },
 ];
 
@@ -116,7 +116,7 @@ export default function Home() {
                 Built in the open on stock PX4
               </h2>
               <p className="mt-4 text-base leading-relaxed text-muted-foreground sm:text-lg">
-                Turning a PX4 drone into a reliable autonomous system shouldn&apos;t take a year of ground-station and safety plumbing before your first mission. DroneOS is Apache-2.0 open source on GitHub, built on stock PX4 and ROS 2, and runs the exact same code in simulation and on hardware.
+                Apache-2.0 open source on unmodified PX4 and ROS 2, running the same code in simulation and on hardware.
               </p>
 
               <div className="mt-8 grid grid-cols-3 divide-x divide-border border-y border-border py-4">
@@ -167,7 +167,7 @@ export default function Home() {
                 From Simulation to Flight
               </h2>
               <p className="mt-3 text-base leading-relaxed text-muted-foreground sm:text-lg">
-                Start on your own Linux machine, verify your mission safely, and move the same software to PX4 hardware when you are ready.
+                Verify missions on Ubuntu Linux, then deploy the same software to PX4 hardware.
               </p>
             </div>
 
@@ -223,7 +223,7 @@ export default function Home() {
                 Control your drones from code or AI
               </h2>
               <p className="mt-4 text-base leading-relaxed text-muted-foreground sm:text-lg">
-                The Command Center, CLI, Python SDK, and job plugins all talk to the same Fleet API. Automate missions or connect AI agents over standard HTTP without installing robotics tooling on client machines.
+                The Command Center, CLI, Python SDK, and AI agents all call one HTTP Fleet API.
               </p>
 
               <div className="mt-8 flex flex-col gap-3 border-t border-border pt-6 text-sm font-medium">
@@ -266,10 +266,10 @@ export default function Home() {
           <div className="flex flex-col justify-between gap-8 lg:flex-row lg:items-end">
             <div className="max-w-xl">
               <h2 className="font-display text-3xl font-bold tracking-[-0.03em] text-white sm:text-4xl lg:text-[2.6rem] lg:leading-[1.08]">
-                Open-source autonomy for PX4 drone fleets
+                Launch your first simulated flight
               </h2>
               <p className="mt-4 max-w-lg text-base leading-relaxed text-slate-300 sm:text-lg">
-                Clone DroneOS on Ubuntu Linux, launch the simulator, and fly your first autonomous mission from the Command Center or CLI.
+                Clone DroneOS on Ubuntu Linux and fly from the Command Center or CLI.
               </p>
             </div>
 
