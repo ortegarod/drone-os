@@ -54,6 +54,20 @@ export async function generateMetadata(props: PageProps<'/docs/[...slug]'>): Pro
       url: canonicalUrl,
       siteName: 'DroneOS',
       type: 'article',
+      images: [
+        {
+          url: 'https://droneos.dev/og-image.png',
+          width: 1200,
+          height: 630,
+          alt: 'DroneOS Command Center live simulated flight',
+        },
+      ],
+    },
+    twitter: {
+      card: 'summary_large_image',
+      title: `${page.data.title} | DroneOS`,
+      description: page.data.description,
+      images: ['https://droneos.dev/og-image.png'],
     },
   };
 }

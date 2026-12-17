@@ -49,9 +49,54 @@ const planSteps = [
   },
 ];
 
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": "https://droneos.dev/#organization",
+      name: "DroneOS",
+      url: "https://droneos.dev",
+      logo: "https://droneos.dev/icon.svg",
+      sameAs: ["https://github.com/ortegarod/drone-os"],
+    },
+    {
+      "@type": "WebSite",
+      "@id": "https://droneos.dev/#website",
+      name: "DroneOS",
+      url: "https://droneos.dev",
+      description:
+        "Run autonomous drone missions without starting from scratch. Open-source Command Center, onboard safety, Python SDK, and simulation for PX4 drones.",
+      publisher: { "@id": "https://droneos.dev/#organization" },
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://droneos.dev/#software",
+      name: "DroneOS",
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "Ubuntu Linux",
+      license: "https://www.apache.org/licenses/LICENSE-2.0",
+      url: "https://droneos.dev",
+      codeRepository: "https://github.com/ortegarod/drone-os",
+      description:
+        "Open-source command, onboard safety, simulation, and Python/HTTP mission software for autonomous PX4 drones.",
+      offers: {
+        "@type": "Offer",
+        price: "0",
+        priceCurrency: "USD",
+      },
+      publisher: { "@id": "https://droneos.dev/#organization" },
+    },
+  ],
+};
+
 export default function Home() {
   return (
     <div>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+      />
       {/* 1. Hero (StoryBrand Header) */}
       <HeroVideo />
 
