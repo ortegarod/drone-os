@@ -36,7 +36,7 @@ export default function Footer() {
               </span>
             </Link>
             <p className="mt-3 max-w-md text-sm leading-relaxed text-muted-foreground">
-              Autonomous drone fleet platform on stock PX4 Autopilot and ROS 2 — with a 6-screen Command Center, Fleet API, Python SDK &amp; CLI, and onboard BVLOS safety.
+              Open-source autonomy, fleet command, Python SDK, and onboard BVLOS safety built for unmodified stock PX4 Autopilot and ROS 2.
             </p>
             <p className="mt-4 font-mono text-xs text-muted-foreground">
               Open-source under Apache-2.0
