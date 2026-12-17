@@ -7,15 +7,15 @@ import { Pause, Play } from "lucide-react";
 const PILLARS = [
   {
     label: "Web Command Center",
-    detail: "Plan missions, watch live video, and review flights in your browser.",
+    detail: "Plan missions, watch live video, and review flight logs in your browser.",
   },
   {
     label: "Onboard Safety",
-    detail: "Geofences, preflight checks, and automatic return if the link drops.",
+    detail: "Geofences, landing checks, traffic avoidance, and automatic return if the link drops.",
   },
   {
-    label: "Sim to Real Drone",
-    detail: "Test on Linux with no drone needed, then run the same software on PX4 hardware.",
+    label: "Sim to Real Hardware",
+    detail: "Run the exact same software in Ubuntu Linux simulation and on PX4 drones.",
   },
 ];
 
@@ -113,12 +113,12 @@ export default function HeroVideo() {
       {/* Main editorial copy block */}
       <div className="relative z-10 mx-auto flex w-full max-w-6xl flex-1 items-center px-5 pt-22 pb-6 sm:px-6 sm:pt-24 lg:px-8">
         <div className="max-w-2xl">
-          <h1 className="font-display text-[clamp(2.25rem,4.5vw,3.85rem)] font-bold leading-[1.02] tracking-[-0.03em] text-white">
-            Run autonomous drone missions without starting from scratch
+          <h1 className="font-display text-[clamp(2.35rem,4.7vw,4rem)] font-bold leading-[1.02] tracking-[-0.03em] text-white">
+            Open-source autonomy for PX4 drone fleets
           </h1>
 
           <p className="mt-5 max-w-xl text-base leading-relaxed text-slate-200 sm:text-lg sm:leading-relaxed">
-            Open-source mission software for PX4. Manage flights from a web Command Center, Python, or AI, with onboard safety you can test in simulation first.
+            Command drones from a web Command Center, Python, or AI, with onboard geofences, lost-link safety, and Linux simulation built in.
           </p>
 
           <div className="mt-7 flex flex-wrap items-center gap-3.5">

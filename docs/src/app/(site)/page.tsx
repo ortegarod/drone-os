@@ -6,46 +6,46 @@ import HeroVideo from "@/components/site/HeroVideo";
 
 const proofFacts = [
   { value: "Apache-2.0", label: "Open source on GitHub" },
-  { value: "Stock PX4", label: "Unmodified autopilot firmware" },
-  { value: "Linux Sim", label: "Test locally before flying" },
+  { value: "Stock PX4", label: "Unmodified v1.18.0 firmware" },
+  { value: "Same Stack", label: "Linux sim to real hardware" },
 ];
 
 const outcomes = [
   {
-    title: "Run missions from a web Command Center, Python, or AI",
+    title: "One fleet interface for people, Python, and AI",
     detail:
-      "Operators fly from a browser while developers and AI agents dispatch missions through the same API, with one active controller per drone.",
+      "Operators fly from the browser while scripts and AI agents dispatch missions through the same locked, audited Fleet API.",
   },
   {
-    title: "Built-in safety that stays on the drone if the link drops",
+    title: "Safety stays onboard if the link drops",
     detail:
-      "Geofences, landing-zone checks, and automatic return-home run onboard the drone, so safety stays active even if the ground connection drops.",
+      "Polygon geofences, landing-zone checks, traffic avoidance, and automatic return-home run on the drone rather than in the browser.",
   },
   {
-    title: "Open source with no vendor lock-in",
+    title: "Open source you can inspect and extend",
     detail:
-      "Read the full source code, adapt missions to your operation, and self-host under Apache-2.0 on stock PX4 hardware.",
+      "Ship with Patrol, Inspect, Search, Follow, and Dispatch plugins under Apache-2.0, or install custom Python mission plugins live.",
   },
 ];
 
 const planSteps = [
   {
     step: "Step 1",
-    title: "Test in simulation",
+    title: "Launch the simulator",
     detail:
-      "Run the simulator on Ubuntu Linux with no drone needed to practice missions, boundaries, and lost-link behavior.",
+      "Clone DroneOS on Ubuntu Linux and fly simulated PX4 drones with no drone needed.",
   },
   {
     step: "Step 2",
-    title: "Connect your drone",
+    title: "Run missions and safety checks",
     detail:
-      "Deploy the same DroneOS software onto your PX4 drone and companion computer without rewriting your missions.",
+      "Fly from the Command Center, Python SDK, or CLI with geofences, preflight gates, and recorded flight logs.",
   },
   {
     step: "Step 3",
-    title: "Fly autonomously",
+    title: "Deploy to your PX4 drone",
     detail:
-      "Clear preflight checks, launch from the Command Center or API, and review the full flight record after landing.",
+      "Move the exact same software onto your Pixhawk and Linux companion computer.",
   },
 ];
 
@@ -66,7 +66,7 @@ const jsonLd = {
       name: "DroneOS",
       url: "https://droneos.dev",
       description:
-        "Run autonomous drone missions without starting from scratch. Open-source Command Center, onboard safety, Python SDK, and simulation for PX4 drones.",
+        "Open-source autonomy for PX4 drone fleets. Command drones from a web Command Center, Python, or AI, with onboard geofences, lost-link safety, and Linux simulation built in.",
       publisher: { "@id": "https://droneos.dev/#organization" },
     },
     {
@@ -113,10 +113,10 @@ export default function Home() {
           <div className="grid items-start gap-12 lg:grid-cols-12 lg:gap-12">
             <div className="lg:col-span-5">
               <h2 className="font-display text-3xl font-bold tracking-[-0.03em] text-foreground sm:text-4xl lg:leading-[1.08]">
-                Built in the open for autonomous drone missions
+                Built in the open on stock PX4
               </h2>
               <p className="mt-4 text-base leading-relaxed text-muted-foreground sm:text-lg">
-                We know how frustrating it is to spend months building flight tools when you just want to run missions. Every line of DroneOS is open source under the Apache-2.0 license on GitHub, built on stock PX4, and ready to test live in simulation on your own Linux machine.
+                Turning a PX4 drone into a reliable autonomous system shouldn&apos;t take a year of ground-station and safety plumbing before your first mission. DroneOS is Apache-2.0 open source on GitHub, built on stock PX4 and ROS 2, and runs the exact same code in simulation and on hardware.
               </p>
 
               <div className="mt-8 grid grid-cols-3 divide-x divide-border border-y border-border py-4">
@@ -164,10 +164,10 @@ export default function Home() {
           <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
             <div className="max-w-2xl">
               <h2 className="font-display text-3xl font-bold tracking-[-0.03em] text-foreground sm:text-4xl lg:text-[2.6rem] lg:leading-[1.08]">
-                From Sim to Sky
+                From Simulation to Flight
               </h2>
               <p className="mt-3 text-base leading-relaxed text-muted-foreground sm:text-lg">
-                Start on your own Linux machine, verify your mission safely, and move the same software to real hardware when you are ready.
+                Start on your own Linux machine, verify your mission safely, and move the same software to PX4 hardware when you are ready.
               </p>
             </div>
 
@@ -266,10 +266,10 @@ export default function Home() {
           <div className="flex flex-col justify-between gap-8 lg:flex-row lg:items-end">
             <div className="max-w-xl">
               <h2 className="font-display text-3xl font-bold tracking-[-0.03em] text-white sm:text-4xl lg:text-[2.6rem] lg:leading-[1.08]">
-                Run autonomous drone missions without starting from scratch
+                Open-source autonomy for PX4 drone fleets
               </h2>
               <p className="mt-4 max-w-lg text-base leading-relaxed text-slate-300 sm:text-lg">
-                Clone DroneOS on Ubuntu Linux, launch the simulator, and fly your first simulated mission from the Command Center or CLI.
+                Clone DroneOS on Ubuntu Linux, launch the simulator, and fly your first autonomous mission from the Command Center or CLI.
               </p>
             </div>
 
