@@ -84,17 +84,17 @@ export default function Home() {
   return (
     <div>
       {/* 1. Hero */}
-      <Section className="border-b border-border pt-12 pb-16 sm:pt-16 sm:pb-20 lg:pt-20 lg:pb-24">
+      <Section className="border-b border-border pt-8 pb-14 sm:pt-12 sm:pb-18 lg:pt-12 lg:pb-20">
         <Container>
-          <div className="max-w-3xl">
-            <h1 className="text-4xl font-bold tracking-[-0.035em] text-foreground sm:text-5xl lg:text-[3.5rem] lg:leading-[1.08]">
+          <div className="max-w-4xl">
+            <h1 className="text-4xl font-bold tracking-[-0.035em] text-foreground sm:text-5xl lg:text-[3.25rem] lg:leading-[1.08]">
               The open-source operating system for autonomous drone fleets
             </h1>
-            <p className="mt-5 max-w-2xl text-lg leading-relaxed text-muted-foreground sm:text-xl">
+            <p className="mt-4 max-w-2xl text-base leading-relaxed text-muted-foreground sm:text-lg">
               DroneOS brings fleet command, mission planning, geofences, and onboard BVLOS safety into one open-source stack. Fly from a browser, script missions in Python, or plug in your own autonomy on top of standard flight controllers.
             </p>
 
-            <div className="mt-8 flex flex-wrap items-center gap-3.5">
+            <div className="mt-6 flex flex-wrap items-center gap-3.5">
               <Button asChild size="lg">
                 <Link href="/docs/getting-started/quick-start">
                   <span>Start in Simulation</span>
@@ -104,14 +104,17 @@ export default function Home() {
               <Button asChild variant="outline" size="lg">
                 <Link href="/docs/getting-started/overview">Read the Docs</Link>
               </Button>
+              <span className="text-xs text-muted-foreground sm:ml-1">
+                Apache-2.0 · Ubuntu 22.04+ · No flight hardware needed
+              </span>
             </div>
-            <p className="mt-3.5 text-xs text-muted-foreground">
-              Apache-2.0 open source. Runs on Ubuntu 22.04+ with no flight hardware needed.
-            </p>
           </div>
 
+          {/* Looping Baylands live-flight hero video above the fold */}
+          <HeroVideo />
+
           {/* 3-column horizontal proof bar */}
-          <div className="mt-10 grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-3">
+          <div className="mt-8 grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-border bg-border sm:grid-cols-3">
             <div className="bg-card px-5 py-4">
               <div className="font-mono text-sm font-semibold text-foreground">
                 6-screen Command Center
@@ -137,9 +140,6 @@ export default function Home() {
               </p>
             </div>
           </div>
-
-          {/* Looping Baylands live-flight hero video with poster fallback */}
-          <HeroVideo />
         </Container>
       </Section>
 

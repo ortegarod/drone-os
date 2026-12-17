@@ -11,6 +11,9 @@ export default function HeroVideo() {
     const video = videoRef.current;
     if (!video) return;
 
+    video.muted = true;
+    video.defaultMuted = true;
+
     const prefersReducedMotion = window.matchMedia(
       "(prefers-reduced-motion: reduce)"
     ).matches;
@@ -44,7 +47,7 @@ export default function HeroVideo() {
   };
 
   return (
-    <figure className="mt-10 overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--frame-shadow)]">
+    <figure className="mt-7 overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--frame-shadow)] sm:mt-8">
       <div className="flex items-center justify-between gap-3 border-b border-border bg-muted/50 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-border" aria-hidden="true" />
@@ -85,7 +88,7 @@ export default function HeroVideo() {
           muted
           loop
           playsInline
-          preload="metadata"
+          preload="auto"
           poster="/images/command-center/fly-live.webp"
           aria-label="DroneOS Command Center live flight video showing drone1 taking off, cruising across Baylands with onboard camera detection, and returning home"
           onPlay={() => setPaused(false)}
