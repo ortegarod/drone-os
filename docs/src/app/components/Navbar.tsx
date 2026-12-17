@@ -2,31 +2,48 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useTheme } from "next-themes";
 import { Menu, Moon, Sun, X } from "lucide-react";
 
 export default function Navbar() {
+  const pathname = usePathname();
   const [isOpen, setIsOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
   const { resolvedTheme, setTheme } = useTheme();
 
   useEffect(() => {
     setMounted(true);
+    const onScroll = () => setScrolled(window.scrollY > 40);
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
   }, []);
 
   const isDark = mounted ? resolvedTheme === "dark" : true;
+  const isHome = pathname === "/";
+  const overHero = isHome && !scrolled && !isOpen;
 
   const toggleTheme = () => {
     setTheme(isDark ? "light" : "dark");
   };
 
   return (
-    <header className="fixed inset-x-0 top-0 z-50 border-b border-border bg-background/85 backdrop-blur-md supports-[backdrop-filter]:bg-background/75">
+    <header
+      className={`fixed inset-x-0 top-0 z-50 transition-all duration-300 ${
+        overHero
+          ? "border-b border-transparent bg-gradient-to-b from-[#05070a]/75 via-[#05070a]/30 to-transparent"
+          : "border-b border-border bg-background/85 backdrop-blur-md supports-[backdrop-filter]:bg-background/75"
+      }`}
+    >
       <div className="mx-auto max-w-6xl px-5 sm:px-6 lg:px-8">
         <div className="flex h-16 items-center justify-between gap-4">
           <Link
             href="/"
-            className="inline-flex items-center gap-2.5 text-foreground no-underline transition-opacity hover:opacity-90"
+            className={`inline-flex items-center gap-2.5 no-underline transition-opacity hover:opacity-90 ${
+              overHero ? "text-white" : "text-foreground"
+            }`}
             aria-label="DroneOS home"
           >
             <img
@@ -36,15 +53,23 @@ export default function Navbar() {
               height="30"
               className="h-[30px] w-[30px] shrink-0 rounded-[7px]"
             />
-            <span className="text-lg font-bold tracking-tight text-foreground">
-              Drone<span className="text-primary">OS</span>
+            <span
+              className={`font-display text-lg font-bold tracking-tight ${
+                overHero ? "text-white" : "text-foreground"
+              }`}
+            >
+              Drone<span className={overHero ? "text-[#22d3ee]" : "text-primary"}>OS</span>
             </span>
           </Link>
 
           <nav className="hidden items-center gap-3 md:flex" aria-label="Main navigation">
             <Link
               href="/docs/getting-started/overview"
-              className="rounded-lg px-3 py-2 text-sm font-medium text-muted-foreground no-underline transition-colors hover:bg-accent hover:text-foreground"
+              className={`rounded-lg px-3 py-2 text-sm font-medium no-underline transition-colors ${
+                overHero
+                  ? "text-white/80 hover:bg-white/10 hover:text-white"
+                  : "text-muted-foreground hover:bg-accent hover:text-foreground"
+              }`}
             >
               Docs
             </Link>
@@ -52,7 +77,11 @@ export default function Navbar() {
             <button
               type="button"
               onClick={toggleTheme}
-              className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-border bg-card text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              className={`inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border transition-colors ${
+                overHero
+                  ? "border-white/20 bg-white/8 text-white/80 backdrop-blur-md hover:bg-white/15 hover:text-white"
+                  : "border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground"
+              }`}
               aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
               title={isDark ? "Switch to light mode" : "Switch to dark mode"}
             >
@@ -65,7 +94,11 @@ export default function Navbar() {
 
             <a
               href="https://github.com/ortegarod/drone-os"
-              className="inline-flex h-9 items-center gap-2 rounded-full border border-border bg-card px-4 text-sm font-medium text-foreground no-underline transition-colors hover:bg-accent"
+              className={`inline-flex h-9 items-center gap-2 rounded-full border px-4 text-sm font-medium no-underline transition-colors ${
+                overHero
+                  ? "border-white/20 bg-white/8 text-white backdrop-blur-md hover:border-white/35 hover:bg-white/15"
+                  : "border-border bg-card text-foreground hover:bg-accent"
+              }`}
               target="_blank"
               rel="noopener noreferrer"
               aria-label="GitHub repository"
@@ -84,7 +117,11 @@ export default function Navbar() {
             <button
               type="button"
               onClick={toggleTheme}
-              className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-border bg-card text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              className={`inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border transition-colors ${
+                overHero
+                  ? "border-white/20 bg-white/8 text-white/85 backdrop-blur-md hover:bg-white/15 hover:text-white"
+                  : "border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground"
+              }`}
               aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
             >
               {mounted && isDark ? (
@@ -97,7 +134,11 @@ export default function Navbar() {
             <button
               onClick={() => setIsOpen(!isOpen)}
               type="button"
-              className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-border bg-card text-foreground transition-colors hover:bg-accent"
+              className={`inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border transition-colors ${
+                overHero
+                  ? "border-white/20 bg-white/8 text-white backdrop-blur-md hover:bg-white/15"
+                  : "border-border bg-card text-foreground hover:bg-accent"
+              }`}
               aria-controls="mobile-menu"
               aria-expanded={isOpen}
               aria-label={isOpen ? "Close menu" : "Open menu"}
