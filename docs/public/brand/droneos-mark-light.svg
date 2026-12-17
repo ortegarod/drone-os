@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <!-- Telemetry & horizon ring -->
+  <path d="M 25.20 11.08 A 22.0 22.0 0 0 1 38.80 11.08 M 52.92 25.20 A 22.0 22.0 0 0 1 52.92 38.80 M 38.80 52.92 A 22.0 22.0 0 0 1 25.20 52.92 M 11.08 38.80 A 22.0 22.0 0 0 1 11.08 25.20" fill="none" stroke="#0891b2" stroke-opacity="0.85" stroke-width="2.4" stroke-linecap="round"/>
+  <line x1="32" y1="6.2" x2="32" y2="11.2" stroke="#0891b2" stroke-width="2.8" stroke-linecap="round"/>
+  <!-- X-frame airframe arms -->
+  <g stroke="#0f172a" stroke-width="4.2" stroke-linecap="round">
+    <line x1="26.6" y1="26.6" x2="21.9" y2="21.9"/>
+    <line x1="37.4" y1="26.6" x2="42.1" y2="21.9"/>
+    <line x1="26.6" y1="37.4" x2="21.9" y2="42.1"/>
+    <line x1="37.4" y1="37.4" x2="42.1" y2="42.1"/>
+  </g>
+  <!-- Quadrotor rings -->
+  <g fill="none" stroke="#0f172a" stroke-width="3.2">
+    <circle cx="17.5" cy="17.5" r="6.2"/>
+    <circle cx="46.5" cy="17.5" r="6.2"/>
+    <circle cx="17.5" cy="46.5" r="6.2"/>
+    <circle cx="46.5" cy="46.5" r="6.2"/>
+  </g>
+  <!-- Central flight controller ring -->
+  <circle cx="32" cy="32" r="7.5" fill="none" stroke="#0f172a" stroke-width="3.2"/>
+  <!-- Electric cyan rotor hubs & core -->
+  <g fill="#0891b2">
+    <circle cx="17.5" cy="17.5" r="2.2"/>
+    <circle cx="46.5" cy="17.5" r="2.2"/>
+    <circle cx="17.5" cy="46.5" r="2.2"/>
+    <circle cx="46.5" cy="46.5" r="2.2"/>
+    <circle cx="32" cy="32" r="3.6"/>
+  </g>
+</svg>

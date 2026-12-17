@@ -62,7 +62,35 @@ const AppShell: React.FC<AppShellProps> = ({
     <div className="v1-shell">
       <Glass className="v1-topbar">
         <button type="button" className="v1-logo" onClick={() => navigate('/fleet')} title="Fleet home">
-          <span className="v1-logo-mark" aria-hidden />DRONEOS
+          <span className="v1-logo-mark" aria-hidden>
+            <svg viewBox="0 0 64 64" width="24" height="24" fill="none">
+              <rect width="64" height="64" rx="14" fill="#070b11" />
+              <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" stroke="#1e293b" strokeWidth="1.5" />
+              <path d="M 25.20 11.08 A 22.0 22.0 0 0 1 38.80 11.08 M 52.92 25.20 A 22.0 22.0 0 0 1 52.92 38.80 M 38.80 52.92 A 22.0 22.0 0 0 1 25.20 52.92 M 11.08 38.80 A 22.0 22.0 0 0 1 11.08 25.20" stroke="#22d3ee" strokeOpacity="0.75" strokeWidth="2.4" strokeLinecap="round" />
+              <line x1="32" y1="6.2" x2="32" y2="11.2" stroke="#22d3ee" strokeWidth="2.8" strokeLinecap="round" />
+              <g stroke="#e7eef5" strokeWidth="4.2" strokeLinecap="round">
+                <line x1="26.6" y1="26.6" x2="21.9" y2="21.9" />
+                <line x1="37.4" y1="26.6" x2="42.1" y2="21.9" />
+                <line x1="26.6" y1="37.4" x2="21.9" y2="42.1" />
+                <line x1="37.4" y1="37.4" x2="42.1" y2="42.1" />
+              </g>
+              <g stroke="#e7eef5" strokeWidth="3.2">
+                <circle cx="17.5" cy="17.5" r="6.2" />
+                <circle cx="46.5" cy="17.5" r="6.2" />
+                <circle cx="17.5" cy="46.5" r="6.2" />
+                <circle cx="46.5" cy="46.5" r="6.2" />
+              </g>
+              <circle cx="32" cy="32" r="7.5" stroke="#e7eef5" strokeWidth="3.2" />
+              <g fill="#22d3ee">
+                <circle cx="17.5" cy="17.5" r="2.2" />
+                <circle cx="46.5" cy="17.5" r="2.2" />
+                <circle cx="17.5" cy="46.5" r="2.2" />
+                <circle cx="46.5" cy="46.5" r="2.2" />
+                <circle cx="32" cy="32" r="3.6" />
+              </g>
+            </svg>
+          </span>
+          DRONEOS
         </button>
 
         <nav className="v1-nav" aria-label="Primary">
