@@ -31,7 +31,7 @@ export default function Footer() {
                 height="28"
                 className="h-7 w-7 shrink-0 rounded-[6px]"
               />
-              <span className="text-base font-bold tracking-tight text-foreground">
+              <span className="font-display text-base font-bold tracking-tight text-foreground">
                 Drone<span className="text-primary">OS</span>
               </span>
             </Link>
