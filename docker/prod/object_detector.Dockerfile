@@ -51,7 +51,7 @@ RUN set -euo pipefail; \
     echo "$whl_sha  $whl" | sha256sum -c -; \
     apt-get update; \
     apt-get install -y --no-install-recommends "/tmp/$deb" || dpkg -i --force-depends "/tmp/$deb"; \
-    ldconfig -p | grep -q 'libedgetpu\.so\.1'; \
+    ldconfig -p | grep -E 'libedgetpu\.so\.1' >/dev/null; \
     python3 -m pip install --no-cache-dir "numpy<2" "/tmp/$whl"; \
     python3 -c 'from tflite_runtime.interpreter import Interpreter, load_delegate'; \
     rm -rf /tmp/*.deb /tmp/*.whl /var/lib/apt/lists/*
