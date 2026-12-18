@@ -212,6 +212,13 @@ public:
     std::lock_guard<std::mutex> lk(_mtx);
     return _nav_state;
   }
+  bool subscribersReady() const
+  {
+    return _status_pub->get_subscription_count() > 0 &&
+           _lpos_pub->get_subscription_count() > 0 &&
+           _flags_pub->get_subscription_count() > 0;
+  }
+  uint64_t pubCount() const {return _pub_count.load();}
   std::vector<px4_msgs::msg::ModeCompleted> completed()
   {
     std::lock_guard<std::mutex> lk(_mtx);
@@ -250,10 +257,12 @@ private:
     px4_msgs::msg::VehicleLandDetected f{};
     f.landed = false;
     _flags_pub->publish(f);
+    _pub_count.fetch_add(1);
   }
 
   std::thread _thread;
   std::atomic<bool> _stop{false};
+  std::atomic<uint64_t> _pub_count{0};
   std::mutex _mtx;
   bool _armed{false};
   uint8_t _nav_state{px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER}, _executor{0};
@@ -337,6 +346,12 @@ TEST(PatrolCompletion, TrailingTicksAfterFinishReportNoFailure)
   plan.points.push_back(rtl);
   p.plan = plan;
   p.plan_valid = true;
+
+  // Wait for DDS discovery and initial local position / land-detected telemetry before activating PATROL.
+  ASSERT_TRUE(spinUntil(exec, [&]() {return fmu.subscribersReady();}, 5s));
+  const auto ready_pub = fmu.pubCount();
+  ASSERT_TRUE(spinUntil(exec, [&]() {return fmu.pubCount() >= ready_pub + 4;}, 5s));
+  spinUntil(exec, [] {return false;}, 100ms);
 
   // Airborne and armed; PX4 selects PATROL with the executor in charge.
   fmu.set(true, kPatrolNavState, kExecutorId);
