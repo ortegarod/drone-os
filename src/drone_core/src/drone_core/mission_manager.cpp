@@ -293,11 +293,12 @@ void MissionManager::apply_patrol_status(const drone_interfaces::msg::PatrolStat
             mission_status_.mission_progress = static_cast<float>(s.current_item) / mission_status_.total_items;
         }
     }
-    if (s.state == "TAKEOFF" || s.state == "PATROL") {
+    if (s.state == "TAKEOFF" || s.state == "PATROL" || s.state == "RTL" || s.state == "LAND" ||
+        s.state == "DEACTIVATED") {
         delegated_engaged_ = true;
     }
     if (s.mission_failed) {
-        fail_mission_locked("PATROL: " + s.failure_reason, false, lock);   // drone_patrol already switched to Hold
+        fail_mission_locked("PATROL: " + s.failure_reason, false, lock);   // drone_patrol handles fallback (Hold/Land/Descend)
     } else if (s.mission_finished) {
         mission_status_.mission_running = false;
         mission_status_.mission_finished = true;

@@ -1953,16 +1953,16 @@ bool DroneController::patrol_start(bool is_start, std::string& message) {
         message = "Mission refused: no valid local position";
         return false;
     }
+    // PATROL requires a valid PX4 Home (for the ground takeoff AMSL conversion and for the final Return).
     // Takeoff altitude AMSL = EKF-origin altitude - item z; PX4 Home gives the origin altitude (alt + z).
-    float origin_alt = NAN;
-    if (!airborne) {
-        const DroneState::HomeData home = drone_state_->get_home();
-        if (!home.valid) {
-            message = "Mission refused: on the ground and PX4 Home not valid for the takeoff altitude (" + home.problem + ")";
-            return false;
-        }
-        origin_alt = home.alt_amsl + home.z;
+    const DroneState::HomeData home = drone_state_->get_home();
+    if (!home.valid) {
+        message = !airborne
+            ? "Mission refused: on the ground and PX4 Home not valid for the takeoff altitude (" + home.problem + ")"
+            : "Mission refused: PX4 Home not valid (" + home.problem + ")";
+        return false;
     }
+    const float origin_alt = airborne ? NAN : (home.alt_amsl + home.z);
     drone_interfaces::msg::PatrolPlan plan;
     std::string why;
     double mpc_xy_cruise = NAN;
