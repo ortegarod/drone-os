@@ -12,6 +12,7 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <px4_msgs/msg/arming_check_reply.hpp>
 #include <px4_msgs/msg/arming_check_request.hpp>
+#include <px4_msgs/msg/goto_setpoint.hpp>
 #include <px4_msgs/msg/message_format_request.hpp>
 #include <px4_msgs/msg/message_format_response.hpp>
 #include <px4_msgs/msg/mode_completed.hpp>
@@ -214,6 +215,12 @@ public:
         }
         _completed_out_pub->publish(*msg);   // PX4 hands it to the executor in charge
       });
+    _goto_sub = _node->create_subscription<px4_msgs::msg::GotoSetpoint>(
+      _p + "fmu/in/goto_setpoint" + px4_ros2::getMessageNameVersion<px4_msgs::msg::GotoSetpoint>(), 10,
+      [this](px4_msgs::msg::GotoSetpoint::SharedPtr sp) {
+        std::lock_guard<std::mutex> lk(_mtx);
+        _goto_setpoints.push_back(*sp);
+      });
     _timer = _node->create_wall_timer(50ms, [this]() {publish();});   // PX4 publishes status at >= 2 Hz
     _exec.add_node(_node);
     _thread = std::thread([this]() {
@@ -294,6 +301,11 @@ public:
     std::lock_guard<std::mutex> lk(_mtx);
     return _completed;
   }
+  size_t gotoSetpointCount()
+  {
+    std::lock_guard<std::mutex> lk(_mtx);
+    return _goto_setpoints.size();
+  }
 
   static constexpr auto kSwitchDelay = 400ms;
 
@@ -347,6 +359,7 @@ private:
   std::vector<uint8_t> _requested_nav_states;
   std::vector<px4_msgs::msg::ArmingCheckReply> _arming_replies;
   std::vector<px4_msgs::msg::ModeCompleted> _completed;
+  std::vector<px4_msgs::msg::GotoSetpoint> _goto_setpoints;
   rclcpp::Publisher<px4_msgs::msg::VehicleStatus>::SharedPtr _status_pub;
   rclcpp::Publisher<px4_msgs::msg::VehicleLocalPosition>::SharedPtr _lpos_pub;
   rclcpp::Publisher<px4_msgs::msg::VehicleLandDetected>::SharedPtr _flags_pub;
@@ -362,6 +375,7 @@ private:
   rclcpp::Subscription<px4_msgs::msg::MessageFormatRequest>::SharedPtr _format_sub;
   rclcpp::Subscription<px4_msgs::msg::VehicleCommand>::SharedPtr _command_sub;
   rclcpp::Subscription<px4_msgs::msg::ModeCompleted>::SharedPtr _completed_in_sub;
+  rclcpp::Subscription<px4_msgs::msg::GotoSetpoint>::SharedPtr _goto_sub;
   rclcpp::TimerBase::SharedPtr _timer;
 };
 
@@ -416,6 +430,7 @@ PatrolPlan makeTerminalPlan(uint16_t terminal_cmd, float wp_x = 10.f)
 
 struct StatusSnapshot
 {
+  uint32_t plan_seq{0};
   std::string state;
   bool running{false};
   bool finished{false};
@@ -439,11 +454,18 @@ struct PatrolHarness
   {
     exec.add_node(node);
     p.changed = [this]() {
-        snapshots.push_back({p.state, p.running, p.finished, p.failed, p.reason, p.current});
+        snapshots.push_back({p.plan.plan_seq, p.state, p.running, p.finished, p.failed, p.reason, p.current});
       };
     mode = std::make_unique<CountingPatrolMode>(*node, p, prefix);
     mode->_progress = &p;
     executor = std::make_unique<PatrolExecutor>(*node, *mode, p, prefix);
+  }
+
+  void applyPlan(const PatrolPlan & plan)
+  {
+    executor->resetFinalStep();
+    p.applyPlan(plan, executor->isInCharge());
+    if (p.changed) {p.changed();}
   }
 
   bool registerAndWaitReady()
@@ -804,6 +826,241 @@ TEST(PatrolCompletion, MidPatrolFailureHoldRejectedFallsBackToLandAndDescend)
       VS::NAVIGATION_STATE_DESCEND};
     EXPECT_EQ(h.fmu.requestedNavStates(), expected);
   }
+}
+
+TEST(PatrolCompletion, FailsafeReactivationHoldsWithoutResumingAcrossRepeatedCycles)
+{
+  using VS = px4_msgs::msg::VehicleStatus;
+  PatrolHarness h;
+  ASSERT_TRUE(h.registerAndWaitReady());
+
+  h.applyPlan(makeTerminalPlan(CMD_RTL, /*wp_x=*/200.f));   // distant waypoint: remains actively flying leg 0
+  h.fmu.set(true, kPatrolNavState, kExecutorId);
+
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.mode->isActive() && h.p.state == "PATROL" && h.fmu.gotoSetpointCount() > 0;
+    }, 5s));
+  EXPECT_TRUE(h.p.running);
+  EXPECT_FALSE(h.p.deactivated_by_failsafe);
+
+  // 1. Mid-patrol PX4 failsafe (e.g. GPS lost -> AUTO_LAND, executor deactivated).
+  h.fmu.set(true, VS::NAVIGATION_STATE_AUTO_LAND, 0, /*failsafe=*/true);
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.p.state == "DEACTIVATED" && !h.executor->isInCharge() && !h.mode->isActive();
+    }, 5s));
+  spinUntil(h.exec, [] {return false;}, 100ms);
+
+  EXPECT_FALSE(h.p.running);
+  EXPECT_FALSE(h.p.finished);
+  EXPECT_FALSE(h.p.failed);
+  EXPECT_TRUE(h.p.deactivated_by_failsafe);
+  EXPECT_EQ(h.p.reason, "PX4 failsafe");
+
+  const size_t goto_after_failsafe = h.fmu.gotoSetpointCount();
+  const size_t snap_after_failsafe = h.snapshots.size();
+
+  // 2. Failsafe clears while airborne -> PX4 restores user_intended_mode (PATROL) and hands control back.
+  h.fmu.set(true, kPatrolNavState, kExecutorId, /*failsafe=*/false);
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.executor->isInCharge() && h.fmu.navState() == VS::NAVIGATION_STATE_AUTO_LOITER;
+    }, 5s)) << "state " << h.p.state << " nav " << int(h.fmu.navState());
+  spinUntil(h.exec, [] {return false;}, 200ms);
+
+  EXPECT_FALSE(h.mode->isActive());
+  EXPECT_EQ(h.fmu.gotoSetpointCount(), goto_after_failsafe) << "stale goto setpoint published after failsafe recovery";
+  EXPECT_EQ(h.p.state, "HOLD");
+  EXPECT_FALSE(h.p.running);
+  EXPECT_FALSE(h.p.finished);
+  EXPECT_FALSE(h.p.failed);
+  EXPECT_TRUE(h.p.deactivated_by_failsafe);
+  EXPECT_EQ(h.p.reason, "PX4 failsafe");
+  for (size_t i = snap_after_failsafe; i < h.snapshots.size(); ++i) {
+    EXPECT_NE(h.snapshots[i].state, "PATROL");
+    EXPECT_NE(h.snapshots[i].state, "TAKEOFF");
+    EXPECT_FALSE(h.snapshots[i].running);
+  }
+  EXPECT_EQ(h.fmu.requestedNavStates(),
+            (std::vector<uint8_t>{kPatrolNavState, VS::NAVIGATION_STATE_AUTO_LOITER}));
+
+  // 3. Repeated failsafe -> recovery while holding still refuses to resume PATROL.
+  h.fmu.set(true, VS::NAVIGATION_STATE_DESCEND, 0, /*failsafe=*/true);
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {return !h.executor->isInCharge();}, 5s));
+  EXPECT_FALSE(h.p.running);
+  EXPECT_TRUE(h.p.deactivated_by_failsafe);
+  EXPECT_EQ(h.p.reason, "PX4 failsafe");
+
+  h.fmu.set(true, kPatrolNavState, kExecutorId, /*failsafe=*/false);
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.executor->isInCharge() && h.fmu.navState() == VS::NAVIGATION_STATE_AUTO_LOITER;
+    }, 5s));
+  spinUntil(h.exec, [] {return false;}, 200ms);
+
+  EXPECT_FALSE(h.mode->isActive());
+  EXPECT_EQ(h.fmu.gotoSetpointCount(), goto_after_failsafe);
+  EXPECT_EQ(h.p.state, "HOLD");
+  EXPECT_FALSE(h.p.running);
+  EXPECT_TRUE(h.p.deactivated_by_failsafe);
+  EXPECT_EQ(h.p.reason, "PX4 failsafe");
+  EXPECT_EQ(h.fmu.requestedNavStates(),
+            (std::vector<uint8_t>{
+              kPatrolNavState,
+              VS::NAVIGATION_STATE_AUTO_LOITER,
+              VS::NAVIGATION_STATE_AUTO_LOITER}));
+}
+
+TEST(PatrolCompletion, FailsafeReactivationHoldRejectedFallsBackToLandAndDescend)
+{
+  using VS = px4_msgs::msg::VehicleStatus;
+
+  // 1. AUTO_LOITER rejected on failsafe reactivation -> falls back to AUTO_LAND.
+  {
+    PatrolHarness h;
+    ASSERT_TRUE(h.registerAndWaitReady());
+
+    h.applyPlan(makeTerminalPlan(CMD_RTL, /*wp_x=*/200.f));
+    h.fmu.set(true, kPatrolNavState, kExecutorId);
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {
+        return h.mode->isActive() && h.p.state == "PATROL" && h.fmu.gotoSetpointCount() > 0;
+      }, 5s));
+
+    h.fmu.set(true, VS::NAVIGATION_STATE_AUTO_LAND, 0, /*failsafe=*/true);
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {
+        return h.p.state == "DEACTIVATED" && !h.executor->isInCharge() && !h.mode->isActive();
+      }, 5s));
+    spinUntil(h.exec, [] {return false;}, 100ms);
+    const size_t goto_after_failsafe = h.fmu.gotoSetpointCount();
+
+    h.fmu.rejectNavState(VS::NAVIGATION_STATE_AUTO_LOITER);
+    h.fmu.set(true, kPatrolNavState, kExecutorId, /*failsafe=*/false);
+
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {
+        return h.executor->isInCharge() && h.fmu.navState() == VS::NAVIGATION_STATE_AUTO_LAND && !h.mode->isActive();
+      }, 10s)) << "state " << h.p.state << " nav " << int(h.fmu.navState());
+    spinUntil(h.exec, [] {return false;}, 150ms);
+
+    EXPECT_EQ(h.fmu.gotoSetpointCount(), goto_after_failsafe);
+    EXPECT_FALSE(h.p.running);
+    EXPECT_FALSE(h.p.finished);
+    EXPECT_FALSE(h.p.failed);
+    EXPECT_TRUE(h.p.deactivated_by_failsafe);
+    EXPECT_EQ(h.p.reason, "PX4 failsafe");
+    EXPECT_EQ(h.fmu.requestedNavStates(),
+              (std::vector<uint8_t>{
+                kPatrolNavState,
+                VS::NAVIGATION_STATE_AUTO_LOITER,
+                VS::NAVIGATION_STATE_AUTO_LAND}));
+  }
+
+  // 2. Both AUTO_LOITER and AUTO_LAND rejected on failsafe reactivation -> falls back to DESCEND.
+  {
+    PatrolHarness h;
+    ASSERT_TRUE(h.registerAndWaitReady());
+
+    h.applyPlan(makeTerminalPlan(CMD_RTL, /*wp_x=*/200.f));
+    h.fmu.set(true, kPatrolNavState, kExecutorId);
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {
+        return h.mode->isActive() && h.p.state == "PATROL" && h.fmu.gotoSetpointCount() > 0;
+      }, 5s));
+
+    h.fmu.set(true, VS::NAVIGATION_STATE_AUTO_LAND, 0, /*failsafe=*/true);
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {
+        return h.p.state == "DEACTIVATED" && !h.executor->isInCharge() && !h.mode->isActive();
+      }, 5s));
+    spinUntil(h.exec, [] {return false;}, 100ms);
+    const size_t goto_after_failsafe = h.fmu.gotoSetpointCount();
+
+    h.fmu.rejectNavState(VS::NAVIGATION_STATE_AUTO_LOITER);
+    h.fmu.rejectNavState(VS::NAVIGATION_STATE_AUTO_LAND);
+    h.fmu.set(true, kPatrolNavState, kExecutorId, /*failsafe=*/false);
+
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {
+        return h.executor->isInCharge() && h.fmu.navState() == VS::NAVIGATION_STATE_DESCEND && !h.mode->isActive();
+      }, 10s)) << "state " << h.p.state << " nav " << int(h.fmu.navState());
+    spinUntil(h.exec, [] {return false;}, 150ms);
+
+    EXPECT_EQ(h.fmu.gotoSetpointCount(), goto_after_failsafe);
+    EXPECT_FALSE(h.p.running);
+    EXPECT_FALSE(h.p.finished);
+    EXPECT_FALSE(h.p.failed);
+    EXPECT_TRUE(h.p.deactivated_by_failsafe);
+    EXPECT_EQ(h.p.reason, "PX4 failsafe");
+    EXPECT_EQ(h.fmu.requestedNavStates(),
+              (std::vector<uint8_t>{
+                kPatrolNavState,
+                VS::NAVIGATION_STATE_AUTO_LOITER,
+                VS::NAVIGATION_STATE_AUTO_LAND,
+                VS::NAVIGATION_STATE_DESCEND}));
+  }
+}
+
+TEST(PatrolCompletion, FreshPlanFromFailsafeHoldStartsCleanlyWithoutSpuriousDeactivated)
+{
+  using VS = px4_msgs::msg::VehicleStatus;
+  PatrolHarness h;
+  ASSERT_TRUE(h.registerAndWaitReady());
+
+  // 1. Plan 1 flies -> mid-patrol failsafe -> recovery -> executor holds in AUTO_LOITER (still in charge).
+  h.applyPlan(makeTerminalPlan(CMD_RTL, /*wp_x=*/200.f));
+  h.fmu.set(true, kPatrolNavState, kExecutorId);
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.mode->isActive() && h.p.state == "PATROL" && h.fmu.gotoSetpointCount() > 0;
+    }, 5s));
+
+  h.fmu.set(true, VS::NAVIGATION_STATE_AUTO_LAND, 0, /*failsafe=*/true);
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.p.state == "DEACTIVATED" && !h.executor->isInCharge();
+    }, 5s));
+
+  h.fmu.set(true, kPatrolNavState, kExecutorId, /*failsafe=*/false);
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.executor->isInCharge() && h.fmu.navState() == VS::NAVIGATION_STATE_AUTO_LOITER;
+    }, 5s));
+  // Ensure ModeExecutorBase has processed at least one AUTO_LOITER VehicleStatus (_prev_nav_state == kModeIDLoiter).
+  spinUntil(h.exec, [] {return false;}, 150ms);
+
+  ASSERT_TRUE(h.executor->isInCharge());
+  ASSERT_FALSE(h.p.running);
+  ASSERT_TRUE(h.p.deactivated_by_failsafe);
+
+  // 2. Operator sends a fresh plan (plan_seq=2) while executor is still in charge in AUTO_LOITER, then drone_core
+  // switches PX4 back to kPatrolNavState (triggering mode_executor.cpp:297-298 onDeactivate(Other) + onActivate()).
+  PatrolPlan plan2 = makeTerminalPlan(CMD_RTL, /*wp_x=*/10.f);
+  plan2.plan_seq = 2;
+  h.applyPlan(plan2);
+
+  EXPECT_FALSE(h.p.deactivated_by_failsafe);
+  EXPECT_FALSE(h.p.running);
+  EXPECT_EQ(h.p.state, "IDLE");
+  EXPECT_TRUE(h.p.reason.empty());
+
+  const size_t goto_before_plan2_fly = h.fmu.gotoSetpointCount();
+  h.fmu.set(true, kPatrolNavState, kExecutorId, /*failsafe=*/false);
+
+  // Waypoint 0 (at x=10) is reached and advances to final RTL.
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.p.state == "RTL" && h.fmu.navState() == VS::NAVIGATION_STATE_AUTO_RTL;
+    }, 10s)) << "state " << h.p.state << " reason " << h.p.reason;
+  EXPECT_GT(h.fmu.gotoSetpointCount(), goto_before_plan2_fly);
+  EXPECT_TRUE(h.p.running);
+  EXPECT_FALSE(h.p.failed) << h.p.reason;
+
+  // Complete RTL + disarm -> DONE.
+  h.fmu.publishModeCompleted(VS::NAVIGATION_STATE_AUTO_RTL, px4_msgs::msg::ModeCompleted::RESULT_SUCCESS);
+  spinUntil(h.exec, [] {return false;}, 150ms);
+  h.fmu.set(false, VS::NAVIGATION_STATE_AUTO_RTL, 0);
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {return h.p.finished;}, 5s))
+    << "state " << h.p.state << " reason " << h.p.reason;
+  EXPECT_EQ(h.p.state, "DONE");
+
+  // Verify NO spurious DEACTIVATED or FAILED snapshot was emitted on plan_seq 2.
+  bool saw_plan2_patrol = false;
+  for (const auto & s : h.snapshots) {
+    if (s.plan_seq != 2u) {continue;}
+    EXPECT_NE(s.state, "DEACTIVATED") << "spurious DEACTIVATED on fresh plan_seq 2 (" << s.reason << ")";
+    EXPECT_FALSE(s.failed) << s.reason;
+    if (s.state == "PATROL" && s.running) {saw_plan2_patrol = true;}
+  }
+  EXPECT_TRUE(saw_plan2_patrol);
 }
 
 int main(int argc, char ** argv)

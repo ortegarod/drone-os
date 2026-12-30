@@ -4,9 +4,20 @@
 
 #include "drone_patrol/patrol_rules.hpp"
 
+using drone_patrol::can_activate_patrol;
 using drone_patrol::flown_speed;
 using drone_patrol::leg_timeout_s;
 using drone_patrol::should_take_off;
+
+TEST(PatrolRulesTest, CanActivatePatrolRequiresValidUnfinishedUnfailedUnfailsafedPlan) {
+  EXPECT_TRUE(can_activate_patrol(
+      /*plan_valid=*/true, /*finished=*/false, /*failed=*/false, /*deactivated_by_failsafe=*/false));
+  EXPECT_FALSE(can_activate_patrol(false, false, false, false));   // no plan loaded
+  EXPECT_FALSE(can_activate_patrol(true, true, false, false));     // already finished
+  EXPECT_FALSE(can_activate_patrol(true, false, true, false));     // already failed
+  EXPECT_FALSE(can_activate_patrol(true, false, false, true));     // latched PX4 failsafe on current plan
+  EXPECT_FALSE(can_activate_patrol(true, true, true, true));
+}
 
 TEST(PatrolRulesTest, TakeoffFromFreshLandDetector) {
   EXPECT_TRUE(should_take_off(0.5, /*in_air=*/false, NAN));      // landed per PX4, whatever the hint says
