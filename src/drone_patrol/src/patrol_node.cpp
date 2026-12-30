@@ -6,8 +6,11 @@
 //  - Executor: ModeExecutorBase (lib components/mode_executor.hpp:51). PX4 hands the executor control when its
 //    owned mode is selected and the vehicle is armed (lib src/components/mode_executor.cpp:266-299).
 //    Airborne: straight to PATROL. Landed: takeoff (NAV_TAKEOFF, param7 AMSL: mode_executor.cpp:170-182) first.
-//    End: RTL / LAND item -> rtl()/land(); otherwise Hold. Leg timeout or other failure -> mission failed + Hold.
-//    The onboard landing-spot check (drone_landing) taking over that final Return is the patrol's success.
+//    PATROL declares global_position and home_position mode requirements matching AUTO_RTL (PX4 v1.18
+//    mode_requirements.cpp:133-148) so missing/lost GPS or Home is caught immediately rather than at the final Return.
+//    End: RTL / LAND item -> rtl()/land() -> disarm -> DONE; waypoint-only -> Hold -> DONE. Non-failsafe handover
+//    during final Return (e.g. drone_landing LZ_CHECK) completes the patrol; a PX4 failsafe reports DEACTIVATED; a
+//    refused/failed Return, Land, or Hold marks FAILED and steps down PX4's fallback ladder (Land -> Descend).
 //  - Topics: plan in (/<drone>/patrol/plan), status out (/<drone>/patrol/status, 5 Hz heartbeat).
 //  - DAA arming check: drone_patrol/daa_arming_check.hpp, on its own thread. drone_landing registers a second one, so
 //    PX4 keeps one while this process stalls or registers again.
@@ -82,6 +85,10 @@ public:
     // health_and_arming_checks.cpp:50-60, :86-101), which would also take down the DAA check. PX4 dropping PATROL
     // is handled by registration_watch.hpp: reported, and PATROL registered again once disarmed.
     disableWatchdogTimer();
+    // Match AUTO_RTL's GPS and Home requirements (PX4 v1.18 mode_requirements.cpp:133-148) so PX4 catches missing or
+    // lost GPS/Home before or during PATROL instead of refusing the final Return after the patrol legs finish.
+    modeRequirements().global_position = true;
+    modeRequirements().home_position = true;
     _goto = std::make_shared<px4_ros2::MulticopterGotoSetpointType>(*this);
     _pos = std::make_shared<px4_ros2::OdometryLocalPosition>(*this);
     _att = std::make_shared<px4_ros2::OdometryAttitude>(*this);
@@ -238,8 +245,11 @@ public:
       });
   }
 
+  void resetFinalStep() {_final_step = FinalStep::None;}
+
   void onActivate() override
   {
+    _final_step = FinalStep::None;
     if (!_p.plan_valid) {
       _p.fail("PATROL selected without a plan");
       return hold();
@@ -261,6 +271,7 @@ public:
         return hold();
       }
       _p.state = "TAKEOFF";
+      if (_p.changed) {_p.changed();}
       RCLCPP_INFO(_node.get_logger(), "Executor: takeoff to %.1f m AMSL", _p.plan.takeoff_altitude_amsl);
       takeoff([this](px4_ros2::Result r) {
           if (r != px4_ros2::Result::Success) {return onStepFailed("takeoff", r);}
@@ -273,18 +284,47 @@ public:
 
   void onDeactivate(DeactivateReason reason) override
   {
-    if (_p.running) {
+    const FinalStep step = _final_step;
+    _final_step = FinalStep::None;
+    if (!_p.running) {return;}
+
+    const bool failsafe = reason == DeactivateReason::FailsafeActivated;
+    if (step == FinalStep::Rtl) {
+      if (drone_patrol::classify_final_return(false, true, failsafe) ==
+          drone_patrol::FinalReturnOutcome::HandedOver) {
+        _p.running = false;
+        _p.finished = true;
+        _p.state = "DONE";
+        _p.reason = drone_patrol::kReturnHandedOver;
+        RCLCPP_INFO(_node.get_logger(), "Executor: %s", drone_patrol::kReturnHandedOver);
+        if (_p.changed) {_p.changed();}
+        return;
+      }
+    } else if (step == FinalStep::WaitingDisarm && !failsafe && !isArmed()) {
+      // ModeExecutorBase (ActivateOnlyWhenArmed) deactivates on the VehicleStatus that flips arming_state to DISARMED
+      // before WaitForVehicleStatusCondition::update() runs (lib mode_executor.cpp:271-288, :322).
       _p.running = false;
-      _p.state = "DEACTIVATED";
-      _p.reason = reason == DeactivateReason::FailsafeActivated ? "PX4 failsafe" : "mode changed";
-      RCLCPP_WARN(_node.get_logger(), "Executor deactivated (%s) at item %u", _p.reason.c_str(), _p.current);
+      _p.finished = true;
+      _p.state = "DONE";
+      if (_p.changed) {_p.changed();}
+      return;
     }
+
+    _p.running = false;
+    _p.finished = false;
+    _p.state = "DEACTIVATED";
+    _p.reason = failsafe ? "PX4 failsafe" : "mode changed";
+    RCLCPP_WARN(_node.get_logger(), "Executor deactivated (%s) at item %u", _p.reason.c_str(), _p.current);
+    if (_p.changed) {_p.changed();}
   }
 
 private:
+  enum class FinalStep { None, Rtl, Land, WaitingDisarm };
+
   void runPatrol()
   {
     _p.state = "PATROL";
+    if (_p.changed) {_p.changed();}
     scheduleMode(ownedMode().id(), [this](px4_ros2::Result r) {
         if (r != px4_ros2::Result::Success) {return onStepFailed("PATROL", r);}
         finish();
@@ -294,32 +334,61 @@ private:
   void finish()
   {
     const uint16_t cmd = _p.current < _p.total() ? _p.plan.points[_p.current].command : CMD_WAYPOINT;
-    _p.running = false;
-    _p.finished = true;
     if (cmd == CMD_RTL) {
+      _final_step = FinalStep::Rtl;
       _p.state = "RTL";
+      if (_p.changed) {_p.changed();}
       rtl([this](px4_ros2::Result r) {
-          const bool deactivated = r == px4_ros2::Result::Deactivated;
-          if (!drone_patrol::final_return_completes_patrol(r == px4_ros2::Result::Success, deactivated)) {return;}
-          if (deactivated) {   // the landing-spot check (or the pilot) took over the Return: patrol done
-            _p.state = "DONE";
-            _p.reason = drone_patrol::kReturnHandedOver;
-            RCLCPP_INFO(_node.get_logger(), "Executor: %s", drone_patrol::kReturnHandedOver);
-            if (_p.changed) {_p.changed();}
-            return;
+          if (r == px4_ros2::Result::Deactivated) {return;}   // handled in onDeactivate(reason)
+          _final_step = FinalStep::None;
+          if (drone_patrol::classify_final_return(r == px4_ros2::Result::Success, false, false) ==
+              drone_patrol::FinalReturnOutcome::WaitDisarm) {
+            return awaitFinalDisarm();
           }
-          waitUntilDisarmed([this](px4_ros2::Result) {_p.state = "DONE";});
+          _p.fail(std::string("RTL failed: ") + px4_ros2::resultToString(r));
+          RCLCPP_ERROR(_node.get_logger(), "Executor: %s; falling back to Land", _p.reason.c_str());
+          fallbackToLand();
         });
     } else if (cmd == CMD_LAND) {
+      _final_step = FinalStep::Land;
       _p.state = "LAND";
+      if (_p.changed) {_p.changed();}
       land([this](px4_ros2::Result r) {
-          if (r != px4_ros2::Result::Success) {return;}
-          waitUntilDisarmed([this](px4_ros2::Result) {_p.state = "DONE";});
+          if (r == px4_ros2::Result::Deactivated) {return;}   // handled in onDeactivate(reason)
+          _final_step = FinalStep::None;
+          if (r == px4_ros2::Result::Success) {
+            return awaitFinalDisarm();
+          }
+          _p.fail(std::string("LAND failed: ") + px4_ros2::resultToString(r));
+          RCLCPP_ERROR(_node.get_logger(), "Executor: %s; falling back to Descend", _p.reason.c_str());
+          fallbackToDescend();
         });
     } else {
-      _p.state = "DONE";
       hold();
+      if (!_p.failed && _p.running) {
+        _p.running = false;
+        _p.finished = true;
+        _p.state = "DONE";
+        if (_p.changed) {_p.changed();}
+      }
     }
+  }
+
+  void awaitFinalDisarm()
+  {
+    _final_step = FinalStep::WaitingDisarm;
+    waitUntilDisarmed([this](px4_ros2::Result r) {
+        if (r == px4_ros2::Result::Deactivated) {return;}   // handled in onDeactivate(reason)
+        _final_step = FinalStep::None;
+        if (r == px4_ros2::Result::Success) {
+          _p.running = false;
+          _p.finished = true;
+          _p.state = "DONE";
+          if (_p.changed) {_p.changed();}
+          return;
+        }
+        _p.fail(std::string("disarm wait failed: ") + px4_ros2::resultToString(r));
+      });
   }
 
   void onStepFailed(const char * step, px4_ros2::Result r)
@@ -333,11 +402,40 @@ private:
   void hold()
   {
     if (_p.state != "DONE") {_p.state = _p.failed ? "FAILED" : "HOLD";}
-    scheduleMode(px4_ros2::ModeBase::kModeIDLoiter, [](px4_ros2::Result) {});
+    scheduleMode(px4_ros2::ModeBase::kModeIDLoiter, [this](px4_ros2::Result r) {
+        if (r == px4_ros2::Result::Success || r == px4_ros2::Result::Deactivated) {return;}
+        if (_p.running && !_p.failed) {
+          _p.fail(std::string("Hold failed: ") + px4_ros2::resultToString(r));
+        }
+        RCLCPP_ERROR(_node.get_logger(), "Executor: Hold failed (%s); falling back to Land",
+                     px4_ros2::resultToString(r));
+        fallbackToLand();
+      });
+  }
+
+  // PX4 failsafe fallback ladder (PX4 v1.18 failsafe/framework.cpp:584-610; mode_requirements.cpp:154-188):
+  // Land needs local_alt + local_position_relaxed (no GPS or Home); Descend needs only attitude + angular_velocity.
+  void fallbackToLand()
+  {
+    land([this](px4_ros2::Result r) {
+        if (r == px4_ros2::Result::Success || r == px4_ros2::Result::Deactivated) {return;}
+        RCLCPP_ERROR(_node.get_logger(), "Executor: fallback Land failed (%s); falling back to Descend",
+                     px4_ros2::resultToString(r));
+        fallbackToDescend();
+      });
+  }
+
+  void fallbackToDescend()
+  {
+    scheduleMode(px4_ros2::ModeBase::kModeIDDescend, [this](px4_ros2::Result r) {
+        if (r == px4_ros2::Result::Success || r == px4_ros2::Result::Deactivated) {return;}
+        RCLCPP_ERROR(_node.get_logger(), "Executor: fallback Descend failed (%s)", px4_ros2::resultToString(r));
+      });
   }
 
   rclcpp::Node & _node;
   Progress & _p;
+  FinalStep _final_step{FinalStep::None};
   rclcpp::Subscription<px4_msgs::msg::VehicleLandDetected>::SharedPtr _land_sub;
   bool _in_air{false};
   std::chrono::steady_clock::time_point _in_air_rx{};
@@ -455,6 +553,7 @@ private:
     if (_executor && _executor->isInCharge() && _p.running) {
       RCLCPP_WARN(get_logger(), "Plan %u received while PATROL is running; replacing", plan.plan_seq);
     }
+    if (_executor) {_executor->resetFinalStep();}
     _p.plan = plan;
     _p.plan_valid = !plan.points.empty();
     _p.current = plan.start_item;

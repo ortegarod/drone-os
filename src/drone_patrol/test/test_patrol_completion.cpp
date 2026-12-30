@@ -1,9 +1,7 @@
-// PATROL's end-of-mission handover on px4-ros2-interface-lib release/1.18, against a fake FMU that answers like PX4
-// v1.18: registration, setpoint type check (SetpointConfig), executor commands (acked at once) and ModeCompleted
-// relayed from fmu/in to fmu/out. The last leg completes with Success, the executor schedules RTL, and PX4's
-// vehicle_status keeps saying PATROL for a while: the mode's 30 Hz timer keeps ticking with the mission already
-// finished. Those trailing ticks must not report a failure (no FAILURE_OTHER, no failed mission). release/1.18
-// completed() publishes on every call (lib mode.cpp:326-340), so repeats of the first result are expected.
+// PATROL's mode requirements, end-of-mission Return/Land handover, and fallback ladder on px4-ros2-interface-lib
+// release/1.18, against a fake FMU that answers like PX4 v1.18: registration, arming check requests/replies, setpoint
+// type check (SetpointConfig), executor commands (accepted or rejected per mode), and ModeCompleted relayed from
+// fmu/in to fmu/out.
 #include <px4_ros2/utils/message_version.hpp>
 #include <gtest/gtest.h>
 
@@ -12,6 +10,8 @@
 #undef main
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <px4_msgs/msg/arming_check_reply.hpp>
+#include <px4_msgs/msg/arming_check_request.hpp>
 #include <px4_msgs/msg/message_format_request.hpp>
 #include <px4_msgs/msg/message_format_response.hpp>
 #include <px4_msgs/msg/mode_completed.hpp>
@@ -38,8 +38,14 @@
 namespace
 {
 constexpr uint8_t kPatrolNavState = 23;
+constexpr uint8_t kLzCheckNavState = 24;
 constexpr uint8_t kExecutorId = 1;
-const char * kPrefix = "/patrol_completion_test/";
+
+std::string nextPrefix()
+{
+  static std::atomic<int> seq{0};
+  return "/patrol_completion_test_" + std::to_string(++seq) + "/";
+}
 
 // PX4's message format hash (lib release/1.18 src/components/message_compatibility_check.cpp:36-102): FNV-1a over the
 // field list of the .msg file, nested types expanded.
@@ -70,7 +76,9 @@ uint32_t messageHash(const std::string & type)
 std::string typeForTopic(const std::string & topic)
 {
   static const std::map<std::string, std::string> overrides{
-    {"fmu/in/config_overrides_request", "ConfigOverrides"}, {"fmu/out/config_overrides_confirm", "ConfigOverrides"}, {"fmu/in/vehicle_command_mode_executor", "VehicleCommand"},
+    {"fmu/in/config_overrides_request", "ConfigOverrides"},
+    {"fmu/out/config_overrides_confirm", "ConfigOverrides"},
+    {"fmu/in/vehicle_command_mode_executor", "VehicleCommand"},
     {"fmu/in/vehicle_visual_odometry", "VehicleOdometry"}};
   const auto o = overrides.find(topic);
   if (o != overrides.end()) {return o->second;}
@@ -103,22 +111,32 @@ rclcpp::ExecutorOptions executorOptions(const rclcpp::Context::SharedPtr & ctx)
 class FakeFmu
 {
 public:
-  FakeFmu()
+  explicit FakeFmu(const std::string & prefix)
   : _ctx(fmuContext()),
-    _node(std::make_shared<rclcpp::Node>("fake_fmu", rclcpp::NodeOptions().context(_ctx))), _p(kPrefix),
+    _node(std::make_shared<rclcpp::Node>("fake_fmu", rclcpp::NodeOptions().context(_ctx))), _p(prefix),
     _exec(executorOptions(_ctx))
   {
     const auto px4_qos = rclcpp::QoS(1).best_effort();
-    _status_pub = _node->create_publisher<px4_msgs::msg::VehicleStatus>(_p + "fmu/out/vehicle_status" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleStatus>(), px4_qos);
+    _status_pub = _node->create_publisher<px4_msgs::msg::VehicleStatus>(
+      _p + "fmu/out/vehicle_status" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleStatus>(), px4_qos);
     _lpos_pub = _node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-      _p + "fmu/out/vehicle_local_position" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleLocalPosition>(), px4_qos);
+      _p + "fmu/out/vehicle_local_position" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleLocalPosition>(),
+      px4_qos);
     _flags_pub = _node->create_publisher<px4_msgs::msg::VehicleLandDetected>(
-      _p + "fmu/out/vehicle_land_detected" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleLandDetected>(), px4_qos);
+      _p + "fmu/out/vehicle_land_detected" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleLandDetected>(),
+      px4_qos);
     _reply_pub = _node->create_publisher<px4_msgs::msg::RegisterExtComponentReply>(
-      _p + "fmu/out/register_ext_component_reply" + px4_ros2::getMessageNameVersion<px4_msgs::msg::RegisterExtComponentReply>(), px4_qos);
+      _p + "fmu/out/register_ext_component_reply" +
+      px4_ros2::getMessageNameVersion<px4_msgs::msg::RegisterExtComponentReply>(), px4_qos);
+    _arming_req_pub = _node->create_publisher<px4_msgs::msg::ArmingCheckRequest>(
+      _p + "fmu/out/arming_check_request" + px4_ros2::getMessageNameVersion<px4_msgs::msg::ArmingCheckRequest>(),
+      px4_qos);
     _format_pub = _node->create_publisher<px4_msgs::msg::MessageFormatResponse>(
-      _p + "fmu/out/message_format_response" + px4_ros2::getMessageNameVersion<px4_msgs::msg::MessageFormatResponse>(), px4_qos);
-    _ack_pub = _node->create_publisher<px4_msgs::msg::VehicleCommandAck>(_p + "fmu/out/vehicle_command_ack" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleCommandAck>(), px4_qos);
+      _p + "fmu/out/message_format_response" + px4_ros2::getMessageNameVersion<px4_msgs::msg::MessageFormatResponse>(),
+      px4_qos);
+    _ack_pub = _node->create_publisher<px4_msgs::msg::VehicleCommandAck>(
+      _p + "fmu/out/vehicle_command_ack" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleCommandAck>(),
+      px4_qos);
     _completed_out_pub = _node->create_publisher<px4_msgs::msg::ModeCompleted>(
       _p + "fmu/out/mode_completed" + px4_ros2::getMessageNameVersion<px4_msgs::msg::ModeCompleted>(), px4_qos);
     _sp_reply_pub = _node->create_publisher<px4_msgs::msg::SetpointConfigReply>(
@@ -136,7 +154,8 @@ public:
       });
 
     _request_sub = _node->create_subscription<px4_msgs::msg::RegisterExtComponentRequest>(
-      _p + "fmu/in/register_ext_component_request" + px4_ros2::getMessageNameVersion<px4_msgs::msg::RegisterExtComponentRequest>(), 10,
+      _p + "fmu/in/register_ext_component_request" +
+      px4_ros2::getMessageNameVersion<px4_msgs::msg::RegisterExtComponentRequest>(), 10,
       [this](px4_msgs::msg::RegisterExtComponentRequest::SharedPtr req) {
         px4_msgs::msg::RegisterExtComponentReply r{};
         r.name = req->name;
@@ -147,6 +166,12 @@ public:
         r.mode_id = kPatrolNavState;
         r.mode_executor_id = kExecutorId;
         _reply_pub->publish(r);
+      });
+    _arming_reply_sub = _node->create_subscription<px4_msgs::msg::ArmingCheckReply>(
+      _p + "fmu/in/arming_check_reply" + px4_ros2::getMessageNameVersion<px4_msgs::msg::ArmingCheckReply>(), 10,
+      [this](px4_msgs::msg::ArmingCheckReply::SharedPtr reply) {
+        std::lock_guard<std::mutex> lk(_mtx);
+        _arming_replies.push_back(*reply);
       });
     _format_sub = _node->create_subscription<px4_msgs::msg::MessageFormatRequest>(
       _p + "fmu/in/message_format_request" + px4_ros2::getMessageNameVersion<px4_msgs::msg::MessageFormatRequest>(), 10,
@@ -159,22 +184,26 @@ public:
         _format_pub->publish(r);
       });
     _command_sub = _node->create_subscription<px4_msgs::msg::VehicleCommand>(
-      _p + "fmu/in/vehicle_command_mode_executor" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleCommand>(), 10,
+      _p + "fmu/in/vehicle_command_mode_executor" + px4_ros2::getMessageNameVersion<px4_msgs::msg::VehicleCommand>(),
+      10,
       [this](px4_msgs::msg::VehicleCommand::SharedPtr cmd) {
         px4_msgs::msg::VehicleCommandAck ack{};
         ack.command = cmd->command;
         ack.target_component = cmd->source_component;
         ack.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
-        _ack_pub->publish(ack);
         if (cmd->command == px4_msgs::msg::VehicleCommand::VEHICLE_CMD_SET_NAV_STATE) {
           const auto nav = static_cast<uint8_t>(cmd->param1);
           std::lock_guard<std::mutex> lk(_mtx);
-          if (nav != _nav_state) {
+          _requested_nav_states.push_back(nav);
+          if (_rejected_nav_states.count(nav) > 0) {
+            ack.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_DENIED;
+          } else if (nav != _nav_state) {
             // PX4 switches a few status periods later; until then vehicle_status still says PATROL.
             _pending_nav = nav;
             _switch_at = std::chrono::steady_clock::now() + kSwitchDelay;
           }
         }
+        _ack_pub->publish(ack);
       });
     _completed_in_sub = _node->create_subscription<px4_msgs::msg::ModeCompleted>(
       _p + "fmu/in/mode_completed" + px4_ros2::getMessageNameVersion<px4_msgs::msg::ModeCompleted>(), 10,
@@ -200,23 +229,64 @@ public:
     _ctx->shutdown("test done");
   }
 
-  void set(bool armed, uint8_t nav_state, uint8_t executor)
+  void set(bool armed, uint8_t nav_state, uint8_t executor, bool failsafe = false)
   {
     std::lock_guard<std::mutex> lk(_mtx);
     _armed = armed;
     _nav_state = nav_state;
     _executor = executor;
+    _failsafe = failsafe;
+    _pending_nav.reset();
+  }
+  void rejectNavState(uint8_t nav_state)
+  {
+    std::lock_guard<std::mutex> lk(_mtx);
+    _rejected_nav_states.insert(nav_state);
+  }
+  void setLocalPositionValid(bool valid)
+  {
+    std::lock_guard<std::mutex> lk(_mtx);
+    _lpos_valid = valid;
+  }
+  void publishModeCompleted(uint8_t nav_state, uint8_t result)
+  {
+    px4_msgs::msg::ModeCompleted m{};
+    m.nav_state = nav_state;
+    m.result = result;
+    _completed_out_pub->publish(m);
+  }
+  void requestArmingCheck(uint8_t request_id, uint32_t valid_registrations_mask)
+  {
+    px4_msgs::msg::ArmingCheckRequest req{};
+    req.request_id = request_id;
+    req.valid_registrations_mask = valid_registrations_mask;
+    _arming_req_pub->publish(req);
   }
   uint8_t navState()
   {
     std::lock_guard<std::mutex> lk(_mtx);
     return _nav_state;
   }
+  std::vector<uint8_t> requestedNavStates()
+  {
+    std::lock_guard<std::mutex> lk(_mtx);
+    return _requested_nav_states;
+  }
+  std::vector<px4_msgs::msg::ArmingCheckReply> armingReplies()
+  {
+    std::lock_guard<std::mutex> lk(_mtx);
+    return _arming_replies;
+  }
   bool subscribersReady() const
   {
     return _status_pub->get_subscription_count() > 0 &&
            _lpos_pub->get_subscription_count() > 0 &&
            _flags_pub->get_subscription_count() > 0;
+  }
+  bool armingCheckReady() const
+  {
+    return _arming_req_pub->get_subscription_count() > 0 &&
+           _arming_reply_sub->get_publisher_count() > 0;
   }
   uint64_t pubCount() const {return _pub_count.load();}
   std::vector<px4_msgs::msg::ModeCompleted> completed()
@@ -236,6 +306,7 @@ private:
   void publish()
   {
     px4_msgs::msg::VehicleStatus s{};
+    bool lpos_valid = true;
     {
       std::lock_guard<std::mutex> lk(_mtx);
       if (_pending_nav && std::chrono::steady_clock::now() >= _switch_at) {
@@ -246,10 +317,12 @@ private:
         px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
       s.nav_state = _nav_state;
       s.executor_in_charge = _executor;
+      s.failsafe = _failsafe;
+      lpos_valid = _lpos_valid;
     }
     _status_pub->publish(s);
     px4_msgs::msg::VehicleLocalPosition lp{};
-    lp.xy_valid = lp.z_valid = true;
+    lp.xy_valid = lp.z_valid = lpos_valid;
     lp.x = 10.f;
     lp.y = 0.f;
     lp.z = -20.f;
@@ -265,34 +338,42 @@ private:
   std::atomic<uint64_t> _pub_count{0};
   std::mutex _mtx;
   bool _armed{false};
+  bool _failsafe{false};
+  bool _lpos_valid{true};
   uint8_t _nav_state{px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER}, _executor{0};
   std::optional<uint8_t> _pending_nav;
   std::chrono::steady_clock::time_point _switch_at;
+  std::set<uint8_t> _rejected_nav_states;
+  std::vector<uint8_t> _requested_nav_states;
+  std::vector<px4_msgs::msg::ArmingCheckReply> _arming_replies;
   std::vector<px4_msgs::msg::ModeCompleted> _completed;
   rclcpp::Publisher<px4_msgs::msg::VehicleStatus>::SharedPtr _status_pub;
   rclcpp::Publisher<px4_msgs::msg::VehicleLocalPosition>::SharedPtr _lpos_pub;
   rclcpp::Publisher<px4_msgs::msg::VehicleLandDetected>::SharedPtr _flags_pub;
   rclcpp::Publisher<px4_msgs::msg::RegisterExtComponentReply>::SharedPtr _reply_pub;
+  rclcpp::Publisher<px4_msgs::msg::ArmingCheckRequest>::SharedPtr _arming_req_pub;
   rclcpp::Publisher<px4_msgs::msg::MessageFormatResponse>::SharedPtr _format_pub;
   rclcpp::Publisher<px4_msgs::msg::VehicleCommandAck>::SharedPtr _ack_pub;
   rclcpp::Publisher<px4_msgs::msg::ModeCompleted>::SharedPtr _completed_out_pub;
   rclcpp::Publisher<px4_msgs::msg::SetpointConfigReply>::SharedPtr _sp_reply_pub;
   rclcpp::Subscription<px4_msgs::msg::SetpointConfig>::SharedPtr _sp_sub;
   rclcpp::Subscription<px4_msgs::msg::RegisterExtComponentRequest>::SharedPtr _request_sub;
+  rclcpp::Subscription<px4_msgs::msg::ArmingCheckReply>::SharedPtr _arming_reply_sub;
   rclcpp::Subscription<px4_msgs::msg::MessageFormatRequest>::SharedPtr _format_sub;
   rclcpp::Subscription<px4_msgs::msg::VehicleCommand>::SharedPtr _command_sub;
   rclcpp::Subscription<px4_msgs::msg::ModeCompleted>::SharedPtr _completed_in_sub;
   rclcpp::TimerBase::SharedPtr _timer;
 };
 
-// The real PatrolMode; counts the setpoint ticks that run after the executor marked the mission finished.
+// The real PatrolMode; counts the setpoint ticks that run after the last patrol leg finished while PX4's
+// vehicle_status has not yet switched out of PATROL.
 class CountingPatrolMode : public PatrolMode
 {
 public:
   using PatrolMode::PatrolMode;
   void updateSetpoint(float dt_s) override
   {
-    if (_progress && _progress->finished) {++trailing_ticks;}
+    if (_progress && _progress->endItem(_progress->current)) {++trailing_ticks;}
     PatrolMode::updateSetpoint(dt_s);
   }
   Progress * _progress{nullptr};
@@ -309,23 +390,9 @@ bool spinUntil(rclcpp::executors::SingleThreadedExecutor & exec, Pred pred, std:
   }
   return false;
 }
-}  // namespace
 
-TEST(PatrolCompletion, TrailingTicksAfterFinishReportNoFailure)
+PatrolPlan makeTerminalPlan(uint16_t terminal_cmd, float wp_x = 10.f)
 {
-  FakeFmu fmu;
-  auto node = std::make_shared<rclcpp::Node>("patrol_completion_test", "patrol_completion_test");
-  rclcpp::executors::SingleThreadedExecutor exec;
-  exec.add_node(node);
-
-  Progress p;
-  CountingPatrolMode mode(*node, p, kPrefix);
-  mode._progress = &p;
-  PatrolExecutor executor(*node, mode, p, kPrefix);
-  ASSERT_TRUE(executor.doRegister());
-  ASSERT_EQ(mode.id(), kPatrolNavState);
-
-  // One waypoint where the vehicle already is (reached on the first tick, no hold), then RTL.
   PatrolPlan plan;
   plan.mission_id = 7;
   plan.plan_seq = 1;
@@ -335,52 +402,408 @@ TEST(PatrolCompletion, TrailingTicksAfterFinishReportNoFailure)
   plan.takeoff_altitude_amsl = NAN;
   drone_interfaces::msg::PatrolPoint wp;
   wp.command = CMD_WAYPOINT;
-  wp.x = 10.f;
+  wp.x = wp_x;
   wp.y = 0.f;
   wp.z = -20.f;
   wp.acceptance_radius = 2.f;
   wp.hold_time = 0.f;
   plan.points.push_back(wp);
-  drone_interfaces::msg::PatrolPoint rtl;
-  rtl.command = CMD_RTL;
-  plan.points.push_back(rtl);
-  p.plan = plan;
-  p.plan_valid = true;
+  drone_interfaces::msg::PatrolPoint end;
+  end.command = terminal_cmd;
+  plan.points.push_back(end);
+  return plan;
+}
 
-  // Wait for DDS discovery and initial local position / land-detected telemetry before activating PATROL.
-  ASSERT_TRUE(spinUntil(exec, [&]() {return fmu.subscribersReady();}, 5s));
-  const auto ready_pub = fmu.pubCount();
-  ASSERT_TRUE(spinUntil(exec, [&]() {return fmu.pubCount() >= ready_pub + 4;}, 5s));
-  spinUntil(exec, [] {return false;}, 100ms);
+struct StatusSnapshot
+{
+  std::string state;
+  bool running{false};
+  bool finished{false};
+  bool failed{false};
+  std::string reason;
+  uint16_t current{0};
+};
+
+struct PatrolHarness
+{
+  std::string prefix{nextPrefix()};
+  FakeFmu fmu{prefix};
+  rclcpp::Node::SharedPtr node{std::make_shared<rclcpp::Node>("patrol_completion_test")};
+  rclcpp::executors::SingleThreadedExecutor exec;
+  Progress p;
+  std::vector<StatusSnapshot> snapshots;
+  std::unique_ptr<CountingPatrolMode> mode;
+  std::unique_ptr<PatrolExecutor> executor;
+
+  PatrolHarness()
+  {
+    exec.add_node(node);
+    p.changed = [this]() {
+        snapshots.push_back({p.state, p.running, p.finished, p.failed, p.reason, p.current});
+      };
+    mode = std::make_unique<CountingPatrolMode>(*node, p, prefix);
+    mode->_progress = &p;
+    executor = std::make_unique<PatrolExecutor>(*node, *mode, p, prefix);
+  }
+
+  bool registerAndWaitReady()
+  {
+    if (!executor->doRegister() || mode->id() != kPatrolNavState) {return false;}
+    if (!spinUntil(exec, [this]() {return fmu.subscribersReady();}, 5s)) {return false;}
+    const auto ready_pub = fmu.pubCount();
+    if (!spinUntil(exec, [this, ready_pub]() {return fmu.pubCount() >= ready_pub + 4;}, 5s)) {return false;}
+    spinUntil(exec, [] {return false;}, 100ms);
+    return true;
+  }
+};
+}  // namespace
+
+TEST(PatrolCompletion, TrailingTicksAfterFinishReportNoFailure)
+{
+  PatrolHarness h;
+  ASSERT_TRUE(h.registerAndWaitReady());
+
+  // One waypoint where the vehicle already is (reached on the first tick, no hold), then RTL.
+  h.p.plan = makeTerminalPlan(CMD_RTL);
+  h.p.plan_valid = true;
 
   // Airborne and armed; PX4 selects PATROL with the executor in charge.
-  fmu.set(true, kPatrolNavState, kExecutorId);
+  h.fmu.set(true, kPatrolNavState, kExecutorId);
 
-  // Leg done -> Success -> executor finish() -> rtl(); PX4 keeps PATROL in vehicle_status for kSwitchDelay.
-  ASSERT_TRUE(spinUntil(exec, [&]() {return p.finished;}, 10s)) << "state " << p.state << " reason " << p.reason;
-  EXPECT_EQ(p.state, "RTL");
-  ASSERT_TRUE(spinUntil(exec, [&]() {
-      return fmu.navState() == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_RTL && !mode.isActive();
+  // Leg done -> Success -> executor finish() -> rtl(); p.finished must NOT be set before RTL finishes/hands over.
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {return h.p.state == "RTL";}, 10s))
+    << "state " << h.p.state << " reason " << h.p.reason;
+  EXPECT_TRUE(h.p.running);
+  EXPECT_FALSE(h.p.finished);
+  EXPECT_FALSE(h.p.failed) << h.p.reason;
+
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.fmu.navState() == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_RTL && !h.mode->isActive();
     }, 5s));
-  // Let anything still in flight arrive.
-  spinUntil(exec, [] {return false;}, 300ms);
+  spinUntil(h.exec, [] {return false;}, 300ms);
 
-  // The sequence under test really happened: PATROL ticked with the mission finished, before PX4 switched.
-  EXPECT_GE(mode.trailing_ticks, 3);
+  // PATROL ticked repeatedly after its legs completed while waiting for PX4 to switch out of PATROL.
+  EXPECT_GE(h.mode->trailing_ticks, 3);
 
-  const auto completed = fmu.completed();
+  const auto completed = h.fmu.completed();
   ASSERT_FALSE(completed.empty());
   for (const auto & c : completed) {
     EXPECT_NE(c.result, px4_msgs::msg::ModeCompleted::RESULT_FAILURE_OTHER) << "false PATROL failure reported";
-  }
-  for (const auto & c : completed) {   // the first result, repeated
     EXPECT_EQ(c.nav_state, kPatrolNavState);
     EXPECT_EQ(c.result, px4_msgs::msg::ModeCompleted::RESULT_SUCCESS);
   }
-  EXPECT_TRUE(p.finished);
-  EXPECT_FALSE(p.failed) << p.reason;
-  EXPECT_EQ(p.state, "RTL");
-  EXPECT_TRUE(p.reason.empty()) << p.reason;
+
+  // Still flying AUTO_RTL: running, not yet finished.
+  EXPECT_TRUE(h.p.running);
+  EXPECT_FALSE(h.p.finished);
+  EXPECT_FALSE(h.p.failed) << h.p.reason;
+  EXPECT_EQ(h.p.state, "RTL");
+
+  // PX4 v1.18 RTL touches down and publishes ModeCompleted::RESULT_SUCCESS, then auto-disarms.
+  h.fmu.publishModeCompleted(px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_RTL,
+                             px4_msgs::msg::ModeCompleted::RESULT_SUCCESS);
+  spinUntil(h.exec, [] {return false;}, 150ms);
+  EXPECT_FALSE(h.p.finished);   // still armed: waiting for disarm
+
+  h.fmu.set(false, px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_RTL, 0);
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {return h.p.finished;}, 5s))
+    << "state " << h.p.state << " reason " << h.p.reason;
+  EXPECT_FALSE(h.p.running);
+  EXPECT_FALSE(h.p.failed) << h.p.reason;
+  EXPECT_EQ(h.p.state, "DONE");
+  EXPECT_TRUE(h.p.reason.empty()) << h.p.reason;
+  ASSERT_FALSE(h.snapshots.empty());
+  EXPECT_EQ(h.snapshots.back().state, "DONE");
+  EXPECT_TRUE(h.snapshots.back().finished);
+}
+
+TEST(PatrolCompletion, PatrolModeAdvertisesGlobalAndHomePositionRequirements)
+{
+  PatrolHarness h;
+  ASSERT_TRUE(h.registerAndWaitReady());
+
+  EXPECT_TRUE(h.mode->modeRequirements().global_position);
+  EXPECT_TRUE(h.mode->modeRequirements().home_position);
+  EXPECT_TRUE(h.mode->modeRequirements().local_position);
+
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {return h.fmu.armingCheckReady();}, 5s));
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      h.fmu.requestArmingCheck(42, 1u << 1);
+      return !h.fmu.armingReplies().empty();
+    }, 5s));
+
+  const auto replies = h.fmu.armingReplies();
+  ASSERT_FALSE(replies.empty());
+  const auto & reply = replies.back();
+  EXPECT_EQ(reply.registration_id, 1u);
+  EXPECT_EQ(reply.request_id, 42u);
+  EXPECT_TRUE(reply.can_arm_and_run);
+  EXPECT_TRUE(reply.mode_req_global_position);
+  EXPECT_TRUE(reply.mode_req_home_position);
+  EXPECT_TRUE(reply.mode_req_local_position);
+}
+
+TEST(PatrolCompletion, FinalRtlRejectedMarksFailedAndFallsBackToLand)
+{
+  using VS = px4_msgs::msg::VehicleStatus;
+  PatrolHarness h;
+  ASSERT_TRUE(h.registerAndWaitReady());
+
+  h.fmu.rejectNavState(VS::NAVIGATION_STATE_AUTO_RTL);
+  h.p.plan = makeTerminalPlan(CMD_RTL);
+  h.p.plan_valid = true;
+
+  h.fmu.set(true, kPatrolNavState, kExecutorId);
+
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.p.failed && h.fmu.navState() == VS::NAVIGATION_STATE_AUTO_LAND && !h.mode->isActive();
+    }, 10s)) << "state " << h.p.state << " reason " << h.p.reason << " nav " << int(h.fmu.navState());
+
+  EXPECT_TRUE(h.p.failed);
+  EXPECT_FALSE(h.p.finished);
+  EXPECT_FALSE(h.p.running);
+  EXPECT_EQ(h.p.state, "FAILED");
+  EXPECT_NE(h.p.reason.find("RTL failed: Rejected"), std::string::npos) << h.p.reason;
+
+  const std::vector<uint8_t> expected{kPatrolNavState, VS::NAVIGATION_STATE_AUTO_RTL, VS::NAVIGATION_STATE_AUTO_LAND};
+  EXPECT_EQ(h.fmu.requestedNavStates(), expected);
+
+  for (const auto & c : h.fmu.completed()) {
+    EXPECT_EQ(c.result, px4_msgs::msg::ModeCompleted::RESULT_SUCCESS);
+  }
+  ASSERT_FALSE(h.snapshots.empty());
+  EXPECT_TRUE(h.snapshots.back().failed);
+  EXPECT_FALSE(h.snapshots.back().finished);
+}
+
+TEST(PatrolCompletion, FinalRtlAndLandRejectedFallsBackToDescend)
+{
+  using VS = px4_msgs::msg::VehicleStatus;
+  PatrolHarness h;
+  ASSERT_TRUE(h.registerAndWaitReady());
+
+  h.fmu.rejectNavState(VS::NAVIGATION_STATE_AUTO_RTL);
+  h.fmu.rejectNavState(VS::NAVIGATION_STATE_AUTO_LAND);
+  h.p.plan = makeTerminalPlan(CMD_RTL);
+  h.p.plan_valid = true;
+
+  h.fmu.set(true, kPatrolNavState, kExecutorId);
+
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.p.failed && h.fmu.navState() == VS::NAVIGATION_STATE_DESCEND && !h.mode->isActive();
+    }, 10s)) << "state " << h.p.state << " reason " << h.p.reason << " nav " << int(h.fmu.navState());
+
+  EXPECT_TRUE(h.p.failed);
+  EXPECT_FALSE(h.p.finished);
+  EXPECT_FALSE(h.p.running);
+  EXPECT_EQ(h.p.state, "FAILED");
+  EXPECT_NE(h.p.reason.find("RTL failed: Rejected"), std::string::npos) << h.p.reason;
+
+  const std::vector<uint8_t> expected{
+    kPatrolNavState,
+    VS::NAVIGATION_STATE_AUTO_RTL,
+    VS::NAVIGATION_STATE_AUTO_LAND,
+    VS::NAVIGATION_STATE_DESCEND};
+  EXPECT_EQ(h.fmu.requestedNavStates(), expected);
+}
+
+TEST(PatrolCompletion, FinalLandRejectedMarksFailedAndFallsBackToDescend)
+{
+  using VS = px4_msgs::msg::VehicleStatus;
+  PatrolHarness h;
+  ASSERT_TRUE(h.registerAndWaitReady());
+
+  h.fmu.rejectNavState(VS::NAVIGATION_STATE_AUTO_LAND);
+  h.p.plan = makeTerminalPlan(CMD_LAND);
+  h.p.plan_valid = true;
+
+  h.fmu.set(true, kPatrolNavState, kExecutorId);
+
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.p.failed && h.fmu.navState() == VS::NAVIGATION_STATE_DESCEND && !h.mode->isActive();
+    }, 10s)) << "state " << h.p.state << " reason " << h.p.reason << " nav " << int(h.fmu.navState());
+
+  EXPECT_TRUE(h.p.failed);
+  EXPECT_FALSE(h.p.finished);
+  EXPECT_FALSE(h.p.running);
+  EXPECT_EQ(h.p.state, "FAILED");
+  EXPECT_NE(h.p.reason.find("LAND failed: Rejected"), std::string::npos) << h.p.reason;
+
+  const std::vector<uint8_t> expected{
+    kPatrolNavState,
+    VS::NAVIGATION_STATE_AUTO_LAND,
+    VS::NAVIGATION_STATE_DESCEND};
+  EXPECT_EQ(h.fmu.requestedNavStates(), expected);
+}
+
+TEST(PatrolCompletion, FinalLandDeactivationPreservesFailsafeAndModeChange)
+{
+  using VS = px4_msgs::msg::VehicleStatus;
+  {
+    PatrolHarness h;
+    ASSERT_TRUE(h.registerAndWaitReady());
+    h.p.plan = makeTerminalPlan(CMD_LAND);
+    h.p.plan_valid = true;
+    h.fmu.set(true, kPatrolNavState, kExecutorId);
+
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {
+        return h.p.state == "LAND" && h.fmu.navState() == VS::NAVIGATION_STATE_AUTO_LAND;
+      }, 10s));
+    EXPECT_FALSE(h.p.finished);
+
+    h.fmu.set(true, VS::NAVIGATION_STATE_DESCEND, 0, /*failsafe=*/true);
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {return h.p.state == "DEACTIVATED";}, 5s));
+    EXPECT_FALSE(h.p.finished);
+    EXPECT_FALSE(h.p.failed);
+    EXPECT_FALSE(h.p.running);
+    EXPECT_EQ(h.p.reason, "PX4 failsafe");
+  }
+  {
+    PatrolHarness h;
+    ASSERT_TRUE(h.registerAndWaitReady());
+    h.p.plan = makeTerminalPlan(CMD_LAND);
+    h.p.plan_valid = true;
+    h.fmu.set(true, kPatrolNavState, kExecutorId);
+
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {
+        return h.p.state == "LAND" && h.fmu.navState() == VS::NAVIGATION_STATE_AUTO_LAND;
+      }, 10s));
+
+    h.fmu.set(true, VS::NAVIGATION_STATE_POSCTL, 0, /*failsafe=*/false);
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {return h.p.state == "DEACTIVATED";}, 5s));
+    EXPECT_FALSE(h.p.finished);
+    EXPECT_FALSE(h.p.failed);
+    EXPECT_FALSE(h.p.running);
+    EXPECT_EQ(h.p.reason, "mode changed");
+  }
+}
+
+TEST(PatrolCompletion, FailsafeDuringFinalRtlMarksDeactivatedNotDone)
+{
+  using VS = px4_msgs::msg::VehicleStatus;
+  PatrolHarness h;
+  ASSERT_TRUE(h.registerAndWaitReady());
+
+  h.p.plan = makeTerminalPlan(CMD_RTL);
+  h.p.plan_valid = true;
+  h.fmu.set(true, kPatrolNavState, kExecutorId);
+
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.p.state == "RTL" && h.fmu.navState() == VS::NAVIGATION_STATE_AUTO_RTL && !h.mode->isActive();
+    }, 10s));
+  EXPECT_TRUE(h.p.running);
+  EXPECT_FALSE(h.p.finished);
+
+  // PX4 triggers a failsafe during final Return (e.g. GPS lost -> Land failsafe, executor deactivated).
+  h.fmu.set(true, VS::NAVIGATION_STATE_AUTO_LAND, 0, /*failsafe=*/true);
+
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {return h.p.state == "DEACTIVATED";}, 5s))
+    << "state " << h.p.state << " reason " << h.p.reason;
+  EXPECT_FALSE(h.p.running);
+  EXPECT_FALSE(h.p.finished);
+  EXPECT_FALSE(h.p.failed);
+  EXPECT_EQ(h.p.state, "DEACTIVATED");
+  EXPECT_EQ(h.p.reason, "PX4 failsafe");
+  ASSERT_FALSE(h.snapshots.empty());
+  EXPECT_EQ(h.snapshots.back().state, "DEACTIVATED");
+  EXPECT_FALSE(h.snapshots.back().finished);
+  EXPECT_EQ(h.snapshots.back().reason, "PX4 failsafe");
+}
+
+TEST(PatrolCompletion, NonFailsafeTakeoverDuringFinalRtlMarksDoneHandedOver)
+{
+  using VS = px4_msgs::msg::VehicleStatus;
+  PatrolHarness h;
+  ASSERT_TRUE(h.registerAndWaitReady());
+
+  h.p.plan = makeTerminalPlan(CMD_RTL);
+  h.p.plan_valid = true;
+  h.fmu.set(true, kPatrolNavState, kExecutorId);
+
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {
+      return h.p.state == "RTL" && h.fmu.navState() == VS::NAVIGATION_STATE_AUTO_RTL && !h.mode->isActive();
+    }, 10s));
+  EXPECT_TRUE(h.p.running);
+  EXPECT_FALSE(h.p.finished);
+
+  // Onboard landing-spot check (LZ_CHECK, external nav_state 24, executor 2) takes over Return without failsafe.
+  h.fmu.set(true, kLzCheckNavState, 2, /*failsafe=*/false);
+
+  ASSERT_TRUE(spinUntil(h.exec, [&]() {return h.p.state == "DONE";}, 5s))
+    << "state " << h.p.state << " reason " << h.p.reason;
+  EXPECT_FALSE(h.p.running);
+  EXPECT_TRUE(h.p.finished);
+  EXPECT_FALSE(h.p.failed);
+  EXPECT_EQ(h.p.state, "DONE");
+  EXPECT_EQ(h.p.reason, drone_patrol::kReturnHandedOver);
+  ASSERT_FALSE(h.snapshots.empty());
+  EXPECT_EQ(h.snapshots.back().state, "DONE");
+  EXPECT_TRUE(h.snapshots.back().finished);
+  EXPECT_EQ(h.snapshots.back().reason, drone_patrol::kReturnHandedOver);
+}
+
+TEST(PatrolCompletion, MidPatrolFailureHoldRejectedFallsBackToLandAndDescend)
+{
+  using VS = px4_msgs::msg::VehicleStatus;
+
+  // 1. AUTO_LOITER rejected on mid-patrol failure -> falls back to AUTO_LAND.
+  {
+    PatrolHarness h;
+    ASSERT_TRUE(h.registerAndWaitReady());
+
+    h.fmu.rejectNavState(VS::NAVIGATION_STATE_AUTO_LOITER);
+    h.p.plan = makeTerminalPlan(CMD_RTL, /*wp_x=*/200.f);   // distant waypoint: remains in PATROL
+    h.p.plan_valid = true;
+    h.fmu.set(true, kPatrolNavState, kExecutorId);
+
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {return h.mode->isActive() && h.p.state == "PATROL";}, 5s));
+    h.fmu.setLocalPositionValid(false);
+
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {
+        return h.p.failed && h.fmu.navState() == VS::NAVIGATION_STATE_AUTO_LAND && !h.mode->isActive();
+      }, 10s)) << "state " << h.p.state << " reason " << h.p.reason << " nav " << int(h.fmu.navState());
+
+    EXPECT_TRUE(h.p.failed);
+    EXPECT_FALSE(h.p.finished);
+    EXPECT_FALSE(h.p.running);
+    EXPECT_EQ(h.p.state, "FAILED");
+    EXPECT_EQ(h.p.reason, "local position invalid during PATROL");
+    const std::vector<uint8_t> expected{
+      kPatrolNavState,
+      VS::NAVIGATION_STATE_AUTO_LOITER,
+      VS::NAVIGATION_STATE_AUTO_LAND};
+    EXPECT_EQ(h.fmu.requestedNavStates(), expected);
+  }
+
+  // 2. Both AUTO_LOITER and AUTO_LAND rejected on mid-patrol failure -> falls back to DESCEND.
+  {
+    PatrolHarness h;
+    ASSERT_TRUE(h.registerAndWaitReady());
+
+    h.fmu.rejectNavState(VS::NAVIGATION_STATE_AUTO_LOITER);
+    h.fmu.rejectNavState(VS::NAVIGATION_STATE_AUTO_LAND);
+    h.p.plan = makeTerminalPlan(CMD_RTL, /*wp_x=*/200.f);
+    h.p.plan_valid = true;
+    h.fmu.set(true, kPatrolNavState, kExecutorId);
+
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {return h.mode->isActive() && h.p.state == "PATROL";}, 5s));
+    h.fmu.setLocalPositionValid(false);
+
+    ASSERT_TRUE(spinUntil(h.exec, [&]() {
+        return h.p.failed && h.fmu.navState() == VS::NAVIGATION_STATE_DESCEND && !h.mode->isActive();
+      }, 10s)) << "state " << h.p.state << " reason " << h.p.reason << " nav " << int(h.fmu.navState());
+
+    EXPECT_TRUE(h.p.failed);
+    EXPECT_FALSE(h.p.finished);
+    EXPECT_FALSE(h.p.running);
+    EXPECT_EQ(h.p.state, "FAILED");
+    const std::vector<uint8_t> expected{
+      kPatrolNavState,
+      VS::NAVIGATION_STATE_AUTO_LOITER,
+      VS::NAVIGATION_STATE_AUTO_LAND,
+      VS::NAVIGATION_STATE_DESCEND};
+    EXPECT_EQ(h.fmu.requestedNavStates(), expected);
+  }
 }
 
 int main(int argc, char ** argv)
