@@ -106,11 +106,27 @@ inline std::string daa_arming_failure(
   return "";
 }
 
-// After the last leg the executor hands the drone to PX4 Return. The onboard landing-spot check takes over during
-// Return's pause above the pad (a mode switch, so the executor's rtl() step ends "Deactivated"); an RTL that lands
-// without it reports Success on PX4 v1.18 (rtl_direct.cpp:121; v1.15.4 never reported it and the step ended
-// Deactivated at disarm). The patrol itself is complete then; only an RTL that PX4 refused is not.
-inline bool final_return_completes_patrol(bool success, bool deactivated) {return success || deactivated;}
+// Outcome of the final AUTO_RTL step after all patrol legs have completed:
+//  - WaitDisarm: PX4 v1.18 RTL landed and published ModeCompleted::RESULT_SUCCESS (rtl_direct.cpp:121); wait for disarm
+//    before marking the patrol DONE.
+//  - HandedOver: non-failsafe deactivation during Return (the onboard landing-spot check LZ_CHECK or the pilot took
+//    over); the patrol itself is DONE (kReturnHandedOver).
+//  - Failsafe: PX4 failsafe deactivated the executor during Return; report DEACTIVATED ("PX4 failsafe"), never DONE.
+//  - Failed: PX4 rejected or aborted AUTO_RTL; fail the mission and step down PX4's fallback ladder (Land -> Descend,
+//    matching PX4 v1.18 failsafe/framework.cpp:584-610).
+enum class FinalReturnOutcome {
+  WaitDisarm,
+  HandedOver,
+  Failsafe,
+  Failed,
+};
+
+inline FinalReturnOutcome classify_final_return(bool success, bool deactivated, bool failsafe)
+{
+  if (success) {return FinalReturnOutcome::WaitDisarm;}
+  if (deactivated) {return failsafe ? FinalReturnOutcome::Failsafe : FinalReturnOutcome::HandedOver;}
+  return FinalReturnOutcome::Failed;
+}
 
 constexpr const char * kReturnHandedOver = "landing handed to the landing-spot check";
 

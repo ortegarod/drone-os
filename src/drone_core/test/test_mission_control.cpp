@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "drone_core/drone_controller.hpp"
+#include <px4_msgs/msg/home_position.hpp>
 #include <px4_msgs/msg/vehicle_land_detected.hpp>
 #include <drone_interfaces/msg/patrol_plan.hpp>
 #include <drone_interfaces/msg/patrol_status.hpp>
@@ -247,6 +248,20 @@ struct UploadHarness {
             "/" + drone_name + "/get_mission_status");
     }
 
+    template <typename StatusPred>
+    bool wait_mission_status(StatusPred pred, std::chrono::milliseconds timeout = 2500ms) {
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < timeout) {
+            const auto st = get_status();
+            if (st && pred(*st)) {
+                return true;
+            }
+            spin_nodes_until(nodes, []() { return false; }, 25ms);
+        }
+        const auto st = get_status();
+        return st && pred(*st);
+    }
+
     bool wait_ready() {
         return spin_nodes_until(nodes, [&]() {
             return upload_client->service_is_ready() && status_client->service_is_ready();
@@ -463,6 +478,9 @@ struct AirbornePatrolHarness {
     std::atomic<int> offboard_mode_msgs{0};
     std::atomic<uint8_t> sim_nav_state{px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER};
     std::atomic<bool> publish_patrol_hb{false};
+    std::atomic<bool> publish_home{true};
+    std::atomic<bool> sim_home_valid{true};
+    std::atomic<uint32_t> sim_home_update_count{1};
     std::atomic<bool> sim_in_air{true};          // !vehicle_land_detected.landed
     std::atomic<bool> sim_flags{true};           // false: stop publishing vehicle_land_detected
     std::atomic<uint64_t> sim_takeoff_time{1000};
@@ -471,6 +489,7 @@ struct AirbornePatrolHarness {
     rclcpp::Service<px4_msgs::srv::VehicleCommand>::SharedPtr cmd_srv;
     rclcpp::Publisher<px4_msgs::msg::VehicleStatus>::SharedPtr status_pub;
     rclcpp::Publisher<px4_msgs::msg::VehicleLocalPosition>::SharedPtr lpos_pub;
+    rclcpp::Publisher<px4_msgs::msg::HomePosition>::SharedPtr home_pub;
     rclcpp::Publisher<px4_msgs::msg::VehicleLandDetected>::SharedPtr flags_pub;
     rclcpp::Subscription<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_sub;
     rclcpp::Publisher<drone_interfaces::msg::PatrolStatus>::SharedPtr patrol_status_pub;
@@ -488,7 +507,7 @@ struct AirbornePatrolHarness {
     rclcpp::Client<drone_interfaces::srv::GetState>::SharedPtr state_client;
     rclcpp::Client<px4_msgs::srv::VehicleCommand>::SharedPtr px4_cmd_probe;
 
-    explicit AirbornePatrolHarness(bool with_patrol = false) {
+    explicit AirbornePatrolHarness(bool with_patrol = false, bool with_home = true) {
         static std::atomic<int> seq{0};
         const int id = ++seq;
         ::setenv("DRONEOS_PX4_PARAMS_DIR", tmp.path().c_str(), 1);
@@ -514,6 +533,7 @@ struct AirbornePatrolHarness {
 
         status_pub = px4_node->create_publisher<px4_msgs::msg::VehicleStatus>(drone_core::px4_topic<px4_msgs::msg::VehicleStatus>(px4_ns, "out/vehicle_status"), rclcpp::QoS(1).best_effort());
         lpos_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLocalPosition>(drone_core::px4_topic<px4_msgs::msg::VehicleLocalPosition>(px4_ns, "out/vehicle_local_position"), rclcpp::QoS(1).best_effort());
+        home_pub = px4_node->create_publisher<px4_msgs::msg::HomePosition>(drone_core::px4_topic<px4_msgs::msg::HomePosition>(px4_ns, "out/home_position"), rclcpp::QoS(1).best_effort());
         flags_pub = px4_node->create_publisher<px4_msgs::msg::VehicleLandDetected>(drone_core::px4_topic<px4_msgs::msg::VehicleLandDetected>(px4_ns, "out/vehicle_land_detected"), rclcpp::QoS(1).best_effort());
         offboard_sub = px4_node->create_subscription<px4_msgs::msg::OffboardControlMode>(drone_core::px4_topic<px4_msgs::msg::OffboardControlMode>(px4_ns, "in/offboard_control_mode"),
             rclcpp::QoS(rclcpp::QoSInitialization(RMW_QOS_POLICY_HISTORY_KEEP_LAST, 5)).best_effort(),
@@ -534,6 +554,7 @@ struct AirbornePatrolHarness {
         ctrl = std::make_unique<DroneController>(ctrl_node.get(), drone_name, px4_ns, 1);
 
         publish_patrol_hb.store(with_patrol);
+        publish_home.store(with_home);
         publish_px4_telemetry();
         px4_timer = px4_node->create_wall_timer(100ms, [this]() { publish_px4_telemetry(); });
         patrol_timer = px4_node->create_wall_timer(200ms, [this]() {
@@ -586,6 +607,22 @@ struct AirbornePatrolHarness {
         lpos.z = -30.0f;
         lpos.heading = 0.0f;
         lpos_pub->publish(lpos);
+
+        if (publish_home.load()) {
+            px4_msgs::msg::HomePosition hp{};
+            hp.lat = 47.3977419;
+            hp.lon = 8.5455938;
+            hp.alt = 488.25f;
+            hp.x = 0.0f;
+            hp.y = 0.0f;
+            hp.z = 0.0f;
+            const bool valid = sim_home_valid.load();
+            hp.valid_hpos = valid;
+            hp.valid_alt = valid;
+            hp.valid_lpos = valid;
+            hp.update_count = sim_home_update_count.load();
+            home_pub->publish(hp);
+        }
     }
 
     template <typename StatePred>
@@ -602,6 +639,20 @@ struct AirbornePatrolHarness {
         return st && pred(*st);
     }
 
+    template <typename StatusPred>
+    bool wait_mission_status(StatusPred pred, std::chrono::milliseconds timeout = 2500ms) {
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < timeout) {
+            const auto st = get_status();
+            if (st && pred(*st)) {
+                return true;
+            }
+            spin_nodes_until(nodes, []() { return false; }, 25ms);
+        }
+        const auto st = get_status();
+        return st && pred(*st);
+    }
+
     bool wait_ready() {
         if (!spin_nodes_until(nodes, [this]() {
                 return ctrl->get_arming_state() == ArmingState::ARMED &&
@@ -614,8 +665,9 @@ struct AirbornePatrolHarness {
             })) {
             return false;
         }
-        return wait_drone_state([](const drone_interfaces::srv::GetState::Response& st) {
-            return st.position_valid && st.arming_state == "ARMED" && st.landing_state == "AIRBORNE";
+        return wait_drone_state([this](const drone_interfaces::srv::GetState::Response& st) {
+            const bool home_ready = !publish_home.load() || st.home_valid == sim_home_valid.load();
+            return st.position_valid && st.arming_state == "ARMED" && st.landing_state == "AIRBORNE" && home_ready;
         });
     }
 
@@ -797,6 +849,7 @@ TEST(MissionControlTest, StartWithPatrolPublishesPlanThenSetNavState) {
     EXPECT_EQ(plan.start_item, 0u);
     EXPECT_FLOAT_EQ(plan.cruise_speed, 6.0f);
     EXPECT_FLOAT_EQ(plan.effective_cruise_speed, 5.0f);
+    EXPECT_TRUE(std::isnan(plan.takeoff_altitude_amsl));   // airborne: no takeoff altitude even with valid Home
     ASSERT_EQ(plan.points.size(), uploaded.size());
     EXPECT_FLOAT_EQ(plan.points[0].x, 20.0f);
     EXPECT_FLOAT_EQ(plan.points[0].y, 0.0f);
@@ -910,6 +963,213 @@ TEST(MissionControlTest, PauseRunningPatrolMissionSendsHoldAndMarksPaused) {
     EXPECT_TRUE(st->mission_paused);
     EXPECT_FALSE(st->mission_failed);
     EXPECT_FALSE(st->mission_finished);
+}
+
+TEST(MissionControlTest, AirborneStartAndResumeRefusedWhenHomeInvalidAndAcceptedWhenHomeValid) {
+    AirbornePatrolHarness h(/*with_patrol=*/true, /*with_home=*/false);
+    ASSERT_TRUE(h.wait_ready());
+
+    // Confirm PATROL registration via get_state before testing in AUTO_LOITER.
+    h.sim_nav_state.store(23);
+    ASSERT_TRUE(h.wait_drone_state([](const drone_interfaces::srv::GetState::Response& st) {
+        return st.nav_state == "PATROL" && !st.home_valid;
+    }));
+    h.sim_nav_state.store(px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER);
+    ASSERT_TRUE(spin_nodes_until(h.nodes, [&]() {
+        return h.ctrl->get_nav_state() == NavState::AUTO_LOITER;
+    }));
+    h.clear_commands();
+
+    const auto up = h.upload(make_fleet_api_patrol_items(), 6.0f);
+    ASSERT_NE(up, nullptr);
+    ASSERT_TRUE(up->success);
+
+    // 1. Airborne with no HomePosition received yet: refused cleanly, nothing sent.
+    auto res = h.control("START");
+    ASSERT_NE(res, nullptr);
+    EXPECT_FALSE(res->success);
+    EXPECT_NE(res->message.find("Mission refused: PX4 Home not valid (no home_position received)"), std::string::npos)
+        << res->message;
+
+    // 2. Airborne with invalid HomePosition flags: START and RESUME both refused cleanly.
+    h.sim_home_valid.store(false);
+    h.sim_home_update_count.store(2);
+    h.publish_home.store(true);
+    spin_nodes_until(h.nodes, []() { return false; }, 200ms);
+
+    for (const char* cmd : {"START", "RESUME"}) {
+        res = h.control(cmd);
+        ASSERT_NE(res, nullptr);
+        EXPECT_FALSE(res->success) << cmd;
+        EXPECT_NE(res->message.find("Mission refused: PX4 Home not valid (PX4 Home not set"), std::string::npos)
+            << res->message;
+    }
+
+    spin_nodes_until(h.nodes, []() { return false; }, 500ms);
+    EXPECT_TRUE(h.snapshot_commands().empty());
+    {
+        std::lock_guard<std::mutex> lock(h.mu);
+        EXPECT_TRUE(h.received_plans.empty());
+    }
+    const auto st_refused = h.get_status();
+    ASSERT_NE(st_refused, nullptr);
+    EXPECT_FALSE(st_refused->mission_running);
+    EXPECT_FALSE(st_refused->mission_finished);
+    EXPECT_FALSE(st_refused->mission_failed);
+
+    // 3. Once PX4 Home becomes valid while airborne: START succeeds without setting a takeoff altitude.
+    h.sim_home_valid.store(true);
+    h.sim_home_update_count.store(3);
+    ASSERT_TRUE(h.wait_drone_state([](const drone_interfaces::srv::GetState::Response& st) {
+        return st.home_valid;
+    }));
+
+    res = h.control("START");
+    ASSERT_NE(res, nullptr);
+    ASSERT_TRUE(res->success) << res->message;
+
+    ASSERT_TRUE(spin_nodes_until(h.nodes, [&]() {
+        std::lock_guard<std::mutex> lock(h.mu);
+        return !h.received_plans.empty() && !h.commands.empty();
+    }));
+
+    std::lock_guard<std::mutex> lock(h.mu);
+    ASSERT_EQ(h.received_plans.size(), 1u);
+    EXPECT_TRUE(std::isnan(h.received_plans.front().takeoff_altitude_amsl));
+    ASSERT_EQ(h.commands.size(), 1u);
+    EXPECT_EQ(h.commands.front().cmd.command, px4_msgs::msg::VehicleCommand::VEHICLE_CMD_SET_NAV_STATE);
+    EXPECT_FLOAT_EQ(h.commands.front().cmd.param1, 23.0f);
+}
+
+TEST(MissionControlTest, FinalRtlFailureAndFailsafeDeactivationFailMissionNeverMarkFinished) {
+    AirbornePatrolHarness h(/*with_patrol=*/true);
+    ASSERT_TRUE(h.wait_ready());
+
+    h.sim_nav_state.store(23);
+    ASSERT_TRUE(h.wait_drone_state([](const drone_interfaces::srv::GetState::Response& st) {
+        return st.nav_state == "PATROL";
+    }));
+    h.sim_nav_state.store(px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER);
+    ASSERT_TRUE(spin_nodes_until(h.nodes, [&]() {
+        return h.ctrl->get_nav_state() == NavState::AUTO_LOITER;
+    }));
+
+    auto publish_ps = [&](uint32_t mission_id, uint32_t plan_seq, const std::string& state, bool running,
+                          bool finished, bool failed, const std::string& reason, uint16_t item) {
+        drone_interfaces::msg::PatrolStatus ps{};
+        ps.stamp = h.px4_node->get_clock()->now();
+        ps.drone = h.drone_name;
+        ps.registered = true;
+        ps.nav_state = h.patrol_nav_state;
+        ps.mode_name = "PATROL";
+        ps.mission_id = mission_id;
+        ps.plan_seq = plan_seq;
+        ps.plan_valid = true;
+        ps.state = state;
+        ps.mission_running = running;
+        ps.mission_finished = finished;
+        ps.mission_failed = failed;
+        ps.failure_reason = reason;
+        ps.current_item = item;
+        ps.total_items = 3;
+        h.patrol_status_pub->publish(ps);
+    };
+
+    auto start_and_take_plan = [&]() -> drone_interfaces::msg::PatrolPlan {
+        h.publish_patrol_hb.store(true);
+        spin_nodes_until(h.nodes, []() { return false; }, 250ms);
+        const size_t prev_plans = [&]() {
+            std::lock_guard<std::mutex> lock(h.mu);
+            return h.received_plans.size();
+        }();
+        h.clear_commands();
+        const auto start_res = h.control("START");
+        EXPECT_NE(start_res, nullptr);
+        EXPECT_TRUE(start_res->success) << start_res->message;
+        EXPECT_TRUE(spin_nodes_until(h.nodes, [&]() {
+            std::lock_guard<std::mutex> lock(h.mu);
+            return h.received_plans.size() > prev_plans && !h.commands.empty();
+        }));
+        h.publish_patrol_hb.store(false);   // test drives exact PatrolStatus transitions
+        h.clear_commands();
+        std::lock_guard<std::mutex> lock(h.mu);
+        return h.received_plans.back();
+    };
+
+    // 1. Final RTL rejected by PX4 (mission_failed=true during RTL): mission fails, never marked finished.
+    {
+        const auto up = h.upload(make_fleet_api_patrol_items());
+        ASSERT_NE(up, nullptr);
+        ASSERT_TRUE(up->success);
+        const auto plan = start_and_take_plan();
+
+        publish_ps(plan.mission_id, plan.plan_seq, "RTL", /*running=*/true, /*finished=*/false, /*failed=*/false, "", 2);
+        ASSERT_TRUE(h.wait_mission_status([](const drone_interfaces::srv::GetMissionStatus::Response& st) {
+            return st.current_item == 2u && st.mission_running && !st.mission_finished;
+        }));
+
+        publish_ps(plan.mission_id, plan.plan_seq, "FAILED", /*running=*/false, /*finished=*/false, /*failed=*/true,
+                   "RTL failed: Rejected", 2);
+        ASSERT_TRUE(h.wait_mission_status([](const drone_interfaces::srv::GetMissionStatus::Response& st) {
+            return st.mission_failed;
+        }));
+        const auto st = h.get_status();
+        ASSERT_NE(st, nullptr);
+        EXPECT_FALSE(st->mission_running);
+        EXPECT_FALSE(st->mission_finished);
+        EXPECT_FALSE(st->mission_paused);
+        EXPECT_TRUE(st->mission_failed);
+        EXPECT_EQ(st->failure_reason, "PATROL: RTL failed: Rejected");
+        EXPECT_TRUE(h.snapshot_commands().empty());   // drone_patrol handles the fallback ladder
+    }
+
+    // 2. PX4 failsafe during final RTL (state="DEACTIVATED", failure_reason="PX4 failsafe"): mission fails, never finished.
+    {
+        const auto up = h.upload(make_fleet_api_patrol_items());
+        ASSERT_NE(up, nullptr);
+        ASSERT_TRUE(up->success);
+        const auto plan = start_and_take_plan();
+
+        publish_ps(plan.mission_id, plan.plan_seq, "RTL", /*running=*/true, /*finished=*/false, /*failed=*/false, "", 2);
+        ASSERT_TRUE(h.wait_mission_status([](const drone_interfaces::srv::GetMissionStatus::Response& st) {
+            return st.current_item == 2u && st.mission_running;
+        }));
+
+        publish_ps(plan.mission_id, plan.plan_seq, "DEACTIVATED", /*running=*/false, /*finished=*/false,
+                   /*failed=*/false, "PX4 failsafe", 2);
+        ASSERT_TRUE(h.wait_mission_status([](const drone_interfaces::srv::GetMissionStatus::Response& st) {
+            return st.mission_failed;
+        }));
+        const auto st = h.get_status();
+        ASSERT_NE(st, nullptr);
+        EXPECT_FALSE(st->mission_running);
+        EXPECT_FALSE(st->mission_finished);
+        EXPECT_FALSE(st->mission_paused);
+        EXPECT_TRUE(st->mission_failed);
+        EXPECT_EQ(st->failure_reason, "PX4 left PATROL (PX4 failsafe)");
+        EXPECT_TRUE(h.snapshot_commands().empty());
+    }
+
+    // 3. Non-failsafe handover during final RTL (e.g. LZ_CHECK took over -> DONE, mission_finished=true): mission finishes.
+    {
+        const auto up = h.upload(make_fleet_api_patrol_items());
+        ASSERT_NE(up, nullptr);
+        ASSERT_TRUE(up->success);
+        const auto plan = start_and_take_plan();
+
+        publish_ps(plan.mission_id, plan.plan_seq, "RTL", /*running=*/true, /*finished=*/false, /*failed=*/false, "", 2);
+        publish_ps(plan.mission_id, plan.plan_seq, "DONE", /*running=*/false, /*finished=*/true, /*failed=*/false,
+                   "landing handed to the landing-spot check", 2);
+        ASSERT_TRUE(h.wait_mission_status([](const drone_interfaces::srv::GetMissionStatus::Response& st) {
+            return st.mission_finished;
+        }));
+        const auto st = h.get_status();
+        ASSERT_NE(st, nullptr);
+        EXPECT_FALSE(st->mission_running);
+        EXPECT_TRUE(st->mission_finished);
+        EXPECT_FALSE(st->mission_failed);
+        EXPECT_FLOAT_EQ(st->mission_progress, 1.0f);
+    }
 }
 
 int main(int argc, char** argv) {

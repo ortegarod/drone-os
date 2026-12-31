@@ -68,9 +68,12 @@ TEST(PatrolRulesTest, DaaArmingFailureBlocksTwoAuthoritiesAndBvlosUnhealthyFeed)
   EXPECT_EQ(daa_arming_failure(true, true, 1, 0.3, true, ""), "");
 }
 
-TEST(PatrolRulesTest, LandingCheckTakingOverTheFinalReturnCompletesThePatrol) {
-  using drone_patrol::final_return_completes_patrol;
-  EXPECT_TRUE(final_return_completes_patrol(/*success=*/false, /*deactivated=*/true));   // LZ_CHECK took over
-  EXPECT_TRUE(final_return_completes_patrol(true, false));
-  EXPECT_FALSE(final_return_completes_patrol(false, false));                             // PX4 refused the Return
+TEST(PatrolRulesTest, ClassifyFinalReturnDistinguishesSuccessHandoverFailsafeAndRefusal) {
+  using drone_patrol::classify_final_return;
+  using drone_patrol::FinalReturnOutcome;
+  EXPECT_EQ(classify_final_return(/*success=*/true, /*deactivated=*/false, /*failsafe=*/false),
+            FinalReturnOutcome::WaitDisarm);
+  EXPECT_EQ(classify_final_return(false, true, false), FinalReturnOutcome::HandedOver);   // LZ_CHECK / pilot took over
+  EXPECT_EQ(classify_final_return(false, true, true), FinalReturnOutcome::Failsafe);      // PX4 failsafe during Return
+  EXPECT_EQ(classify_final_return(false, false, false), FinalReturnOutcome::Failed);      // PX4 refused / aborted Return
 }
