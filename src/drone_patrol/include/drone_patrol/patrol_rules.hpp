@@ -26,6 +26,19 @@ inline bool should_take_off(double in_air_age_s, bool in_air, float takeoff_alti
   return std::isfinite(takeoff_altitude_amsl);
 }
 
+// Executor / mode activation gate: PATROL may only fly when a valid plan is loaded, has not already finished or
+// failed, and was not deactivated by a PX4 failsafe on the current plan (when a failsafe clears airborne, PX4
+// restores user_intended_mode=PATROL while drone_core has already failed the mission; the executor must Hold until a
+// fresh plan arrives).
+inline bool can_activate_patrol(
+  bool plan_valid,
+  bool finished,
+  bool failed,
+  bool deactivated_by_failsafe)
+{
+  return plan_valid && !finished && !failed && !deactivated_by_failsafe;
+}
+
 // Horizontal speed PX4 flies a leg at (m/s): drone_core's effective_cruise_speed (requested speed limited by PX4's
 // MPC_XY_CRUISE, GotoControl.cpp:166-172) when set, else the requested cruise_speed, else 5 m/s.
 inline float flown_speed(float cruise_speed, float effective_cruise_speed)

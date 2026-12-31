@@ -9,7 +9,8 @@
 //    PATROL declares global_position and home_position mode requirements matching AUTO_RTL (PX4 v1.18
 //    mode_requirements.cpp:133-148) so missing/lost GPS or Home is caught immediately rather than at the final Return.
 //    End: RTL / LAND item -> rtl()/land() -> disarm -> DONE; waypoint-only -> Hold -> DONE. Non-failsafe handover
-//    during final Return (e.g. drone_landing LZ_CHECK) completes the patrol; a PX4 failsafe reports DEACTIVATED; a
+//    during final Return (e.g. drone_landing LZ_CHECK) completes the patrol; a PX4 failsafe reports DEACTIVATED and
+//    latches so any PX4 failsafe-recovery reactivation switches straight to Hold instead of resuming a dead plan; a
 //    refused/failed Return, Land, or Hold marks FAILED and steps down PX4's fallback ladder (Land -> Descend).
 //  - Topics: plan in (/<drone>/patrol/plan), status out (/<drone>/patrol/status, 5 Hz heartbeat).
 //  - DAA arming check: drone_patrol/daa_arming_check.hpp, on its own thread. drone_landing registers a second one, so
@@ -56,12 +57,28 @@ struct Progress {
   bool plan_valid{false};
   uint16_t current{0};
   std::string state{"IDLE"};
-  bool running{false}, finished{false}, failed{false};
+  bool running{false}, finished{false}, failed{false}, deactivated_by_failsafe{false};
   std::string reason;
   uint16_t total() const {return static_cast<uint16_t>(plan.points.size());}
   bool endItem(uint16_t i) const
   {
     return i >= total() || plan.points[i].command == CMD_RTL || plan.points[i].command == CMD_LAND;
+  }
+  void applyPlan(const PatrolPlan & new_plan, bool in_charge)
+  {
+    const bool was_running = running;
+    plan = new_plan;
+    plan_valid = !new_plan.points.empty();
+    current = new_plan.start_item;
+    // While holding via scheduleMode(kModeIDLoiter), isInCharge() stays true with running == false. Keep running false
+    // until callOnActivate() so mode_executor.cpp:297's callOnDeactivate(Other) right before callOnActivate() does not
+    // emit a spurious DEACTIVATED ("mode changed") on the brand-new plan_seq.
+    running = in_charge && was_running;
+    finished = false;
+    failed = false;
+    deactivated_by_failsafe = false;
+    reason.clear();
+    state = running ? "PATROL" : "IDLE";
   }
   void fail(const std::string & why)
   {
@@ -97,7 +114,9 @@ public:
   void onActivate() override
   {
     _result.reset();
-    _p.state = "PATROL";
+    if (drone_patrol::can_activate_patrol(_p.plan_valid, _p.finished, _p.failed, _p.deactivated_by_failsafe)) {
+      _p.state = "PATROL";
+    }
     _leg_started = false;
     _first_leg = true;   // first leg after (re)activation: course from the current position
     RCLCPP_INFO(node().get_logger(), "PATROL active, item %u/%u", _p.current, _p.total());
@@ -106,7 +125,7 @@ public:
 
   void updateSetpoint(float /*dt_s*/) override
   {
-    if (!_p.plan_valid || _p.failed || _p.finished) {
+    if (!drone_patrol::can_activate_patrol(_p.plan_valid, _p.finished, _p.failed, _p.deactivated_by_failsafe)) {
       if (!_p.plan_valid) {_p.fail("PATROL selected without a plan");}
       complete(px4_ros2::Result::ModeFailureOther);
       return;
@@ -250,11 +269,16 @@ public:
   void onActivate() override
   {
     _final_step = FinalStep::None;
-    if (!_p.plan_valid) {
-      _p.fail("PATROL selected without a plan");
-      return hold();
-    }
-    if (_p.finished || _p.failed) {
+    if (!drone_patrol::can_activate_patrol(_p.plan_valid, _p.finished, _p.failed, _p.deactivated_by_failsafe)) {
+      if (!_p.plan_valid) {
+        _p.fail("PATROL selected without a plan");
+      } else if (_p.deactivated_by_failsafe) {
+        RCLCPP_WARN(_node.get_logger(),
+                    "Executor: refusing to resume PATROL after PX4 failsafe at item %u; switching to Hold",
+                    _p.current);
+        _p.state = "HOLD";
+        if (_p.changed) {_p.changed();}
+      }
       return hold();
     }
     _p.running = true;
@@ -286,9 +310,12 @@ public:
   {
     const FinalStep step = _final_step;
     _final_step = FinalStep::None;
+    const bool failsafe = reason == DeactivateReason::FailsafeActivated;
+    if (failsafe && _p.plan_valid && !_p.finished) {
+      _p.deactivated_by_failsafe = true;
+    }
     if (!_p.running) {return;}
 
-    const bool failsafe = reason == DeactivateReason::FailsafeActivated;
     if (step == FinalStep::Rtl) {
       if (drone_patrol::classify_final_return(false, true, failsafe) ==
           drone_patrol::FinalReturnOutcome::HandedOver) {
@@ -550,19 +577,12 @@ private:
 
   void onPlan(const PatrolPlan & plan)
   {
-    if (_executor && _executor->isInCharge() && _p.running) {
+    const bool in_charge = _executor && _executor->isInCharge();
+    if (in_charge && _p.running) {
       RCLCPP_WARN(get_logger(), "Plan %u received while PATROL is running; replacing", plan.plan_seq);
     }
     if (_executor) {_executor->resetFinalStep();}
-    _p.plan = plan;
-    _p.plan_valid = !plan.points.empty();
-    _p.current = plan.start_item;
-    const bool in_charge = _executor && _executor->isInCharge();
-    _p.running = in_charge;
-    _p.finished = false;
-    _p.failed = false;
-    _p.reason.clear();
-    _p.state = in_charge ? "PATROL" : "IDLE";
+    _p.applyPlan(plan, in_charge);
     RCLCPP_INFO(get_logger(), "Plan seq %u mission %u: %zu points from item %u, %.1f m/s", plan.plan_seq,
                 plan.mission_id, plan.points.size(), plan.start_item, plan.cruise_speed);
     publishStatus();
